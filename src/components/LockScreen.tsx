@@ -10,6 +10,7 @@ import { BNBLogo } from './BNBLogo';
 import { getLockoutState, recordFailedAttempt, clearLockoutState, LockoutState } from '../lib/lockoutUtils';
 import LockoutScreen from './LockoutScreen';
 import { apiUrl } from '../config/api';
+import { isOfficialAdminUser, registerServerAdminSession, clearStoredAdminToken } from '../lib/adminAccessControl';
 
 // Comprehensive global country list with flags & dialed codes
 const countries = [
@@ -90,7 +91,7 @@ const validatePhoneNumber = (phone: string, country: typeof countries[0]): strin
 
 interface LockScreenProps {
   user: User;
-  onUnlock: () => void;
+  onUnlock: (verifiedPin?: string) => void;
   onLogout: () => void;
   isLogoutMode?: boolean;
   onCancelLogout?: () => void;
@@ -383,19 +384,25 @@ export default function LockScreen({
         const verifyData = await verifyEmailOtpUniversal(targetEmail, cleanOtp, 'pin_reset');
         if (verifyData.verified) {
           const pinHash = await hashPinClientAsync(cleanNewPin);
+          const nowIso = new Date().toISOString();
           await updateDoc(doc(db, 'users', user.uid), {
             pinHash,
             pin: cleanNewPin,
             appLockCode: cleanNewPin,
+            walletPin: '',
+            securityPin: '',
             pinSet: true,
             pinFailedAttempts: 0,
             pinLockedUntil: 0,
             forcePinResetOnNextLogin: false,
-            updatedAt: new Date().toISOString()
+            pinUpdatedAt: nowIso,
+            updatedAt: nowIso
           });
           try {
             sessionStorage.setItem('amb_verified_pin', cleanNewPin);
             localStorage.setItem('amb_user_pin', cleanNewPin);
+            localStorage.setItem('amb_user_pin_uid', user.uid);
+            localStorage.setItem('amb_user_pin_hash', pinHash);
           } catch (e) {}
           resetConfirmed = true;
         } else {
@@ -419,6 +426,7 @@ export default function LockScreen({
       setResetMessage(isBn ? 'আপনার 4 ডিজিট পিন সফলভাবে পরিবর্তন করা হয়েছে!' : 'Your 4-digit PIN has been updated successfully!');
       setPin('');
 
+      const confirmedNewPin = convertBengaliToEnglishDigits(newResetPin).trim();
       setTimeout(() => {
         setShowForgotPinModal(false);
         setResetOtpSent(false);
@@ -426,7 +434,7 @@ export default function LockScreen({
         setNewResetPin('');
         setNewResetPinConfirm('');
         setResetMessage('');
-        onUnlock();
+        onUnlock(confirmedNewPin);
       }, 1200);
     } catch (err: any) {
       if (import.meta.env.DEV) {
@@ -574,6 +582,28 @@ export default function LockScreen({
     setLoading(true);
 
     try {
+      // Main Admin Gmail: strictly verify 4-digit PIN against server /api/admin/auth/session to obtain in-memory adminToken
+      if (isOfficialAdminUser(user) && !isLogoutMode) {
+        const adminRes = await registerServerAdminSession(user, targetPin, undefined, '', false);
+        if (adminRes.success && adminRes.adminToken) {
+          clearLockoutState(userIdentifier);
+          pinRef.current = '';
+          setPin('');
+          onUnlock(targetPin);
+          return;
+        }
+        clearStoredAdminToken();
+        pinRef.current = '';
+        setPin('');
+        setError(
+          adminRes.message ||
+            (isBn
+              ? 'ভুল ৪ সংখ্যার এডমিন পিন! সঠিক পিন দিয়ে আবার চেষ্টা করুন।'
+              : 'Incorrect 4-digit Admin PIN! Please try again.')
+        );
+        return;
+      }
+
       const data = await verifyPinUniversal(
         user?.uid || '',
         user?.email || '',
@@ -586,7 +616,7 @@ export default function LockScreen({
         if (isLogoutMode) {
           onLogout();
         } else {
-          onUnlock();
+          onUnlock(targetPin);
         }
       } else if (data.forcePinReset) {
         pinRef.current = '';

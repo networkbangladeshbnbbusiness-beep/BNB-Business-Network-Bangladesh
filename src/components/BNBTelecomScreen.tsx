@@ -5,6 +5,7 @@ import UnifiedBackButton from './UnifiedBackButton';
 import { verifyUserPin } from '../lib/memberUtils';
 import { collection, addDoc, doc, updateDoc, setDoc, query, where, getDocs, runTransaction } from 'firebase/firestore';
 import { apiUrl } from '../config/api';
+import { getSessionAuthHeaders, emitSessionInvalidated } from '../lib/sessionGuard';
 import { 
   ChevronLeft, 
   Smartphone, 
@@ -248,9 +249,6 @@ export const BNBTelecomScreen = React.memo(function BNBTelecomScreen({
 
   const prevModalCountRef = React.useRef(activeModalCount);
   useEffect(() => {
-    if (activeModalCount > prevModalCountRef.current) {
-      window.history.pushState({ dashboardModal: 'telecom', level: 'modal' }, '');
-    }
     prevModalCountRef.current = activeModalCount;
   }, [activeModalCount]);
 
@@ -379,7 +377,7 @@ export const BNBTelecomScreen = React.memo(function BNBTelecomScreen({
 
       const res = await fetch(apiUrl('/api/recharge'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...getSessionAuthHeaders() },
         body: JSON.stringify({
           userId: user.uid,
           number: cleanNumber,
@@ -393,6 +391,9 @@ export const BNBTelecomScreen = React.memo(function BNBTelecomScreen({
       });
 
       const data = await res.json().catch(() => null);
+      if (res.status === 401 || data?.code === 'session_invalidated' || data?.code === 'logged_out') {
+        emitSessionInvalidated(data?.error);
+      }
 
       if (!res.ok || !data || data.success === false) {
         throw new Error(data?.error || data?.message || 'সার্ভার থেকে ড্রাইভ অফার রিচার্জ সম্পূর্ণ করা যায়নি।');

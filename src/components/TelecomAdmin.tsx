@@ -933,26 +933,22 @@ export default function TelecomAdmin({
 
       let currentBal = 0;
       let balanceField = 'telecomBalance';
-      let walletLabel = 'টেলিকম ব্যালেন্স';
+      let walletLabel = 'রিচার্জ ব্যালেন্স';
 
       if (adjustWalletType === 'balance') {
         currentBal = getEffectiveBalance(targetUser);
         balanceField = 'balance';
-        walletLabel = 'মূল ড্যাশবোর্ড ব্যালেন্স';
-      } else if (adjustWalletType === 'superShopBalance') {
-        currentBal = targetUser.superShopBalance || 0;
-        balanceField = 'superShopBalance';
-        walletLabel = 'সুপার শপ ব্যালেন্স';
+        walletLabel = 'মেইন ওয়ালেট ব্যালেন্স';
       } else {
         currentBal = targetUser.telecomBalance || 0;
         balanceField = 'telecomBalance';
-        walletLabel = 'টেলিকম ব্যালেন্স';
+        walletLabel = 'রিচার্জ ব্যালেন্স';
       }
 
       let finalBal = currentBal;
       let txType = 'deposit';
-      let txLabel = 'টেলিকম বোনাস';
-      let paymentMethod = 'Telecom Admin Bonus';
+      let txLabel = 'রিচার্জ বোনাস';
+      let paymentMethod = 'Recharge Admin Bonus';
       let description = '';
       let notifTitle = '';
       let notifBody = '';
@@ -963,8 +959,6 @@ export default function TelecomAdmin({
         const uData = uSnap.exists() ? uSnap.data() : targetUser;
         if (adjustWalletType === 'balance') {
           currentBal = getEffectiveBalance(uData);
-        } else if (adjustWalletType === 'superShopBalance') {
-          currentBal = Number(uData.superShopBalance) || 0;
         } else {
           currentBal = Number(uData.telecomBalance) || 0;
         }
@@ -972,19 +966,19 @@ export default function TelecomAdmin({
         if (adjustActionType === 'deduct') {
           finalBal = Math.max(0, currentBal - amount);
           txType = 'withdraw';
-          txLabel = adjustWalletType === 'balance' ? 'অ্যাডমিন চার্জ কর্তন' : adjustWalletType === 'superShopBalance' ? 'শপ চার্জ কর্তন' : 'টেলিকম চার্জ কর্তন';
-          paymentMethod = 'Telecom Admin Debit';
-          description = `টেলিকম প্যানেল কর্তনঃ ${adjustReason}। পূর্বের ${walletLabel}ঃ ৳${currentBal} | নতুন ${walletLabel}ঃ ৳${finalBal}।`;
+          txLabel = adjustWalletType === 'balance' ? 'অ্যাডমিন চার্জ কর্তন' : 'রিচার্জ চার্জ কর্তন';
+          paymentMethod = 'Recharge Admin Debit';
+          description = `অ্যাডমিন কর্তনঃ ${adjustReason}। পূর্বের ${walletLabel}ঃ ৳${currentBal} | নতুন ${walletLabel}ঃ ৳${finalBal}।`;
           notifTitle = `⚠️ ${walletLabel} কর্তন করা হয়েছে`;
           notifBody = `প্রিয় গ্রাহক, আপনার ${walletLabel} হতে এডমিন প্যানেল কর্তৃক ৳${amount} কেটে নেওয়া হয়েছে।\nকারণ/নোট: ${adjustReason}`;
         } else {
           finalBal = currentBal + amount;
           txType = 'deposit';
-          txLabel = adjustWalletType === 'balance' ? 'অ্যাডমিন বোনাস' : adjustWalletType === 'superShopBalance' ? 'শপ বোনাস' : 'টেলিকম বোনাস';
-          paymentMethod = 'Telecom Admin Bonus';
-          description = `টেলিকম প্যানেল বোনাসঃ ${adjustReason}। পূর্বের ${walletLabel}ঃ ৳${currentBal} | নতুন ${walletLabel}ঃ ৳${finalBal}।`;
+          txLabel = adjustWalletType === 'balance' ? 'অ্যাডমিন বোনাস' : 'রিচার্জ বোনাস';
+          paymentMethod = 'Recharge Admin Bonus';
+          description = `অ্যাডমিন বোনাসঃ ${adjustReason}। পূর্বের ${walletLabel}ঃ ৳${currentBal} | নতুন ${walletLabel}ঃ ৳${finalBal}।`;
           notifTitle = `🎉 ${walletLabel} বোনাস যুক্ত হয়েছে!`;
-          notifBody = `প্রিয় গ্রাহক, আমাদের টেলিকম এডমিন প্যানেল থেকে আপনার ${walletLabel}-এ ৳${amount} বোনাস যুক্ত করা হয়েছে।\nবোনাস নোট: ${adjustReason}`;
+          notifBody = `প্রিয় গ্রাহক, আমাদের এডমিন প্যানেল থেকে আপনার ${walletLabel}-এ ৳${amount} বোনাস যুক্ত করা হয়েছে।\nবোনাস নোট: ${adjustReason}`;
         }
 
         if (balanceField === 'balance') {
@@ -1322,286 +1316,370 @@ export default function TelecomAdmin({
   const totalNoticesCount = localNotices.length;
 
   return (
-    <div className="space-y-6 max-w-6xl mx-auto text-left pb-16 font-sans">
-      
-      {/* Dynamic Breadcrumbs & Section Title */}
-      <div className="bg-slate-900 text-white rounded-3xl p-6 shadow-xl flex flex-col md:flex-row items-center justify-between gap-4 border border-slate-850">
-        <div>
-          <div className="flex items-center gap-2 text-slate-400 text-xs font-bold font-sans mb-1.5">
-            <span className="hover:text-white cursor-pointer transition" onClick={onClose}>অ্যাডমিন ড্যাশবোর্ড</span>
-            <span>/</span>
-            <span className="text-amber-400">টেলিকম ও রিচার্জ সার্ভিস</span>
-            {activeSection && (
-              <>
-                <span>/</span>
-                <span className="text-white capitalize">
-                  {activeSection === 'pending' ? 'পেন্ডিং রিকোয়েস্ট' : 
-                   activeSection === 'offers' ? 'সচল অফার ও প্যাকেজ' : 
-                   activeSection === 'slabs' ? 'ডিফল্ট রিচার্জ স্ল্যাব' : 
-                   activeSection === 'operators' ? 'অপারেটর ক্যাশব্যাক' : 
-                   activeSection === 'cashback_rules' ? 'ক্যাশব্যাক অফার রুলস' : 
-                   activeSection === 'adjust_balance' ? 'মেম্বার ব্যালেন্স সমন্বয়' : 
-                   activeSection === 'notices' ? 'টেলিকম নোটিশ বোর্ড' : 
-                   'লেনদেন ইতিহাস'}
-                </span>
-              </>
-            )}
+    <div className="space-y-5 max-w-6xl mx-auto text-left pb-16 font-sans">
+      {/* Top Telecom Admin Bar */}
+      <div className="bg-slate-900 text-white rounded-3xl p-4 sm:p-5 shadow-lg border border-slate-800 flex items-center justify-between gap-3 flex-wrap">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-2xl bg-gradient-to-br from-cyan-500 to-teal-600 flex items-center justify-center shadow-md shrink-0">
+            <Smartphone className="w-5 h-5 text-white" />
           </div>
-          <h2 className="text-xl font-black flex items-center gap-2">
-            <Zap className="w-6 h-6 text-amber-400 fill-amber-400 animate-pulse shrink-0" />
-            টেলিকম ও ইউটিলিটি বিল অ্যাডমিন প্যানেল
-          </h2>
-          <p className="text-xs text-slate-350 mt-1 font-medium">
-            মোবাইল ফ্লেক্সিলোড, ইন্টারনেট ডিল, ক্যাশব্যাক সেটিংস এবং ট্রানজেকশন অনুমোদন করার রিয়েল-টাইম কন্ট্রোল প্যানেল।
-          </p>
+          <div className="min-w-0">
+            <h2 className="text-sm sm:text-base font-black text-white leading-tight truncate">
+              BNB টেলিকম এডমিন কন্ট্রোল
+            </h2>
+            <p className="text-[10.5px] sm:text-xs text-slate-300 font-medium truncate">
+              ফ্লেক্সিলোড, ড্রাইভ অফার, কমিশন রুলস, নোটিশ ও সার্ভিস পরিচালনা
+            </p>
+          </div>
         </div>
-        <div className="flex gap-2 shrink-0">
-          <button 
+        <div className="flex items-center gap-2 shrink-0">
+          <button
             type="button"
             onClick={fetchData}
-            className="p-3 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-2xl transition flex items-center gap-2 text-xs font-bold border border-slate-750 active:scale-95 cursor-pointer"
-            title="ডাটা রিফ্রেশ"
+            disabled={loading}
+            className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600/80 text-white text-xs font-black flex items-center gap-1.5 transition active:scale-95 cursor-pointer disabled:opacity-60"
           >
-            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-            রিফ্রেশ
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <span>রিফ্রেশ</span>
           </button>
-          {activeSection ? (
-            <button 
-              type="button"
-              onClick={() => setActiveSection(null)}
-              className="p-3 bg-amber-500 hover:bg-amber-600 text-slate-950 rounded-2xl transition flex items-center gap-2 text-xs font-black shadow-md active:scale-95 cursor-pointer"
-            >
-              <ArrowLeft className="w-4 h-4" />
-              ফিরে যান (ড্যাশবোর্ড)
-            </button>
-          ) : (
-            <button 
-              type="button"
-              onClick={onClose}
-              className="p-3 bg-slate-850 hover:bg-slate-800 text-slate-300 rounded-2xl transition flex items-center gap-2 text-xs font-bold border border-slate-800 active:scale-95 cursor-pointer"
-            >
-              প্যানেল বন্ধ করুন
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-rose-600 border border-slate-600/80 hover:border-rose-500 text-white text-xs font-black transition active:scale-95 cursor-pointer"
+          >
+            প্যানেল বন্ধ করুন
+          </button>
         </div>
       </div>
 
-      {/* Main Dashboard (8 Boxes Layout - Highly Interactive Grid) */}
+      {/* Main Dashboard */}
       {!activeSection ? (
-        <div className="space-y-6">
-          
-          {/* Quick Stats Banner */}
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-            <div className="bg-gradient-to-br from-indigo-50/70 to-blue-50/50 border border-indigo-100/60 p-4 rounded-3xl text-left shadow-2xs">
-              <span className="text-[10px] text-indigo-500 font-extrabold tracking-wider uppercase font-mono block">পেন্ডিং রিচার্জ রিকোয়েস্ট</span>
-              <span className="text-2xl font-black text-indigo-950 block mt-1 font-sans">
-                {pendingRequestsCount} <span className="text-xs text-indigo-600 font-bold font-sans">টি বাকি</span>
-              </span>
-            </div>
-            <div className="bg-gradient-to-br from-emerald-50/70 to-teal-50/50 border border-emerald-100/60 p-4 rounded-3xl text-left shadow-2xs">
-              <span className="text-[10px] text-emerald-500 font-extrabold tracking-wider uppercase font-mono block">সচল ইন্টারনেট ও মিনিট অফার</span>
-              <span className="text-2xl font-black text-emerald-950 block mt-1 font-sans">
-                {totalOffersCount} <span className="text-xs text-emerald-600 font-bold font-sans">টি লাইভ</span>
-              </span>
-            </div>
-            <div className="bg-gradient-to-br from-purple-50/70 to-fuchsia-50/50 border border-purple-100/60 p-4 rounded-3xl text-left shadow-2xs">
-              <span className="text-[10px] text-purple-500 font-extrabold tracking-wider uppercase font-mono block">সক্রিয় ক্যাশব্যাক অফার রুলস</span>
-              <span className="text-2xl font-black text-purple-950 block mt-1 font-sans">
-                {activeRulesCount} <span className="text-xs text-purple-600 font-bold font-sans">টি সচল</span>
-              </span>
-            </div>
-            <div className="bg-gradient-to-br from-amber-50/70 to-yellow-50/50 border border-amber-100/60 p-4 rounded-3xl text-left shadow-2xs">
-              <span className="text-[10px] text-amber-500 font-extrabold tracking-wider uppercase font-mono block">টেলিকম সচল নোটিশ সংখ্যা</span>
-              <span className="text-2xl font-black text-amber-950 block mt-1 font-sans">
-                {totalNoticesCount} <span className="text-xs text-amber-600 font-bold font-sans">টি বোর্ড</span>
-              </span>
-            </div>
+        <div className="space-y-4">
+          {/* Top 4 Quick KPI Summary Boxes (Always 4 in one row) */}
+          <div className="grid grid-cols-4 gap-1.5 sm:gap-3">
+            <button
+              type="button"
+              onClick={() => setActiveSection('pending')}
+              className="bg-indigo-50/80 hover:bg-indigo-100/70 border border-indigo-200/80 rounded-xl sm:rounded-2xl p-2 sm:p-3.5 text-left shadow-2xs transition hover:shadow-md active:scale-98 cursor-pointer flex flex-col justify-between"
+            >
+              <p className="text-[8.5px] sm:text-[11px] font-black text-indigo-800 leading-tight line-clamp-2">
+                পেন্ডিং রিচার্জ রিকোয়েস্ট
+              </p>
+              <div className="mt-1 sm:mt-2 flex items-baseline gap-1 flex-wrap">
+                <span className="text-sm sm:text-2xl font-black text-slate-900 font-mono leading-none">{pendingRequestsCount}</span>
+                <span className="text-[8px] sm:text-xs font-black text-indigo-600">টি বাকি</span>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveSection('offers')}
+              className="bg-emerald-50/80 hover:bg-emerald-100/70 border border-emerald-200/80 rounded-xl sm:rounded-2xl p-2 sm:p-3.5 text-left shadow-2xs transition hover:shadow-md active:scale-98 cursor-pointer flex flex-col justify-between"
+            >
+              <p className="text-[8.5px] sm:text-[11px] font-black text-emerald-800 leading-tight line-clamp-2">
+                সচল ইন্টারনেট ও মিনিট অফার
+              </p>
+              <div className="mt-1 sm:mt-2 flex items-baseline gap-1 flex-wrap">
+                <span className="text-sm sm:text-2xl font-black text-slate-900 font-mono leading-none">{totalOffersCount}</span>
+                <span className="text-[8px] sm:text-xs font-black text-emerald-600">টি লাইভ</span>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveSection('cashback_rules')}
+              className="bg-purple-50/80 hover:bg-purple-100/70 border border-purple-200/80 rounded-xl sm:rounded-2xl p-2 sm:p-3.5 text-left shadow-2xs transition hover:shadow-md active:scale-98 cursor-pointer flex flex-col justify-between"
+            >
+              <p className="text-[8.5px] sm:text-[11px] font-black text-purple-800 leading-tight line-clamp-2">
+                সক্রিয় ক্যাশব্যাক অফার রুলস
+              </p>
+              <div className="mt-1 sm:mt-2 flex items-baseline gap-1 flex-wrap">
+                <span className="text-sm sm:text-2xl font-black text-slate-900 font-mono leading-none">{activeRulesCount}</span>
+                <span className="text-[8px] sm:text-xs font-black text-purple-600">টি সচল</span>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveSection('notices')}
+              className="bg-amber-50/80 hover:bg-amber-100/70 border border-amber-200/80 rounded-xl sm:rounded-2xl p-2 sm:p-3.5 text-left shadow-2xs transition hover:shadow-md active:scale-98 cursor-pointer flex flex-col justify-between"
+            >
+              <p className="text-[8.5px] sm:text-[11px] font-black text-amber-800 leading-tight line-clamp-2">
+                টেলিকম সচল নোটিশ সংখ্যা
+              </p>
+              <div className="mt-1 sm:mt-2 flex items-baseline gap-1 flex-wrap">
+                <span className="text-sm sm:text-2xl font-black text-slate-900 font-mono leading-none">{totalNoticesCount}</span>
+                <span className="text-[8px] sm:text-xs font-black text-amber-600">টি বোর্ড</span>
+              </div>
+            </button>
           </div>
 
-          {/* Core 5 Master Control Modules */}
+          {/* Core 5 Master Control Modules (Always 5 in one row) */}
           <div>
-            <div className="flex justify-between items-center mb-3">
-              <h3 className="text-xs font-black text-slate-700 uppercase tracking-wider font-sans">টেলিকম এডমিন কন্ট্রোল প্যানেল (৫টি সেকশন)</h3>
-              <span className="text-[10px] font-extrabold text-indigo-600 bg-indigo-50 px-2.5 py-0.5 rounded-full border border-indigo-100">
+            <div className="flex justify-between items-center mb-2 gap-2">
+              <h3 className="text-xs sm:text-sm font-black text-slate-800 tracking-tight font-sans">টেলিকম এডমিন কন্ট্রোল প্যানেল (৫টি সেকশন)</h3>
+              <span className="text-[9.5px] sm:text-[10px] font-extrabold text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded-full border border-indigo-100 shrink-0">
                 সুসংগঠিত ও দ্রুত এক্সেস
               </span>
             </div>
             
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+            <div className="grid grid-cols-5 gap-1 sm:gap-2.5">
               
               {/* Box 1: Pending Requests & Approvals */}
               <button
+                type="button"
                 onClick={() => setActiveSection('pending')}
-                className="group relative bg-white hover:bg-indigo-50/40 border-2 border-slate-200/90 hover:border-indigo-500 rounded-2xl p-3.5 text-left transition-all duration-200 hover:shadow-md active:scale-98 cursor-pointer flex flex-col justify-between min-h-[140px] w-full"
+                className="group relative bg-white hover:bg-indigo-50/40 border border-slate-200/90 hover:border-indigo-500 rounded-xl sm:rounded-2xl p-1.5 sm:p-3.5 text-center sm:text-left transition-all duration-200 hover:shadow-md active:scale-98 cursor-pointer flex flex-col items-center sm:items-stretch justify-between min-h-[88px] sm:min-h-[126px] w-full"
               >
-                <div className="flex items-center justify-between w-full">
-                  <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-indigo-500 to-indigo-600 text-white flex items-center justify-center group-hover:scale-105 transition-all shrink-0 shadow-xs">
-                    <Clock className="w-5 h-5" />
+                <div className="flex flex-col sm:flex-row items-center sm:justify-between gap-1 w-full">
+                  <div className="w-7 h-7 sm:w-9 sm:h-9 rounded-lg sm:rounded-xl bg-gradient-to-br from-indigo-500 to-indigo-600 text-white flex items-center justify-center group-hover:scale-105 transition-all shrink-0 shadow-xs">
+                    <Clock className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                   </div>
                   {pendingRequestsCount > 0 ? (
-                    <span className="px-2 py-0.5 bg-rose-500 text-white text-[10px] font-black rounded-full animate-pulse flex items-center gap-1 shrink-0">
-                      <span className="relative flex h-1.5 w-1.5">
-                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-white opacity-75"></span>
-                        <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-white"></span>
-                      </span>
-                      {pendingRequestsCount}টি বাকি
+                    <span className="px-1 sm:px-2 py-0.5 bg-rose-500 text-white text-[7px] sm:text-[9.5px] font-black rounded-full animate-pulse flex items-center gap-0.5 shrink-0 max-w-full truncate">
+                      {pendingRequestsCount}টি
                     </span>
                   ) : (
-                    <span className="px-2 py-0.5 bg-emerald-50 text-emerald-700 text-[10px] font-bold rounded-full border border-emerald-200/60 shrink-0">
+                    <span className="px-1 sm:px-2 py-0.5 bg-emerald-50 text-emerald-700 text-[7px] sm:text-[9.5px] font-bold rounded-full border border-emerald-200/60 shrink-0">
                       সব শেষ
                     </span>
                   )}
                 </div>
-                <div className="mt-2.5 min-w-0">
-                  <h4 className="text-sm font-black text-slate-900 leading-tight tracking-tight">
+                <div className="mt-1 sm:mt-2 min-w-0 w-full">
+                  <h4 className="text-[9px] sm:text-xs font-black text-slate-900 leading-[1.2] tracking-tight line-clamp-2">
                     ১. পেন্ডিং রিকোয়েস্ট
                   </h4>
-                  <p className="text-[10.5px] text-slate-500 mt-1 font-medium line-clamp-1">
+                  <p className="hidden sm:block text-[10px] text-slate-500 mt-0.5 font-medium line-clamp-1">
                     ফ্লেক্সিলোড ও প্যাক অনুমোদন
                   </p>
                 </div>
-                <div className="text-[10px] text-indigo-600 font-extrabold mt-2 flex items-center gap-0.5 group-hover:translate-x-1 transition shrink-0">
-                  পেন্ডিং তালিকা দেখুন ➜
+                <div className="text-[7.5px] sm:text-[10px] text-indigo-600 font-extrabold mt-1 sm:mt-2 flex items-center justify-center sm:justify-start gap-0.5 group-hover:translate-x-0.5 transition shrink-0 truncate">
+                  <span className="sm:hidden">দেখুন ➜</span>
+                  <span className="hidden sm:inline">পেন্ডিং তালিকা দেখুন ➜</span>
                 </div>
               </button>
 
               {/* Box 2: Offers & Packages */}
               <button
+                type="button"
                 onClick={() => setActiveSection('offers')}
-                className="group relative bg-white hover:bg-emerald-50/40 border-2 border-slate-200/90 hover:border-emerald-500 rounded-2xl p-3.5 text-left transition-all duration-200 hover:shadow-md active:scale-98 cursor-pointer flex flex-col justify-between min-h-[140px] w-full"
+                className="group relative bg-white hover:bg-emerald-50/40 border border-slate-200/90 hover:border-emerald-500 rounded-xl sm:rounded-2xl p-1.5 sm:p-3.5 text-center sm:text-left transition-all duration-200 hover:shadow-md active:scale-98 cursor-pointer flex flex-col items-center sm:items-stretch justify-between min-h-[88px] sm:min-h-[126px] w-full"
               >
-                <div className="flex items-center justify-between w-full">
-                  <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-emerald-500 to-teal-600 text-white flex items-center justify-center group-hover:scale-105 transition-all shrink-0 shadow-xs">
-                    <Plus className="w-5 h-5" />
+                <div className="flex flex-col sm:flex-row items-center sm:justify-between gap-1 w-full">
+                  <div className="w-7 h-7 sm:w-9 sm:h-9 rounded-lg sm:rounded-xl bg-gradient-to-br from-emerald-500 to-teal-600 text-white flex items-center justify-center group-hover:scale-105 transition-all shrink-0 shadow-xs">
+                    <Plus className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                   </div>
-                  <span className="px-2 py-0.5 bg-emerald-50 text-emerald-700 text-[10px] font-extrabold rounded-full border border-emerald-200/60 shrink-0">
+                  <span className="px-1 sm:px-2 py-0.5 bg-emerald-50 text-emerald-700 text-[7px] sm:text-[9.5px] font-extrabold rounded-full border border-emerald-200/60 shrink-0 max-w-full truncate">
                     {totalOffersCount}টি লাইভ
                   </span>
                 </div>
-                <div className="mt-2.5 min-w-0">
-                  <h4 className="text-sm font-black text-slate-900 leading-tight tracking-tight">
+                <div className="mt-1 sm:mt-2 min-w-0 w-full">
+                  <h4 className="text-[9px] sm:text-xs font-black text-slate-900 leading-[1.2] tracking-tight line-clamp-2">
                     ২. অফার ও ড্রাইভ প্যাক
                   </h4>
-                  <p className="text-[10.5px] text-slate-500 mt-1 font-medium line-clamp-1">
+                  <p className="hidden sm:block text-[10px] text-slate-500 mt-0.5 font-medium line-clamp-1">
                     ইন্টারনেট, মিনিট ও বান্ডেল প্যাক
                   </p>
                 </div>
-                <div className="text-[10px] text-emerald-600 font-extrabold mt-2 flex items-center gap-0.5 group-hover:translate-x-1 transition shrink-0">
-                  অফার ম্যানেজমেন্ট ➜
+                <div className="text-[7.5px] sm:text-[10px] text-emerald-600 font-extrabold mt-1 sm:mt-2 flex items-center justify-center sm:justify-start gap-0.5 group-hover:translate-x-0.5 transition shrink-0 truncate">
+                  <span className="sm:hidden">অফার ➜</span>
+                  <span className="hidden sm:inline">অফার ম্যানেজমেন্ট ➜</span>
                 </div>
               </button>
 
               {/* Box 3: Master Commission & Cashback Settings */}
               <button
+                type="button"
                 onClick={() => setActiveSection('rates')}
-                className="group relative bg-white hover:bg-violet-50/40 border-2 border-slate-200/90 hover:border-violet-500 rounded-2xl p-3.5 text-left transition-all duration-200 hover:shadow-md active:scale-98 cursor-pointer flex flex-col justify-between min-h-[140px] w-full"
+                className="group relative bg-white hover:bg-violet-50/40 border border-slate-200/90 hover:border-violet-500 rounded-xl sm:rounded-2xl p-1.5 sm:p-3.5 text-center sm:text-left transition-all duration-200 hover:shadow-md active:scale-98 cursor-pointer flex flex-col items-center sm:items-stretch justify-between min-h-[88px] sm:min-h-[126px] w-full"
               >
-                <div className="flex items-center justify-between w-full">
-                  <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-violet-500 to-purple-600 text-white flex items-center justify-center group-hover:scale-105 transition-all shrink-0 shadow-xs">
-                    <Gift className="w-5 h-5" />
+                <div className="flex flex-col sm:flex-row items-center sm:justify-between gap-1 w-full">
+                  <div className="w-7 h-7 sm:w-9 sm:h-9 rounded-lg sm:rounded-xl bg-gradient-to-br from-violet-500 to-purple-600 text-white flex items-center justify-center group-hover:scale-105 transition-all shrink-0 shadow-xs">
+                    <Gift className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                   </div>
-                  <span className="px-2 py-0.5 bg-violet-50 text-violet-700 text-[10px] font-extrabold rounded-full border border-violet-200/60 shrink-0">
-                    কমিশন ও বোনাস
+                  <span className="px-1 sm:px-2 py-0.5 bg-violet-50 text-violet-700 text-[7px] sm:text-[9.5px] font-extrabold rounded-full border border-violet-200/60 shrink-0 max-w-full truncate">
+                    কমিশন
                   </span>
                 </div>
-                <div className="mt-2.5 min-w-0">
-                  <h4 className="text-sm font-black text-slate-900 leading-tight tracking-tight">
+                <div className="mt-1 sm:mt-2 min-w-0 w-full">
+                  <h4 className="text-[9px] sm:text-xs font-black text-slate-900 leading-[1.2] tracking-tight line-clamp-2">
                     ৩. কমিশন ও ক্যাশব্যাক
                   </h4>
-                  <p className="text-[10.5px] text-slate-500 mt-1 font-medium line-clamp-1">
+                  <p className="hidden sm:block text-[10px] text-slate-500 mt-0.5 font-medium line-clamp-1">
                     ডিফল্ট রেট %, স্ল্যাব ও ক্যাশব্যাক
                   </p>
                 </div>
-                <div className="text-[10px] text-violet-600 font-extrabold mt-2 flex items-center gap-0.5 group-hover:translate-x-1 transition shrink-0">
-                  কমিশন সেটআপ ➜
+                <div className="text-[7.5px] sm:text-[10px] text-violet-600 font-extrabold mt-1 sm:mt-2 flex items-center justify-center sm:justify-start gap-0.5 group-hover:translate-x-0.5 transition shrink-0 truncate">
+                  <span className="sm:hidden">সেটআপ ➜</span>
+                  <span className="hidden sm:inline">কমিশন সেটআপ ➜</span>
                 </div>
               </button>
 
               {/* Box 4: Notices, Banners & Scrolling Ticker */}
               <button
+                type="button"
                 onClick={() => setActiveSection('notices')}
-                className="group relative bg-white hover:bg-amber-50/40 border-2 border-slate-200/90 hover:border-amber-500 rounded-2xl p-3.5 text-left transition-all duration-200 hover:shadow-md active:scale-98 cursor-pointer flex flex-col justify-between min-h-[140px] w-full"
+                className="group relative bg-white hover:bg-amber-50/40 border border-slate-200/90 hover:border-amber-500 rounded-xl sm:rounded-2xl p-1.5 sm:p-3.5 text-center sm:text-left transition-all duration-200 hover:shadow-md active:scale-98 cursor-pointer flex flex-col items-center sm:items-stretch justify-between min-h-[88px] sm:min-h-[126px] w-full"
               >
-                <div className="flex items-center justify-between w-full">
-                  <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-amber-500 to-orange-600 text-white flex items-center justify-center group-hover:scale-105 transition-all shrink-0 shadow-xs">
-                    <Megaphone className="w-5 h-5" />
+                <div className="flex flex-col sm:flex-row items-center sm:justify-between gap-1 w-full">
+                  <div className="w-7 h-7 sm:w-9 sm:h-9 rounded-lg sm:rounded-xl bg-gradient-to-br from-amber-500 to-orange-600 text-white flex items-center justify-center group-hover:scale-105 transition-all shrink-0 shadow-xs">
+                    <Megaphone className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                   </div>
-                  <span className="px-2 py-0.5 bg-amber-50 text-amber-700 text-[10px] font-extrabold rounded-full border border-amber-200/60 shrink-0">
-                    নোটিশ ও ব্যানার
+                  <span className="px-1 sm:px-2 py-0.5 bg-amber-50 text-amber-700 text-[7px] sm:text-[9.5px] font-extrabold rounded-full border border-amber-200/60 shrink-0 max-w-full truncate">
+                    নোটিশ
                   </span>
                 </div>
-                <div className="mt-2.5 min-w-0">
-                  <h4 className="text-sm font-black text-slate-900 leading-tight tracking-tight">
-                    ৪. নোটিশ, ব্যানার ও স্লাইডার
+                <div className="mt-1 sm:mt-2 min-w-0 w-full">
+                  <h4 className="text-[9px] sm:text-xs font-black text-slate-900 leading-[1.2] tracking-tight line-clamp-2">
+                    ৪. নোটিশ ও ব্যানার
                   </h4>
-                  <p className="text-[10.5px] text-slate-500 mt-1 font-medium line-clamp-1">
+                  <p className="hidden sm:block text-[10px] text-slate-500 mt-0.5 font-medium line-clamp-1">
                     স্ক্রলিং ঘোষণা ও প্রোমো ব্যানার
                   </p>
                 </div>
-                <div className="text-[10px] text-amber-600 font-extrabold mt-2 flex items-center gap-0.5 group-hover:translate-x-1 transition shrink-0">
-                  পাবলিশার বোর্ড ➜
+                <div className="text-[7.5px] sm:text-[10px] text-amber-600 font-extrabold mt-1 sm:mt-2 flex items-center justify-center sm:justify-start gap-0.5 group-hover:translate-x-0.5 transition shrink-0 truncate">
+                  <span className="sm:hidden">বোর্ড ➜</span>
+                  <span className="hidden sm:inline">পাবলিশার বোর্ড ➜</span>
                 </div>
               </button>
 
               {/* Box 5: Transactions History & Member Wallet Adjust */}
               <button
+                type="button"
                 onClick={() => setActiveSection('history')}
-                className="group relative bg-white hover:bg-blue-50/40 border-2 border-slate-200/90 hover:border-blue-500 rounded-2xl p-3.5 text-left transition-all duration-200 hover:shadow-md active:scale-98 cursor-pointer flex flex-col justify-between min-h-[140px] w-full"
+                className="group relative bg-white hover:bg-blue-50/40 border border-slate-200/90 hover:border-blue-500 rounded-xl sm:rounded-2xl p-1.5 sm:p-3.5 text-center sm:text-left transition-all duration-200 hover:shadow-md active:scale-98 cursor-pointer flex flex-col items-center sm:items-stretch justify-between min-h-[88px] sm:min-h-[126px] w-full"
               >
-                <div className="flex items-center justify-between w-full">
-                  <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-blue-600 to-indigo-700 text-white flex items-center justify-center group-hover:scale-105 transition-all shrink-0 shadow-xs">
-                    <FileText className="w-5 h-5" />
+                <div className="flex flex-col sm:flex-row items-center sm:justify-between gap-1 w-full">
+                  <div className="w-7 h-7 sm:w-9 sm:h-9 rounded-lg sm:rounded-xl bg-gradient-to-br from-blue-600 to-indigo-700 text-white flex items-center justify-center group-hover:scale-105 transition-all shrink-0 shadow-xs">
+                    <FileText className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                   </div>
-                  <span className="px-2 py-0.5 bg-blue-50 text-blue-700 text-[10px] font-extrabold rounded-full border border-blue-200/60 shrink-0">
-                    খতিয়ান ও ফান্ড
+                  <span className="px-1 sm:px-2 py-0.5 bg-blue-50 text-blue-700 text-[7px] sm:text-[9.5px] font-extrabold rounded-full border border-blue-200/60 shrink-0 max-w-full truncate">
+                    খতিয়ান
                   </span>
                 </div>
-                <div className="mt-2.5 min-w-0">
-                  <h4 className="text-sm font-black text-slate-900 leading-tight tracking-tight">
-                    ৫. ইতিহাস ও ব্যালেন্স সমন্বয়
+                <div className="mt-1 sm:mt-2 min-w-0 w-full">
+                  <h4 className="text-[9px] sm:text-xs font-black text-slate-900 leading-[1.2] tracking-tight line-clamp-2">
+                    ৫. ইতিহাস ও ব্যালেন্স
                   </h4>
-                  <p className="text-[10.5px] text-slate-500 mt-1 font-medium line-clamp-1">
+                  <p className="hidden sm:block text-[10px] text-slate-500 mt-0.5 font-medium line-clamp-1">
                     ট্রানজেকশন লগস ও ব্যালেন্স এডিটর
                   </p>
                 </div>
-                <div className="text-[10px] text-blue-600 font-extrabold mt-2 flex items-center gap-0.5 group-hover:translate-x-1 transition shrink-0">
-                  হিসাব ও সমন্বয় ➜
+                <div className="text-[7.5px] sm:text-[10px] text-blue-600 font-extrabold mt-1 sm:mt-2 flex items-center justify-center sm:justify-start gap-0.5 group-hover:translate-x-0.5 transition shrink-0 truncate">
+                  <span className="sm:hidden">হিসাব ➜</span>
+                  <span className="hidden sm:inline">হিসাব ও সমন্বয় ➜</span>
                 </div>
               </button>
 
+            </div>
+          </div>
+
+          {/* Comprehensive 20-Card Telecom Audit & Stats Matrix (4 per row mobile, 5 per row desktop) */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between px-1">
+              <h3 className="text-xs font-black text-slate-800 flex items-center gap-1.5 uppercase tracking-wide">
+                <span>📊</span> BNB টেলিকম বিস্তারিত অডিট ও হিসাব মেট্রিক্স (২০টি সেকশন)
+              </h3>
+              <span className="text-[9.5px] sm:text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200 shrink-0">
+                রিয়েল-টাইম সিঙ্কড
+              </span>
+            </div>
+
+            <div className="grid grid-cols-4 sm:grid-cols-5 gap-1 sm:gap-2">
+              {[
+                { label: '১. মোট লেনদেন', val: `৳${localTransactions.filter((t: any) => (t.type||'').toLowerCase().includes('recharge') || (t.category||'').toLowerCase().includes('recharge') || t.isAutoRecharge).reduce((s, t) => s + Number(t.amount || t.bdtAmount || 0), 0).toLocaleString('bn-BD')}`, sub: `${localTransactions.filter((t: any) => (t.type||'').toLowerCase().includes('recharge') || (t.category||'').toLowerCase().includes('recharge') || t.isAutoRecharge).length}টি লেনদেন`, bg: 'bg-emerald-50/80 border-emerald-200 text-emerald-950', icon: '📥' },
+                { label: '২. সফল রিচার্জ', val: `৳${localTransactions.filter((t: any) => ((t.type||'').toLowerCase().includes('recharge') || (t.category||'').toLowerCase().includes('recharge') || t.isAutoRecharge) && (t.status === 'success' || t.status === 'approved')).reduce((s, t) => s + Number(t.amount || t.bdtAmount || 0), 0).toLocaleString('bn-BD')}`, sub: `${localTransactions.filter((t: any) => ((t.type||'').toLowerCase().includes('recharge') || (t.category||'').toLowerCase().includes('recharge') || t.isAutoRecharge) && (t.status === 'success' || t.status === 'approved')).length}টি সফল`, bg: 'bg-teal-50/80 border-teal-200 text-teal-950', icon: '✅' },
+                { label: '৩. পেন্ডিং', val: `${pendingRequestsCount}টি`, sub: 'অপেক্ষমাণ', bg: 'bg-amber-50/80 border-amber-200 text-amber-950', icon: '⏳' },
+                { label: '৪. ব্যর্থ / বাতিল', val: `৳${localTransactions.filter((t: any) => ((t.type||'').toLowerCase().includes('recharge') || (t.category||'').toLowerCase().includes('recharge') || t.isAutoRecharge) && (t.status === 'rejected' || t.status === 'failed')).reduce((s, t) => s + Number(t.amount || t.bdtAmount || 0), 0).toLocaleString('bn-BD')}`, sub: `${localTransactions.filter((t: any) => ((t.type||'').toLowerCase().includes('recharge') || (t.category||'').toLowerCase().includes('recharge') || t.isAutoRecharge) && (t.status === 'rejected' || t.status === 'failed')).length}টি বাতিল`, bg: 'bg-rose-50/80 border-rose-200 text-rose-950', icon: '❌' },
+                { label: '৫. ফ্লেক্সিলোড', val: `৳${localTransactions.filter((t: any) => ((t.type||'').toLowerCase().includes('recharge') || (t.category||'').toLowerCase().includes('recharge') || t.isAutoRecharge) && !(t.description||'').toLowerCase().includes('alap') && !(t.description||'').toLowerCase().includes('brilliant')).reduce((s, t) => s + Number(t.amount || t.bdtAmount || 0), 0).toLocaleString('bn-BD')}`, sub: 'সাধারণ রিচার্জ', bg: 'bg-sky-50/80 border-sky-200 text-sky-950', icon: '📱' },
+                { label: '৬. আলাপ রিচার্জ', val: `৳${localTransactions.filter((t: any) => (t.description||'').toLowerCase().includes('alap') || (t.description||'').toLowerCase().includes('আলাপ')).reduce((s, t) => s + Number(t.amount || t.bdtAmount || 0), 0).toLocaleString('bn-BD')}`, sub: 'আলাপ অ্যাপ', bg: 'bg-indigo-50/80 border-indigo-200 text-indigo-950', icon: '📞' },
+                { label: '৭. ব্রিলিয়ান্ট', val: `৳${localTransactions.filter((t: any) => (t.description||'').toLowerCase().includes('brilliant') || (t.description||'').toLowerCase().includes('ব্রিলিয়ান্ট')).reduce((s, t) => s + Number(t.amount || t.bdtAmount || 0), 0).toLocaleString('bn-BD')}`, sub: 'কলিং অ্যাপ', bg: 'bg-violet-50/80 border-violet-200 text-violet-950', icon: '🌐' },
+                { label: '৮. এমবি প্যাক', val: `৳${localTransactions.filter((t: any) => (t.description||'').toLowerCase().includes('mb') || (t.description||'').toLowerCase().includes('internet')).reduce((s, t) => s + Number(t.amount || t.bdtAmount || 0), 0).toLocaleString('bn-BD')}`, sub: 'ডাটা প্যাক', bg: 'bg-blue-50/80 border-blue-200 text-blue-950', icon: '📶' },
+                { label: '৯. মিনিট প্যাক', val: `৳${localTransactions.filter((t: any) => (t.description||'').toLowerCase().includes('minute') || (t.description||'').toLowerCase().includes('মিনিট')).reduce((s, t) => s + Number(t.amount || t.bdtAmount || 0), 0).toLocaleString('bn-BD')}`, sub: 'টকটাইম প্যাক', bg: 'bg-cyan-50/80 border-cyan-200 text-cyan-950', icon: '⏱️' },
+                { label: '১০. ড্রাইভ অফার', val: `৳${localTransactions.filter((t: any) => (t.description||'').toLowerCase().includes('drive') || (t.description||'').toLowerCase().includes('ড্রাইভ')).reduce((s, t) => s + Number(t.amount || t.bdtAmount || 0), 0).toLocaleString('bn-BD')}`, sub: 'স্পেশাল অফার', bg: 'bg-fuchsia-50/80 border-fuchsia-200 text-fuchsia-950', icon: '⚡' },
+                { label: '১১. এক্সচেঞ্জ', val: `৳${localTransactions.filter((t: any) => (t.description||'').toLowerCase().includes('exchange') || (t.type||'').toLowerCase().includes('exchange')).reduce((s, t) => s + Number(t.amount || t.bdtAmount || 0), 0).toLocaleString('bn-BD')}`, sub: 'ট্রান্সফার', bg: 'bg-purple-50/80 border-purple-200 text-purple-950', icon: '🔄' },
+                { label: '১২. নিট লাভ', val: `৳${localTransactions.filter((t: any) => t.status === 'success' || t.status === 'approved').reduce((s, t: any) => s + Number(t.commission || t.profit || Number(t.amount || 0) * 0.02 || 0), 0).toLocaleString('bn-BD')}`, sub: 'কমিশন/লাভ', bg: 'bg-emerald-100/90 border-emerald-300 text-emerald-950 font-black', icon: '💰' },
+                { label: '১৩. ক্যাশব্যাক', val: `৳${localTransactions.filter((t: any) => t.cashback || t.rechargeCashback).reduce((s, t: any) => s + Number(t.cashback || t.rechargeCashback || 0), 0).toLocaleString('bn-BD')}`, sub: 'সদস্য বোনাস', bg: 'bg-amber-100/90 border-amber-300 text-amber-950', icon: '🎁' },
+                { label: '১৪. সচল অফার', val: `${totalOffersCount}টি`, sub: 'লাইভ ডিল', bg: 'bg-teal-100/80 border-teal-300 text-teal-950', icon: '🏷️' },
+                { label: '১৫. রুলস সংখ্যা', val: `${activeRulesCount}টি`, sub: 'স্লাব ও রুলস', bg: 'bg-indigo-100/80 border-indigo-300 text-indigo-950', icon: '⚙️' },
+                { label: '১৬. নোটিশ বোর্ড', val: `${totalNoticesCount}টি`, sub: 'সচল ঘোষণা', bg: 'bg-amber-50 border-amber-200 text-amber-950', icon: '📢' },
+                { label: '১৭. সমন্বয় লগ', val: `${localTransactions.length}টি`, sub: 'মোট রেকর্ড', bg: 'bg-slate-100 border-slate-300 text-slate-900', icon: '📊' },
+                { label: '১৮. গেটওয়ে', val: '24/7 সচল', sub: 'অটো সিস্টেম', bg: 'bg-emerald-50 border-emerald-200 text-emerald-950', icon: '🟢' },
+                { label: '১৯. দৈনিক ট্রাফিক', val: `${localTransactions.filter((t: any) => t.date === new Date().toLocaleDateString('bn-BD')).length}টি`, sub: 'আজকের সংখ্যা', bg: 'bg-blue-50 border-blue-200 text-blue-950', icon: '📈' },
+                { label: '২০. কমিশন রেট', val: `${mobRechargePct}%`, sub: 'ডিফল্ট হার', bg: 'bg-purple-50 border-purple-200 text-purple-950', icon: '💎' }
+              ].map((card, idx) => (
+                <div
+                  key={idx}
+                  className={`border rounded-xl sm:rounded-2xl p-1.5 sm:p-2.5 shadow-2xs flex flex-col justify-between transition hover:shadow-md ${card.bg}`}
+                >
+                  <div className="flex items-center justify-between gap-0.5 text-slate-600 mb-0.5">
+                    <span className="text-[8px] sm:text-[10px] font-black truncate">{card.label}</span>
+                    <span className="text-[10px] sm:text-sm shrink-0">{card.icon}</span>
+                  </div>
+                  <p className="text-[10.5px] sm:text-sm font-black font-mono tracking-tight my-0.5 truncate">
+                    {card.val}
+                  </p>
+                  <span className="text-[7.5px] sm:text-[9px] font-bold opacity-80 block truncate">{card.sub}</span>
+                </div>
+              ))}
             </div>
           </div>
         </div>
       ) : (
         <div className="bg-slate-50 rounded-3xl p-1 md:p-2 border border-slate-200/60 shadow-sm">
           
-          {/* Sub-navigation bar if inside related master sections */}
-          {(['rates', 'slabs', 'cashback_rules', 'operators'].includes(activeSection || '')) && (
+          {/* Sub-navigation bar if inside related master rules & settings sections */}
+          {(['rates', 'slabs', 'cashback_rules', 'operators', 'categories', 'services', 'money_exchange_admin'].includes(activeSection || '')) && (
             <div className="bg-violet-900/90 text-white p-2.5 rounded-2xl mb-4 flex items-center gap-2 overflow-x-auto">
-              <span className="text-xs font-black text-amber-300 shrink-0 px-2">কমিশন ও ক্যাশব্যাকঃ</span>
+              <span className="text-xs font-black text-amber-300 shrink-0 px-2">কমিশন ও নিয়মকানুনঃ</span>
               <button
+                type="button"
                 onClick={() => setActiveSection('rates')}
                 className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer whitespace-nowrap ${activeSection === 'rates' ? 'bg-amber-400 text-slate-950 font-black shadow-sm' : 'bg-violet-800/80 hover:bg-violet-700 text-violet-100'}`}
               >
                 📊 ডিফল্ট কমিশন (%)
               </button>
               <button
+                type="button"
                 onClick={() => setActiveSection('slabs')}
                 className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer whitespace-nowrap ${activeSection === 'slabs' ? 'bg-amber-400 text-slate-950 font-black shadow-sm' : 'bg-violet-800/80 hover:bg-violet-700 text-violet-100'}`}
               >
                 🏷️ কুইক রিচার্জ স্ল্যাব
               </button>
               <button
+                type="button"
                 onClick={() => setActiveSection('cashback_rules')}
                 className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer whitespace-nowrap ${activeSection === 'cashback_rules' ? 'bg-amber-400 text-slate-950 font-black shadow-sm' : 'bg-violet-800/80 hover:bg-violet-700 text-violet-100'}`}
               >
                 🎁 ক্যাশব্যাক অফার রুলস
               </button>
               <button
+                type="button"
                 onClick={() => setActiveSection('operators')}
                 className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer whitespace-nowrap ${activeSection === 'operators' ? 'bg-amber-400 text-slate-950 font-black shadow-sm' : 'bg-violet-800/80 hover:bg-violet-700 text-violet-100'}`}
               >
                 📶 অপারেটর ক্যাশব্যাক
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveSection('categories')}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer whitespace-nowrap ${activeSection === 'categories' ? 'bg-amber-400 text-slate-950 font-black shadow-sm' : 'bg-violet-800/80 hover:bg-violet-700 text-violet-100'}`}
+              >
+                ⚙️ অপারেটর ক্যাটাগরি
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveSection('services')}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer whitespace-nowrap ${activeSection === 'services' ? 'bg-amber-400 text-slate-950 font-black shadow-sm' : 'bg-violet-800/80 hover:bg-violet-700 text-violet-100'}`}
+              >
+                🎨 সার্ভিস ও হেল্পলাইন
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveSection('money_exchange_admin')}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer whitespace-nowrap ${activeSection === 'money_exchange_admin' ? 'bg-amber-400 text-slate-950 font-black shadow-sm' : 'bg-violet-800/80 hover:bg-violet-700 text-violet-100'}`}
+              >
+                💸 মানি এক্সচেঞ্জ রেট
               </button>
             </div>
           )}
@@ -1610,18 +1688,21 @@ export default function TelecomAdmin({
             <div className="bg-amber-900/90 text-white p-2.5 rounded-2xl mb-4 flex items-center gap-2 overflow-x-auto">
               <span className="text-xs font-black text-amber-300 shrink-0 px-2">নোটিশ ও প্রমোশনঃ</span>
               <button
+                type="button"
                 onClick={() => setActiveSection('notices')}
                 className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer whitespace-nowrap ${activeSection === 'notices' ? 'bg-amber-400 text-slate-950 font-black shadow-sm' : 'bg-amber-800/80 hover:bg-amber-700 text-amber-100'}`}
               >
                 📢 লাইভ নোটিশ বোর্ড
               </button>
               <button
+                type="button"
                 onClick={() => setActiveSection('ticker')}
                 className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer whitespace-nowrap ${activeSection === 'ticker' ? 'bg-amber-400 text-slate-950 font-black shadow-sm' : 'bg-amber-800/80 hover:bg-amber-700 text-amber-100'}`}
               >
                 📣 স্ক্রলিং এনাউন্সমেন্ট
               </button>
               <button
+                type="button"
                 onClick={() => setActiveSection('banners')}
                 className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer whitespace-nowrap ${activeSection === 'banners' ? 'bg-amber-400 text-slate-950 font-black shadow-sm' : 'bg-amber-800/80 hover:bg-amber-700 text-amber-100'}`}
               >
@@ -1634,12 +1715,14 @@ export default function TelecomAdmin({
             <div className="bg-slate-900 text-white p-2.5 rounded-2xl mb-4 flex items-center gap-2 overflow-x-auto">
               <span className="text-xs font-black text-amber-300 shrink-0 px-2">খতিয়ান ও ব্যালেন্সঃ</span>
               <button
+                type="button"
                 onClick={() => setActiveSection('history')}
                 className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer whitespace-nowrap ${activeSection === 'history' ? 'bg-amber-400 text-slate-950 font-black shadow-sm' : 'bg-slate-800 hover:bg-slate-700 text-slate-200'}`}
               >
                 📜 লেনদেনের ইতিহাস ও লগস
               </button>
               <button
+                type="button"
                 onClick={() => setActiveSection('adjust_balance')}
                 className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer whitespace-nowrap ${activeSection === 'adjust_balance' ? 'bg-amber-400 text-slate-950 font-black shadow-sm' : 'bg-slate-800 hover:bg-slate-700 text-slate-200'}`}
               >
@@ -1681,7 +1764,7 @@ export default function TelecomAdmin({
                   {activeSection === 'slabs' && 'মেম্বারদের মোবাইল রিচার্জ স্ক্রিনে প্রদর্শিত ৪টি কাস্টম স্ল্যাব বাটন ও স্ল্যাব ক্যাশব্যাক কনফিগ করুন।'}
                   {activeSection === 'operators' && 'জিপি, রবি, এয়ারটেল, বাংলালিংক, টেলিটক ও স্কিটো এর ক্যাশব্যাক আলাদাভাবে এডিট করুন।'}
                   {activeSection === 'cashback_rules' && 'নির্দিষ্ট টাকার রিচার্জে মেম্বাররা কত টাকা কমিশন ক্যাশব্যাক পাবেন তা এখান থেকে সেট করুন।'}
-                  {activeSection === 'adjust_balance' && 'সদস্যের মেইন ব্যালেন্স বা টেলিকম ব্যালেন্স সরাসরি চার্জ কর্তন বা ক্যাশব্যাক বোনাস প্রদান।'}
+                  {activeSection === 'adjust_balance' && 'সদস্যের মেইন ব্যালেন্স বা রিচার্জ ব্যালেন্সে সরাসরি চার্জ কর্তন বা ক্যাশব্যাক বোনাস প্রদান।'}
                   {activeSection === 'notices' && 'টেলিকম অফার স্ক্রিনের উপরের সতর্কবার্তা পোস্ট করুন।'}
                   {activeSection === 'history' && 'সফল, পেন্ডিং বা রিজেক্ট হওয়া সকল টেলিকম ট্রানজেকশন ফিল্টার বা সার্চ করতে পারেন।'}
                   {activeSection === 'banners' && 'ইউজারদের টেলিকম ড্যাশবোর্ডের উপরে প্রদর্শিত প্রমোশনাল ব্যানার বা স্লাইড সমূহ পরিচালনা করুন।'}
@@ -1778,7 +1861,7 @@ export default function TelecomAdmin({
                         : 'text-slate-600 hover:bg-slate-200/60'
                     }`}
                   >
-                    <span>💰 টেলিকম ব্যালেন্স ক্যাশ ইন</span>
+                    <span>💰 রিচার্জ ব্যালেন্স ক্যাশ ইন</span>
                     <span className={`px-1.5 py-0.5 text-[9px] rounded-md font-mono ${
                       pendingSubTab === 'add_money' ? 'bg-sky-700 text-white' : 'bg-slate-200 text-slate-700'
                     }`}>
@@ -3403,9 +3486,8 @@ export default function TelecomAdmin({
                           value={adjustWalletType}
                           onChange={(e) => setAdjustWalletType(e.target.value)}
                         >
-                          <option value="telecomBalance">📶 টেলিকম ব্যালেন্স (Telecom Balance)</option>
-                          <option value="balance">💰 মেইন ড্যাশবোর্ড ব্যালেন্স (Main Balance)</option>
-                          <option value="superShopBalance">🛒 সুপার শপ ব্যালেন্স (Super Shop Balance)</option>
+                          <option value="telecomBalance">📱 রিচার্জ ব্যালেন্স (২% বোনাস ওয়ালেট)</option>
+                          <option value="balance">💰 মেইন ওয়ালেট ব্যালেন্স (টেলিকম ড্রাইভ ও সকল সেবা)</option>
                         </select>
                       </div>
 
@@ -3698,298 +3780,6 @@ export default function TelecomAdmin({
                   )}
                 </div>
 
-              </div>
-            )}
-
-            {/* SECTION 9: TELECOM BANNERS SLIDER */}
-            {activeSection === 'banners' && (
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 text-left">
-                {/* Form to Add Banner */}
-                <form onSubmit={handleAddBanner} className="lg:col-span-5 bg-slate-50 border border-slate-200 p-5 rounded-2xl space-y-4 text-xs">
-                  <div className="border-b border-slate-200 pb-2 mb-2">
-                    <h4 className="text-xs font-black text-slate-750 uppercase tracking-wider font-sans">নতুন ব্যানার স্লাইড এড করুন</h4>
-                    <p className="text-[10px] text-slate-550 font-medium">ব্যবহারকারীদের টেলিকম স্ক্রিনের স্লাইডারে এটি প্রদর্শিত হবে।</p>
-                  </div>
-                  
-                  <div className="space-y-1">
-                    <label className="block text-[10px] font-black text-slate-500 uppercase font-mono">ব্যানার ক্যাটাগরি / ট্যাগ</label>
-                    <input
-                      type="text"
-                      className="w-full bg-white border border-slate-200 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs font-bold outline-none"
-                      placeholder="যেমন: স্পেশাল অফার বা ধামাকা অফার"
-                      value={newBannerTag}
-                      onChange={(e) => setNewBannerTag(e.target.value)}
-                    />
-                  </div>
-
-                  <div className="space-y-1">
-                    <label className="block text-[10px] font-black text-slate-500 uppercase font-mono">ব্যানার টাইটেল (Title)</label>
-                    <input
-                      type="text"
-                      className="w-full bg-white border border-slate-200 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs font-bold outline-none"
-                      placeholder="যেমন: বিএনবি টেলিকম ধামাকা অফার"
-                      value={newBannerTitle}
-                      onChange={(e) => setNewBannerTitle(e.target.value)}
-                      required
-                    />
-                  </div>
-
-                  <div className="space-y-1">
-                    <label className="block text-[10px] font-black text-slate-500 uppercase font-mono">ব্যানার বিবরণ (Description)</label>
-                    <input
-                      type="text"
-                      className="w-full bg-white border border-slate-200 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs font-bold outline-none"
-                      placeholder="যেমন: আজীবন মেয়াদসহ সুপার ক্যাশব্যাক ফ্লেক্সিলোড ড্রাইভ!"
-                      value={newBannerDesc}
-                      onChange={(e) => setNewBannerDesc(e.target.value)}
-                      required
-                    />
-                  </div>
-
-                  <div className="space-y-1">
-                    <label className="block text-[10px] font-black text-slate-500 uppercase font-mono">ব্যানার ব্যাকগ্রাউন্ড গ্রাডিয়েন্ট (Tailwind Classes)</label>
-                    <input
-                      type="text"
-                      className="w-full bg-white border border-slate-200 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs font-bold outline-none font-mono"
-                      placeholder="যেমন: from-slate-950 via-cyan-950 to-emerald-950"
-                      value={newBannerGradient}
-                      onChange={(e) => setNewBannerGradient(e.target.value)}
-                    />
-                  </div>
-
-                  <div className="space-y-1">
-                    <label className="block text-[10px] font-black text-slate-500 uppercase font-mono">ব্যানার ইমেজ লিংক (Image URL)</label>
-                    <input
-                      type="text"
-                      className="w-full bg-white border border-slate-200 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs font-bold outline-none"
-                      placeholder="ইমেজ URL দিন"
-                      value={newBannerImage}
-                      onChange={(e) => setNewBannerImage(e.target.value)}
-                    />
-                  </div>
-
-                  <button
-                    type="submit"
-                    className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black transition shadow-sm active:scale-95 cursor-pointer"
-                  >
-                    নতুন স্লাইড সংরক্ষণ করুন 🚀
-                  </button>
-                </form>
-
-                {/* List of active banners */}
-                <div className="lg:col-span-7 space-y-4">
-                  <div className="border-b border-slate-100 pb-2">
-                    <h4 className="text-xs font-black text-slate-750 uppercase tracking-wider font-sans">সচল টেলিকম স্লাইডার ব্যানার সমূহ ({bannersList.length})</h4>
-                  </div>
-                  
-                  <div className="space-y-3 max-h-[380px] overflow-y-auto pr-1">
-                    {bannersList.length === 0 ? (
-                      <div className="text-center py-16 text-slate-400 text-xs font-bold bg-slate-50 border border-dashed border-slate-200 rounded-xl">
-                        টেলিকম সেকশনে বর্তমানে কোনো সচল স্লাইডার ব্যানার নেই।
-                      </div>
-                    ) : (
-                      bannersList.map((banner, idx) => (
-                        <div key={idx} className="bg-slate-50 border border-slate-200 p-3 rounded-xl flex items-center justify-between gap-3 text-xs text-left">
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="text-[8px] bg-slate-200 text-slate-700 font-black px-1.5 py-0.5 rounded uppercase">
-                                {banner.tag}
-                              </span>
-                              <span className="text-[8px] bg-indigo-50 text-indigo-700 font-extrabold px-1.5 py-0.5 rounded font-mono truncate max-w-[120px]">
-                                ID: {banner.id}
-                              </span>
-                            </div>
-                            <h4 className="text-[11px] font-extrabold text-slate-800 mt-1">{banner.title}</h4>
-                            <p className="text-[10px] text-slate-550 leading-relaxed line-clamp-1 mt-0.5">{banner.description}</p>
-                            {banner.image && (
-                              <img src={banner.image} alt="preview" className="h-10 w-24 object-cover rounded-md border border-slate-200 mt-1" referrerPolicy="no-referrer" />
-                            )}
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteBanner(banner.id)}
-                            className="text-rose-500 hover:text-rose-700 p-2 bg-white hover:bg-rose-50 border border-slate-150 rounded-lg transition"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* SECTION 10: SCROLLING TICKER */}
-            {activeSection === 'ticker' && (
-              <div className="space-y-5 text-left max-w-xl mx-auto bg-slate-50 border border-slate-200 p-6 rounded-2xl">
-                <div className="border-b border-slate-200 pb-3">
-                  <h4 className="text-xs font-black text-indigo-950 uppercase tracking-wider font-sans">রানিং এনাউন্সমেন্ট ও স্ক্রলিং টিক্কার টেক্সট</h4>
-                  <p className="text-[10px] text-slate-550 font-semibold leading-relaxed mt-1">
-                    টেলিকম স্ক্রিনের নোটিশ ঘোষণা (ticker) এডিট করতে পারেন যা লাইভ স্ক্রলিং টেক্সট হিসেবে অনবরত চলতে থাকে।
-                  </p>
-                </div>
-
-                <div className="space-y-1 text-xs">
-                  <label className="block text-[10px] font-black text-slate-500 uppercase font-mono">স্ক্রলিং ঘোষণা টেক্সট</label>
-                  <textarea
-                    className="w-full bg-white border border-slate-200 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs font-bold outline-none transition min-h-[110px] leading-relaxed"
-                    placeholder="টেলিকম ফ্লেক্সিলোড ও সুপার ফাস্ট ড্রাইভ অফার গাইড..."
-                    value={tickerText}
-                    onChange={(e) => setTickerText(e.target.value)}
-                    required
-                  />
-                </div>
-
-                <div className="bg-emerald-50 border border-emerald-150 rounded-xl p-3 flex items-start gap-2 text-emerald-800 text-[10px] font-bold">
-                  <span>💡</span>
-                  <p className="leading-normal">এটি সরাসরি সদস্যদের BNB টেলিকম স্ক্রিনের সবুজ রানিং নোটিশ স্ক্রলিং বারে রিয়েল-টাইমে আপডেট হবে।</p>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={handleSaveTicker}
-                  className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black transition shadow-sm active:scale-95 cursor-pointer"
-                >
-                  ঘোষণা টেক্সট লাইভ আপডেট করুন 🚀
-                </button>
-              </div>
-            )}
-
-            {/* SECTION 11: OPERATORS & CATEGORIES MANAGER */}
-            {activeSection === 'categories' && (
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 text-left">
-                {/* Add Category Form */}
-                <form onSubmit={handleAddCategory} className="lg:col-span-5 bg-slate-50 border border-slate-200 p-5 rounded-2xl space-y-4 text-xs">
-                  <div className="border-b border-slate-200 pb-2 mb-2">
-                    <h4 className="text-xs font-black text-slate-750 uppercase tracking-wider font-sans">নতুন অপারেটর / ক্যাটাগরি যোগ করুন</h4>
-                    <p className="text-[10px] text-slate-550 font-medium">টেলিকম স্ক্রিনের নেটওয়ার্ক অপারেটর ফিল্টার বাটন সমূহে এটি যুক্ত হবে।</p>
-                  </div>
-                  
-                  <div className="space-y-1">
-                    <label className="block text-[10px] font-black text-slate-500 uppercase font-mono">অপারেটর আইডি (Operator ID)</label>
-                    <input
-                      type="text"
-                      className="w-full bg-white border border-slate-200 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs font-bold outline-none font-mono"
-                      placeholder="যেমন: Grameenphone বা Robi বা Skitto"
-                      value={newCategoryId}
-                      onChange={(e) => setNewCategoryId(e.target.value)}
-                      required
-                    />
-                  </div>
-
-                  <div className="space-y-1">
-                    <label className="block text-[10px] font-black text-slate-500 uppercase font-mono">অপারেটর লেবেল / নাম (Label Name)</label>
-                    <input
-                      type="text"
-                      className="w-full bg-white border border-slate-200 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs font-bold outline-none"
-                      placeholder="যেমন: GP বা Robi বা Skitto"
-                      value={newCategoryLabel}
-                      onChange={(e) => setNewCategoryLabel(e.target.value)}
-                      required
-                    />
-                  </div>
-
-                  <button
-                    type="submit"
-                    className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black transition shadow-sm active:scale-95 cursor-pointer"
-                  >
-                    অপারেটর ক্যাটাগরি সংরক্ষণ করুন 🚀
-                  </button>
-                </form>
-
-                {/* List of active categories */}
-                <div className="lg:col-span-7 space-y-4">
-                  <div className="border-b border-slate-100 pb-2">
-                    <h4 className="text-xs font-black text-slate-750 uppercase tracking-wider font-sans">সক্রিয় নেটওয়ার্ক অপারেটর তালিকা ({categoriesList.length})</h4>
-                  </div>
-                  
-                  <div className="space-y-2.5 max-h-[380px] overflow-y-auto pr-1">
-                    {categoriesList.length === 0 ? (
-                      <div className="text-center py-16 text-slate-400 text-xs font-bold bg-slate-50 border border-dashed border-slate-200 rounded-xl">
-                        টেলিকম সেকশনে বর্তমানে কোনো কাস্টম অপারেটর সেট করা নেই। (সিস্টেমের ডিফল্ট ৮টি অপারেটর সচল আছে)।
-                      </div>
-                    ) : (
-                      categoriesList.map((cat, idx) => (
-                        <div key={idx} className="bg-slate-50 border border-slate-200 p-3 rounded-xl flex items-center justify-between gap-3 text-xs text-left">
-                          <div className="min-w-0">
-                            <p className="text-xs font-black text-slate-800">{cat.label}</p>
-                            <p className="text-[10px] text-slate-550 font-mono mt-0.5">ID Key: {cat.id}</p>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteCategory(cat.id)}
-                            className="text-rose-500 hover:text-rose-700 p-1.5 bg-white hover:bg-rose-50 border border-slate-150 rounded-lg transition"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* SECTION 12: COMMISSION RATES & DEFAULT PERCENT */}
-            {activeSection === 'rates' && (
-              <div className="space-y-6 text-left max-w-xl mx-auto bg-slate-50 border border-slate-200 p-6 rounded-2xl">
-                <div className="border-b border-slate-200 pb-3">
-                  <h4 className="text-xs font-black text-indigo-950 uppercase tracking-wider font-sans">রিচার্জ ও ডিক্লেয়ার্ড কমিশন লাভ পার্সেন্টেজ হার</h4>
-                  <p className="text-[10px] text-slate-550 font-semibold leading-relaxed mt-1">
-                    গ্রাহকদের রিচার্জ আবেদনের পর স্বয়ংক্রিয়ভাবে প্রদানকৃত লাভ কমিশন পার্সেন্টেজ হার (%) এখানে কনফিগার করুন।
-                  </p>
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs font-bold">
-                  <div className="space-y-1">
-                    <label className="block text-[10px] font-black text-slate-500 uppercase font-mono">মোবাইল রিচার্জ কমিশন (%)</label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      className="w-full bg-white border border-slate-200 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs font-black font-mono outline-none"
-                      value={mobRechargePct}
-                      onChange={(e) => setMobRechargePct(Number(e.target.value) || 0)}
-                    />
-                  </div>
-
-                  <div className="space-y-1">
-                    <label className="block text-[10px] font-black text-slate-500 uppercase font-mono">আলাপ রিচার্জ কমিশন (%)</label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      className="w-full bg-white border border-slate-200 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs font-black font-mono outline-none"
-                      value={alaapRechargePct}
-                      onChange={(e) => setAlaapRechargePct(Number(e.target.value) || 0)}
-                    />
-                  </div>
-
-                  <div className="space-y-1">
-                    <label className="block text-[10px] font-black text-slate-500 uppercase font-mono">ব্রিলিয়ান্ট কমিশন (%)</label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      className="w-full bg-white border border-slate-200 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs font-black font-mono outline-none"
-                      value={brilliantRechargePct}
-                      onChange={(e) => setBrilliantRechargePct(Number(e.target.value) || 0)}
-                    />
-                  </div>
-                </div>
-
-                <div className="bg-amber-50 border border-amber-150 rounded-xl p-3 flex items-start gap-2 text-amber-800 text-[10px] font-bold">
-                  <span>⚠️</span>
-                  <p className="leading-normal">
-                    যদি কোনো ইউজারের প্রোফাইলে স্পেশাল কাস্টম পার্সেন্টেজ সেট করা থাকে (customTelecomPercent), তবে সিস্টেম সেই ইউজারের ক্ষেত্রে ডিফল্ট হারের পরিবর্তে কাস্টম হারটি অগ্রাধিকার দেবে।
-                  </p>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={handleSaveRates}
-                  className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black transition shadow-sm active:scale-95 cursor-pointer"
-                >
-                  কমিশন রেট সংরক্ষণ করুন 🚀
-                </button>
               </div>
             )}
 

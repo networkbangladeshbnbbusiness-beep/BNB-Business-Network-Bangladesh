@@ -1,12 +1,12 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { User, Transaction, AppConfig, SAMITY_MONTHS, SAMITY_YEARS, SAMITY_QUARTERLY_MONTHS, MemberNominee, getUniquePaidMonthsCount, normalizePaidMonthsArray, getEffectiveBalance, getEffectivePaidMonthsList } from '../types';
-import { processUserSamitySavingsAutoDeduction, getUnpaidSamityMonths, isUserMonthPaid, calculateSamityFine, getUserMonthlyInstallmentRate, getUserQuarterlyInstallmentRate, isUserQuarterlyPaid, processQuarterlyInstallmentPayment, processMultipleQuarterlyInstallmentsPayment } from '../lib/samitySavingsEngine';
+import { processUserSamitySavingsAutoDeduction, getUnpaidSamityMonths, isUserMonthPaid, calculateSamityFine, calculateOverdueDaysAndFine, getMemberSamitySummary, memberPaySamityDueFine, getUserMonthlyInstallmentRate, getUserQuarterlyInstallmentRate, isUserQuarterlyPaid, processQuarterlyInstallmentPayment, processMultipleQuarterlyInstallmentsPayment } from '../lib/samitySavingsEngine';
 import { db } from '../lib/firebase';
 import SamityAdmin from './SamityAdmin';
 import SamityInvestmentsView from './SamityInvestmentsView';
 import SamityRequestForm from './SamityRequestForm';
 import UnifiedBackButton from './UnifiedBackButton';
-import { isStandaloneAdminRoute } from '../lib/adminRoute';
+import { isOfficialAdminUser } from '../lib/adminAccessControl';
 import { BNBPaymentReceiptModal, PaymentReceiptData } from './BNBPaymentReceiptModal';
 import { verifyUserPin } from '../lib/memberUtils';
 import { 
@@ -170,9 +170,13 @@ export const SamityScreen = React.memo(function SamityScreen({
     setIsReceiptOpen(true);
   };
 
-  // Samity Screen Internal Back Handler (Closes modals, then returns to main samity view, then allows parent back)
+  // Samity Screen Internal Back Handler (Closes modals step-by-step, then returns to main samity view, then allows parent back)
   useBackHandler(() => {
+    if (customAlert) { setCustomAlert(null); return true; }
     if (isReceiptOpen) { setIsReceiptOpen(false); return true; }
+    if (showExtraInvestModal) { setShowExtraInvestModal(false); return true; }
+    if (showFineDetailModal) { setShowFineDetailModal(false); return true; }
+    if (samityPinPrompt !== 'none') { setSamityPinPrompt('none'); return true; }
     if (activeTopModal !== 'none') { setActiveTopModal('none'); return true; }
     if (show2050CalendarModal) { setShow2050CalendarModal(false); return true; }
     if (showDeactivateModal) { setShowDeactivateModal(false); return true; }
@@ -213,19 +217,71 @@ export const SamityScreen = React.memo(function SamityScreen({
 
   // Extra Investment Modal States
   const [showExtraInvestModal, setShowExtraInvestModal] = useState(false);
-  const [extraInvestQuarter, setExtraInvestQuarter] = useState<{ id: string; name: string; quarter: string }>({ id: 'jan', name: 'জানুয়ারি', quarter: 'Q1' });
+  const [extraInvestQuarter, setExtraInvestQuarter] = useState<{ id: string; name: string; quarter: string }>({ id: 'jan', name: '১ম ইনভেস্ট', quarter: '১ম বার' });
   const [extraInvestAmount, setExtraInvestAmount] = useState<string>('10000');
+  const [extraInvestSector, setExtraInvestSector] = useState<string>('');
   const [extraInvestDate, setExtraInvestDate] = useState<string>(() => new Date().toISOString().split('T')[0]);
   const [extraInvestPin, setExtraInvestPin] = useState('');
 
+  const getExtraInvestSlotInfo = (u?: User | null, yr?: number, qId?: string) => {
+    const cleanQId = (qId || 'jan').toLowerCase().trim();
+    const qKey = `${yr || 2026}-${cleanQId}`;
+    const entry = Array.isArray(u?.samityExtraInvestments)
+      ? u!.samityExtraInvestments.find((item) => item && item.quarterKey === qKey)
+      : undefined;
+    const qMonths = Array.isArray(u?.samityQuarterlyPaidMonths) ? u!.samityQuarterlyPaidMonths : [];
+    const qAmounts = (u?.samityQuarterlyPaidAmounts || {}) as Record<string, number>;
+    const qSectors = (u?.samityQuarterlyPaidSectors || {}) as Record<string, string>;
+
+    const isPaid = entry
+      ? entry.status !== 'unpaid' && (Number(entry.amount) || 0) > 0
+      : qMonths.includes(qKey);
+    const paidAmt = isPaid
+      ? (Number(entry?.amount) || (typeof qAmounts[qKey] === 'number' && qAmounts[qKey] > 0 ? qAmounts[qKey] : 10000))
+      : 0;
+    const assignedAmount = Number(entry?.assignedAmount) || 0;
+    const customMonth = (entry?.customMonth || '').trim();
+    const sector = (entry?.sector || qSectors[qKey] || '').trim();
+    const details = (entry?.details || entry?.note || '').trim();
+    const date = (entry?.date || '').trim();
+
+    return {
+      qKey,
+      entry,
+      isPaid,
+      paidAmt,
+      assignedAmount,
+      customMonth,
+      sector,
+      details,
+      date
+    };
+  };
+
   const getYearTotalExtraInvestment = (u?: User | null, yr?: number) => {
     if (!u || !yr) return 0;
+    const prefix = `${yr}-`;
+    const seen = new Set<string>();
+    const unpaidKeys = new Set<string>();
+    let total = 0;
+    if (Array.isArray(u.samityExtraInvestments)) {
+      u.samityExtraInvestments.forEach((item) => {
+        if (!item || Number(item.year) !== yr) return;
+        const key = item.quarterKey || `${yr}-${item.quarterId}`;
+        if (item.status === 'unpaid') {
+          unpaidKeys.add(key);
+          return;
+        }
+        if (Number(item.amount) > 0 && !seen.has(key)) {
+          seen.add(key);
+          total += Number(item.amount) || 0;
+        }
+      });
+    }
     const qMonths = Array.isArray(u.samityQuarterlyPaidMonths) ? u.samityQuarterlyPaidMonths : [];
     const qAmounts = u.samityQuarterlyPaidAmounts || {};
-    const prefix = `${yr}-`;
-    let total = 0;
     qMonths.forEach((qKey) => {
-      if (qKey.startsWith(prefix)) {
+      if (qKey.startsWith(prefix) && !seen.has(qKey) && !unpaidKeys.has(qKey)) {
         const amt = qAmounts[qKey];
         total += (typeof amt === 'number' && amt > 0) ? amt : 10000;
       }
@@ -235,13 +291,12 @@ export const SamityScreen = React.memo(function SamityScreen({
 
   const getQuarterPaidAmount = (u?: User | null, yr?: number, qId?: string) => {
     if (!u || !yr || !qId) return 0;
-    const qKey = `${yr}-${qId.toLowerCase().trim()}`;
-    const qAmounts = u.samityQuarterlyPaidAmounts || {};
-    if (typeof qAmounts[qKey] === 'number' && qAmounts[qKey] > 0) {
-      return qAmounts[qKey];
-    }
-    const qMonths = Array.isArray(u.samityQuarterlyPaidMonths) ? u.samityQuarterlyPaidMonths : [];
-    return qMonths.includes(qKey) ? 10000 : 0;
+    return getExtraInvestSlotInfo(u, yr, qId).paidAmt;
+  };
+
+  const getQuarterPaidSector = (u?: User | null, yr?: number, qId?: string): string => {
+    if (!u || !yr || !qId) return '';
+    return getExtraInvestSlotInfo(u, yr, qId).sector;
   };
 
   // Owner Upgrade Modal States
@@ -383,7 +438,7 @@ export const SamityScreen = React.memo(function SamityScreen({
             name: app.name || 'সদস্য আবেদনকারী',
             phone: app.phone || '',
             memberId: app.memberId || '',
-            pin: app.pin || '1234',
+            pin: app.pin || '',
             role: 'user',
             balance: app.balance || 0,
             savings: app.savings || 0,
@@ -807,6 +862,8 @@ export const SamityScreen = React.memo(function SamityScreen({
   // Handle Dec 25-30 auto-transfer when auto-savings switch is OFF
   const [selectedPayMonth, setSelectedPayMonth] = useState<{ id: string; monthNum: number; name: string; year: number } | null>(null);
   const [monthPayLoading, setMonthPayLoading] = useState(false);
+  const [showFineDetailModal, setShowFineDetailModal] = useState(false);
+  const [payFineLoading, setPayFineLoading] = useState(false);
   const [trackerSelectedYear, setTrackerSelectedYear] = useState<number>(new Date().getFullYear() > 2050 ? 2050 : Math.max(2026, new Date().getFullYear()));
   const unpaidQuarters = SAMITY_QUARTERLY_MONTHS.filter(q => !isUserQuarterlyPaid(activeTarget, trackerSelectedYear, q.id));
   const [show2050CalendarModal, setShow2050CalendarModal] = useState(false);
@@ -867,15 +924,26 @@ export const SamityScreen = React.memo(function SamityScreen({
     }
   };
 
-  const handleConfirmMonthPayment = async () => {
+  const handleConfirmMonthPayment = async (includeFine: boolean = true) => {
     if (!selectedPayMonth) return;
     const targetAmt = targetMonthlyRate;
     const payYear = selectedPayMonth.year || trackerSelectedYear;
+    const yearMonthKey = `${payYear}-${selectedPayMonth.id}`;
+    const alreadyPaidMonthFine = Array.isArray(effectiveUser?.samityPaidFines) &&
+      effectiveUser.samityPaidFines.some((f) => String(f.monthKey || '').toLowerCase() === yearMonthKey.toLowerCase());
+    const overdueEst = alreadyPaidMonthFine
+      ? { daysLate: 0, fineAmount: 0, dailyRate: Math.max(1, Math.round(targetAmt / 1000)) }
+      : calculateOverdueDaysAndFine(payYear, selectedPayMonth.monthNum - 1, appConfig, effectiveUser);
+    const estLateFine = overdueEst.fineAmount;
+    const estFineToCharge = includeFine ? estLateFine : 0;
+    const totalNeededEst = targetAmt + estFineToCharge;
     const currentBal = getEffectiveBalance(effectiveUser);
-    if (currentBal < targetAmt) {
+    if (currentBal < totalNeededEst) {
       setCustomAlert({
         title: '⚠️ পর্যাপ্ত ব্যালেন্স নেই',
-        message: `আপনার মেইন ব্যালেন্স ৳${currentBal.toLocaleString('bn-BD')} টাকা। ${selectedPayMonth.name} ${payYear} সালের সঞ্চয় ৳${targetAmt.toLocaleString('bn-BD')} জমা দিতে পর্যাপ্ত মেইন ব্যালেন্স নেই।`
+        message: estFineToCharge > 0
+          ? `আপনার মেইন ব্যালেন্স ৳${currentBal.toLocaleString('bn-BD')} টাকা। ${selectedPayMonth.name} ${payYear} কিস্তি ৳${targetAmt.toLocaleString('bn-BD')} + বিলম্ব জরিমানা ৳${estFineToCharge.toLocaleString('bn-BD')} (মোট ৳${totalNeededEst.toLocaleString('bn-BD')}) জমা দিতে পর্যাপ্ত মেইন ব্যালেন্স নেই।`
+          : `আপনার মেইন ব্যালেন্স ৳${currentBal.toLocaleString('bn-BD')} টাকা। ${selectedPayMonth.name} ${payYear} সালের সঞ্চয় ৳${targetAmt.toLocaleString('bn-BD')} জমা দিতে পর্যাপ্ত মেইন ব্যালেন্স নেই।`
       });
       return;
     }
@@ -883,7 +951,8 @@ export const SamityScreen = React.memo(function SamityScreen({
     setMonthPayLoading(true);
     try {
       const userRef = doc(db, 'users', user.uid);
-      const yearMonthKey = `${payYear}-${selectedPayMonth.id}`;
+      let chargedFineFinal = 0;
+      let frozenFineFinal = 0;
 
       await runTransaction(db, async (transaction) => {
         const uSnap = await transaction.get(userRef);
@@ -892,10 +961,25 @@ export const SamityScreen = React.memo(function SamityScreen({
         }
         const freshData = uSnap.data() as User;
         const liveBal = getEffectiveBalance(freshData);
-        const liveTargetRate = Math.max(1, Number(freshData.monthlySavingsTarget) || targetAmt);
+        const liveTargetRate = getUserMonthlyInstallmentRate(freshData) || targetAmt;
+        const existingFines = Array.isArray(freshData.samityPaidFines) ? [...freshData.samityPaidFines] : [];
+        const existingFrozen = Array.isArray(freshData.samityFrozenFines) ? [...freshData.samityFrozenFines] : [];
+        const hasFineAlreadyPaid = existingFines.some((f) => String(f.monthKey || '').toLowerCase() === yearMonthKey.toLowerCase());
+        const liveOverdue = hasFineAlreadyPaid
+          ? { daysLate: 0, fineAmount: 0, dailyRate: Math.max(1, Math.round(liveTargetRate / 1000)) }
+          : calculateOverdueDaysAndFine(payYear, selectedPayMonth.monthNum - 1, appConfig, freshData);
+        const liveAccruedFine = liveOverdue.fineAmount;
+        const liveLateFine = includeFine ? liveAccruedFine : 0;
+        const totalToDeduct = liveTargetRate + liveLateFine;
+        chargedFineFinal = liveLateFine;
+        frozenFineFinal = !includeFine && liveAccruedFine > 0 ? liveAccruedFine : 0;
 
-        if (liveBal < liveTargetRate) {
-          throw new Error(`আপনার মেইন ব্যালেন্স ৳${liveBal.toLocaleString('bn-BD')} টাকা। ${selectedPayMonth.name} ${payYear} সালের সঞ্চয় ৳${liveTargetRate.toLocaleString('bn-BD')} জমা দিতে পর্যাপ্ত মেইন ব্যালেন্স নেই।`);
+        if (liveBal < totalToDeduct) {
+          throw new Error(
+            liveLateFine > 0
+              ? `আপনার মেইন ব্যালেন্স ৳${liveBal.toLocaleString('bn-BD')} টাকা। কিস্তি ৳${liveTargetRate.toLocaleString('bn-BD')} + জরিমানা ৳${liveLateFine.toLocaleString('bn-BD')} (মোট ৳${totalToDeduct.toLocaleString('bn-BD')}) জমা দিতে পর্যাপ্ত ব্যালেন্স নেই।`
+              : `আপনার মেইন ব্যালেন্স ৳${liveBal.toLocaleString('bn-BD')} টাকা। ${selectedPayMonth.name} ${payYear} সালের সঞ্চয় ৳${liveTargetRate.toLocaleString('bn-BD')} জমা দিতে পর্যাপ্ত মেইন ব্যালেন্স নেই।`
+          );
         }
 
         const existingPaid = Array.isArray(freshData.samityPaidMonths) ? freshData.samityPaidMonths : [];
@@ -903,24 +987,64 @@ export const SamityScreen = React.memo(function SamityScreen({
 
         const updatedPaid = normalizePaidMonthsArray([...existingPaid, yearMonthKey], currentSavings + liveTargetRate, liveTargetRate);
         const newSavings = currentSavings + liveTargetRate;
-        const newMainBal = Math.max(0, liveBal - liveTargetRate);
+        const newMainBal = Math.max(0, liveBal - totalToDeduct);
+        const nowIso = new Date().toISOString();
 
-        transaction.update(userRef, {
+        const userUpdatePayload: Record<string, any> = {
           balance: newMainBal,
           mainBalance: newMainBal,
           savings: newSavings,
           dpsBalance: newSavings,
-          samityPaidMonths: updatedPaid
-        });
+          samityPaidMonths: updatedPaid,
+          updatedAt: nowIso
+        };
+
+        if (liveLateFine > 0) {
+          existingFines.push({
+            id: `fine_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            monthKey: yearMonthKey,
+            monthLabel: `${selectedPayMonth.name} ${payYear}`,
+            amount: liveLateFine,
+            daysLate: liveOverdue.daysLate,
+            paidAt: nowIso,
+            method: 'auto_installment',
+            note: `১৫ তারিখ পরবর্তী বিলম্ব কিস্তির অটো জরিমানা (${liveOverdue.daysLate} দিন × ৳${liveOverdue.dailyRate}/দিন)`
+          });
+          userUpdatePayload.samityPaidFines = existingFines;
+          userUpdatePayload.totalSamityFinePaid = (Number(freshData.totalSamityFinePaid) || 0) + liveLateFine;
+        } else if (frozenFineFinal > 0) {
+          // Installment cleared late without paying fine now -> freeze fine at exact accrued amount so it NEVER grows again!
+          const alreadyFrozenIdx = existingFrozen.findIndex((ff) => String(ff.monthKey || '').toLowerCase() === yearMonthKey.toLowerCase());
+          const frozenEntry = {
+            id: `frz_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            monthKey: yearMonthKey,
+            monthLabel: `${selectedPayMonth.name} ${payYear}`,
+            installmentAmount: liveTargetRate,
+            daysLate: liveOverdue.daysLate,
+            dailyRate: liveOverdue.dailyRate,
+            amount: frozenFineFinal,
+            frozenAt: nowIso,
+            status: 'due' as const,
+            note: `${selectedPayMonth.name} ${payYear} কিস্তি পরিশোধ হওয়ায় ${liveOverdue.daysLate} দিনের জরিমানা ৳${frozenFineFinal}-এ স্থির করা হয়েছে (আর বাড়বে না)`
+          };
+          if (alreadyFrozenIdx >= 0) {
+            existingFrozen[alreadyFrozenIdx] = frozenEntry;
+          } else {
+            existingFrozen.push(frozenEntry);
+          }
+          userUpdatePayload.samityFrozenFines = existingFrozen;
+        }
+
+        transaction.update(userRef, userUpdatePayload);
 
         const txRef = doc(collection(db, 'transactions'));
         const notifRef = doc(collection(db, 'user_notifications'));
-        const nowIso = new Date().toISOString();
 
         transaction.set(txRef, {
           id: txRef.id,
           userId: user.uid,
           userName: freshData.name || user.name || '',
+          userPhone: freshData.phone || user.phone || '',
           memberId: freshData.memberId || user.memberId || '',
           type: 'samity_deposit',
           typeLabel: `সমিতি সঞ্চয় জমা (${selectedPayMonth.name} ${payYear})`,
@@ -933,12 +1057,37 @@ export const SamityScreen = React.memo(function SamityScreen({
           receiptNo: `DEP-MONTH-${Date.now()}`
         });
 
+        if (liveLateFine > 0) {
+          const fineTxRef = doc(collection(db, 'transactions'));
+          transaction.set(fineTxRef, {
+            id: fineTxRef.id,
+            userId: user.uid,
+            userName: freshData.name || user.name || '',
+            userPhone: freshData.phone || user.phone || '',
+            memberId: freshData.memberId || user.memberId || '',
+            type: 'samity_late_fine',
+            category: 'fine',
+            typeLabel: `বিলম্ব জরিমানা (${selectedPayMonth.name} ${payYear})`,
+            amount: liveLateFine,
+            status: 'approved',
+            isApproved: true,
+            paymentMethod: 'BNB Wallet',
+            description: `${selectedPayMonth.name} ${payYear} সালের কিস্তি ১৫ তারিখের পর পরিশোধ করায় (${liveOverdue.daysLate} দিন) ৳${liveLateFine.toLocaleString('bn-BD')} বিলম্ব জরিমানা কর্তন করা হয়েছে।`,
+            createdAt: nowIso,
+            receiptNo: `FINE-${Date.now()}`
+          });
+        }
+
         transaction.set(notifRef, {
           id: notifRef.id,
           userId: user.uid,
           memberId: freshData.memberId || user.memberId || '',
           title: `✅ ${selectedPayMonth.name} ${payYear} সালের সঞ্চয় জমা সফল`,
-          body: `আপনার মেইন ব্যালেন্স থেকে ${selectedPayMonth.name} ${payYear} সালের কিস্তি ৳${liveTargetRate.toLocaleString('bn-BD')} টাকা সমিতি সঞ্চয় ফান্ডে জমা হয়েছে।`,
+          body: liveLateFine > 0
+            ? `আপনার মেইন ব্যালেন্স থেকে ${selectedPayMonth.name} ${payYear} সালের কিস্তি ৳${liveTargetRate.toLocaleString('bn-BD')} এবং বিলম্ব জরিমানা ৳${liveLateFine.toLocaleString('bn-BD')} (${liveOverdue.daysLate} দিন) কর্তন করা হয়েছে।`
+            : frozenFineFinal > 0
+              ? `আপনার ${selectedPayMonth.name} ${payYear} সালের কিস্তি ৳${liveTargetRate.toLocaleString('bn-BD')} জমা সম্পন্ন হয়েছে। এই মাসের বকেয়া জরিমানা ৳${frozenFineFinal.toLocaleString('bn-BD')}-এ স্থির রয়েছে এবং আর বাড়বে না।`
+              : `আপনার মেইন ব্যালেন্স থেকে ${selectedPayMonth.name} ${payYear} সালের কিস্তি ৳${liveTargetRate.toLocaleString('bn-BD')} টাকা সমিতি সঞ্চয় ফান্ডে জমা হয়েছে।`,
           read: false,
           isPersonal: true,
           isTransactionHistory: true,
@@ -951,11 +1100,18 @@ export const SamityScreen = React.memo(function SamityScreen({
       setSelectedPayMonth(null);
       setCustomAlert({
         title: `🎉 ${selectedPayMonth.name} ${payYear} সালের জমা সফল`,
-        message: `${selectedPayMonth.name} ${payYear} সালের সমিতি সঞ্চয় কিস্তি ৳${targetAmt.toLocaleString('bn-BD')} টাকা সফলভাবে জমা হয়েছে!`
+        message: chargedFineFinal > 0
+          ? `${selectedPayMonth.name} ${payYear} সালের কিস্তি ৳${targetAmt.toLocaleString('bn-BD')} এবং বিলম্ব জরিমানা ৳${chargedFineFinal.toLocaleString('bn-BD')} সফলভাবে জমা হয়েছে!`
+          : frozenFineFinal > 0
+            ? `${selectedPayMonth.name} ${payYear} সালের কিস্তি ৳${targetAmt.toLocaleString('bn-BD')} জমা হয়েছে! এই মাসের জরিমানা ৳${frozenFineFinal.toLocaleString('bn-BD')}-এ স্থির হয়ে গেছে (আর বাড়বে না)।`
+            : `${selectedPayMonth.name} ${payYear} সালের সমিতি সঞ্চয় কিস্তি ৳${targetAmt.toLocaleString('bn-BD')} টাকা সফলভাবে জমা হয়েছে!`
       });
     } catch (err: any) {
       console.error('Month payment error:', err);
-      alert(err?.message || 'টাকা জমা প্রক্রিয়ায় সমস্যা ঘটেছে। আবার চেষ্টা করুন।');
+      setCustomAlert({
+        title: '❌ জমা ব্যর্থ',
+        message: err?.message || 'টাকা জমা প্রক্রিয়ায় সমস্যা ঘটেছে। আবার চেষ্টা করুন।'
+      });
     } finally {
       setMonthPayLoading(false);
     }
@@ -1379,7 +1535,7 @@ export const SamityScreen = React.memo(function SamityScreen({
     if (!ownerAgree) {
       setCustomAlert({
         title: "⚠️ শর্তাবলীতে সম্মতি প্রয়োজন",
-        message: "ওনার সদস্য হতে হলে মাসিক কিস্তি ৳৫,০০০, ৩ মাস পর পর অতিরিক্ত কিস্তি ৳১০,০০০ এবং নীতিমালায় টিক দিয়ে সম্মতি দিতে হবে।"
+        message: "ওনার সদস্য হতে হলে প্রতি মাসের ১৫ তারিখের ভিতরে মাসিক ৳৫,০০০ কিস্তি ও নীতিমালায় টিক দিয়ে সম্মতি দিতে হবে।"
       });
       return;
     }
@@ -1403,7 +1559,7 @@ export const SamityScreen = React.memo(function SamityScreen({
       // Dispatch Admin Notification
       await addDoc(collection(db, 'admin_notifications'), {
         title: '🔴 নতুন ওনার সদস্য আপগ্রেড',
-        message: `${user.name || 'সদস্য'} (আইডি: ${user.memberId || 'N/A'}, ফোন: ${user.phone || 'N/A'}) ওনার সদস্য হিসেবে একাউন্ট যুক্ত করেছেন (মাসিক ৳৫,০০০ ও ৩ মাস পর পর ৳১০,০০০ কিস্তি)।`,
+        message: `${user.name || 'সদস্য'} (আইডি: ${user.memberId || 'N/A'}, ফোন: ${user.phone || 'N/A'}) ওনার সদস্য হিসেবে একাউন্ট যুক্ত করেছেন (মাসিক ৳৫,০০০ বাধ্যতামূলক)।`,
         userId: user.uid,
         memberId: user.memberId || '',
         userName: user.name || '',
@@ -1417,8 +1573,8 @@ export const SamityScreen = React.memo(function SamityScreen({
         userId: user.uid,
         memberId: user.memberId || '',
         title: '🔴 অভিনন্দন! আপনি এখন ওনার সদস্য',
-        body: 'আপনি সফলভাবে সমবায় সমিতির ওনার পদে যুক্ত হয়েছেন। আপনার মাসিক কিস্তি ৳৫,০০০ এবং ৩ মাস পর পর কিস্তি ৳১০,০০০ নির্ধারিত হয়েছে। সর্বোচ্চ ৩ জন নমিনি দিতে পারবেন।',
-        message: 'আপনি সফলভাবে সমবায় সমিতির ওনার পদে যুক্ত হয়েছেন। আপনার মাসিক কিস্তি ৳৫,০০০ এবং ৩ মাস পর পর কিস্তি ৳১০,০০০ নির্ধারিত হয়েছে। সর্বোচ্চ ৩ জন নমিনি দিতে পারবেন।',
+        body: 'আপনি সফলভাবে সমবায় সমিতির ওনার পদে যুক্ত হয়েছেন। আপনার মাসিক কিস্তি ৳৫,০০০ (প্রতি মাসের ১৫ তারিখের ভিতরে বাধ্যতামূলক) নির্ধারিত হয়েছে এবং বছরে ৪ বার ঐচ্ছিক প্রজেক্ট ইনভেস্ট করতে পারবেন। সর্বোচ্চ ৩ জন নমিনি দিতে পারবেন।',
+        message: 'আপনি সফলভাবে সমবায় সমিতির ওনার পদে যুক্ত হয়েছেন। আপনার মাসিক কিস্তি ৳৫,০০০ (প্রতি মাসের ১৫ তারিখের ভিতরে বাধ্যতামূলক) নির্ধারিত হয়েছে এবং বছরে ৪ বার ঐচ্ছিক প্রজেক্ট ইনভেস্ট করতে পারবেন। সর্বোচ্চ ৩ জন নমিনি দিতে পারবেন।',
         isPersonal: true,
         read: false,
         type: 'owner',
@@ -1434,7 +1590,7 @@ export const SamityScreen = React.memo(function SamityScreen({
 
       setCustomAlert({
         title: "🔴 অভিনন্দন ওনার সদস্য!",
-        message: "আপনি সফলভাবে ওনার সদস্য হিসেবে নিবন্ধিত হয়েছেন। মাসিক কিস্তি ৳৫,০০০ এবং ৩ মাস পর পর কিস্তি ৳১০,০০০ কার্যকর হবে।"
+        message: "আপনি সফলভাবে ওনার সদস্য হিসেবে নিবন্ধিত হয়েছেন। প্রতি মাসের ১৫ তারিখের ভিতরে মাসিক ৳৫,০০০ কিস্তি কার্যকর হবে এবং বছরে ৪ বার ঐচ্ছিক প্রজেক্ট ইনভেস্ট করতে পারবেন।"
       });
     } catch (err: any) {
       console.error("Error upgrading to owner:", err);
@@ -1508,7 +1664,7 @@ export const SamityScreen = React.memo(function SamityScreen({
     }
   };
 
-  const handlePayQuarterly = async (qId: string, yr: number, customAmount?: number) => {
+  const handlePayQuarterly = async (qId: string, yr: number, customAmount?: number, sector?: string, investDate?: string) => {
     const activeTarget = quarterTargetMember || effectiveUser;
     const qRate = (typeof customAmount === 'number' && customAmount > 0) ? customAmount : 10000;
     const balanceToCheck = (quarterTargetMember && quarterPaymentSource === 'target')
@@ -1532,11 +1688,14 @@ export const SamityScreen = React.memo(function SamityScreen({
         true,
         effectiveUser,
         quarterPaymentSource,
-        qRate
+        qRate,
+        sector,
+        investDate
       );
       if (res.success) {
         setShowExtraInvestModal(false);
         setExtraInvestPin('');
+        setExtraInvestSector('');
         await syncLiveProfile();
         if (quarterTargetMember) {
           const freshTargetSnap = await getDoc(doc(db, 'users', quarterTargetMember.uid));
@@ -1564,26 +1723,26 @@ export const SamityScreen = React.memo(function SamityScreen({
     }
   };
 
-  const handlePayMultipleQuarterly = async (qIdsToPay?: string[]) => {
+  const handlePayMultipleQuarterly = async (qIdsToPay?: string[], customAmountPerSlot?: number) => {
     const activeTarget = quarterTargetMember || effectiveUser;
-    const isOwner = activeTarget.memberCategory === 'owner';
-    const isShareholder = activeTarget.memberCategory === 'shareholder';
-    if (!isOwner && !isShareholder) {
-      setCustomAlert({
-        title: "⚠️ প্রযোজ্য নয়",
-        message: "৩ মাস পর পর কিস্তি শুধুমাত্র ওনার (৳১০,০০০) ও শেয়ার হোল্ডার (৳৫,০০০) সদস্যদের জন্য প্রযোজ্য।"
-      });
-      return;
-    }
     const qIds = qIdsToPay && qIdsToPay.length > 0 ? qIdsToPay : selectedQuarterIds;
     if (!qIds || qIds.length === 0) {
       setCustomAlert({
-        title: "⚠️ কিস্তি নির্বাচন করুন",
-        message: "অনুগ্রহ করে কমপক্ষে একটি বা একাধিক কিস্তি নির্বাচন করুন।"
+        title: "⚠️ ইনভেস্ট স্লট নির্বাচন করুন",
+        message: "অনুগ্রহ করে কমপক্ষে একটি ঐচ্ছিক প্রজেক্ট ইনভেস্ট স্লট নির্বাচন করুন।"
       });
       return;
     }
-    const qRate = isOwner ? 10000 : 5000;
+    const qRate = (typeof customAmountPerSlot === 'number' && customAmountPerSlot > 0)
+      ? customAmountPerSlot
+      : Math.max(0, Number(extraInvestAmount) || 0);
+    if (qRate <= 0) {
+      setCustomAlert({
+        title: "⚠️ পরিমাণ লিখুন",
+        message: "অনুগ্রহ করে ঐচ্ছিক প্রজেক্ট ইনভেস্টমেন্টের পরিমাণ (টাকা) লিখুন।"
+      });
+      return;
+    }
     const totalCost = qIds.length * qRate;
     const balanceToCheck = (quarterTargetMember && quarterPaymentSource === 'target')
       ? getEffectiveBalance(quarterTargetMember)
@@ -1592,7 +1751,7 @@ export const SamityScreen = React.memo(function SamityScreen({
     if (balanceToCheck < totalCost) {
       setCustomAlert({
         title: "⚠️ পর্যাপ্ত ব্যালেন্স নেই",
-        message: `${(quarterTargetMember && quarterPaymentSource === 'target') ? 'সদস্যের' : 'আপনার'} মেইন ব্যালেন্স ৳${balanceToCheck.toLocaleString('bn-BD')} টাকা। নির্বাচিত ${qIds.length}টি কিস্তির মোট পরিমাণ ৳${totalCost.toLocaleString('bn-BD')} টাকা পরিশোধ করার জন্য পর্যাপ্ত টাকা নেই।`
+        message: `${(quarterTargetMember && quarterPaymentSource === 'target') ? 'সদস্যের' : 'আপনার'} মেইন ব্যালেন্স ৳${balanceToCheck.toLocaleString('bn-BD')} টাকা। নির্বাচিত ${qIds.length}টি ঐচ্ছিক প্রজেক্ট ইনভেস্টের মোট পরিমাণ ৳${totalCost.toLocaleString('bn-BD')} টাকা পরিশোধ করার জন্য পর্যাপ্ত টাকা নেই।`
       });
       return;
     }
@@ -1605,7 +1764,8 @@ export const SamityScreen = React.memo(function SamityScreen({
         qIds,
         true,
         effectiveUser,
-        quarterPaymentSource
+        quarterPaymentSource,
+        qRate
       );
       if (res.success) {
         setSelectedQuarterIds([]);
@@ -1617,19 +1777,19 @@ export const SamityScreen = React.memo(function SamityScreen({
           }
         }
         setCustomAlert({
-          title: "🎉 ত্রৈমাসিক কিস্তি জমা সফল!",
+          title: "🎉 ঐচ্ছিক প্রজেক্ট ইনভেস্ট জমা সফল!",
           message: res.message
         });
       } else {
         setCustomAlert({
-          title: "❌ কিস্তি জমা ব্যর্থ",
+          title: "❌ ইনভেস্ট জমা ব্যর্থ",
           message: res.message
         });
       }
     } catch (e: any) {
       setCustomAlert({
         title: "❌ ত্রুটি",
-        message: e?.message || "ত্রৈমাসিক কিস্তি জমা ব্যর্থ হয়েছে।"
+        message: e?.message || "ঐচ্ছিক প্রজেক্ট ইনভেস্ট জমা ব্যর্থ হয়েছে।"
       });
     } finally {
       setQuarterlyPaying(false);
@@ -1641,7 +1801,7 @@ export const SamityScreen = React.memo(function SamityScreen({
     if (!shareholderAgree) {
       setCustomAlert({
         title: "⚠️ শর্তাবলীতে সম্মতি প্রয়োজন",
-        message: "শেয়ার হোল্ডার হতে হলে আবশ্যকীয় শর্তাবলী ও বড় প্রজেক্ট/জমি ক্রয়ে 50 হাজার থেকে 5 লাখ টাকা মূলধন যোগানের নীতিতে টিক দিয়ে সম্মতি দিতে হবে।"
+        message: "শেয়ার হোল্ডার হতে হলে প্রতি মাসের ১৫ তারিখের ভিতরে মাসিক ৳৩,০০০ কিস্তি ও নীতিমালায় টিক দিয়ে সম্মতি দিতে হবে।"
       });
       return;
     }
@@ -1662,6 +1822,7 @@ export const SamityScreen = React.memo(function SamityScreen({
 
       await updateDoc(userRef, {
         memberCategory: 'shareholder',
+        monthlySavingsTarget: 3000,
         categoryUpgradeDate: nowIso,
         updatedAt: serverTimestamp()
       });
@@ -1669,8 +1830,8 @@ export const SamityScreen = React.memo(function SamityScreen({
       // Dispatch Admin Notification
       try {
         await addDoc(collection(db, 'admin_notifications'), {
-          title: '👑 নতুন শেয়ার হোল্ডার সদস্য আপগ্রেড',
-          message: `${user.name || 'সদস্য'} (আইডি: ${user.memberId || 'N/A'}, ফোন: ${user.phone || 'N/A'}) সকল শর্তাবলী মেনে ও 50 হাজার থেকে 5 লাখ টাকা মূলধন দেওয়ার প্রতিশ্রুতি দিয়ে শেয়ার হোল্ডার হিসেবে একাউন্ট আপগ্রেড করেছেন।`,
+          title: '🔵 নতুন শেয়ার হোল্ডার সদস্য আপগ্রেড',
+          message: `${user.name || 'সদস্য'} (আইডি: ${user.memberId || 'N/A'}, ফোন: ${user.phone || 'N/A'}) শেয়ার হোল্ডার হিসেবে একাউন্ট আপগ্রেড করেছেন (মাসিক ৳৩,০০০ বাধ্যতামূলক)।`,
           userId: user.uid,
           memberId: user.memberId || '',
           userName: user.name || '',
@@ -1683,9 +1844,9 @@ export const SamityScreen = React.memo(function SamityScreen({
         await addDoc(collection(db, 'user_notifications'), {
           userId: user.uid,
           memberId: user.memberId || '',
-          title: '👑 অভিনন্দন! আপনি এখন একজন শেয়ার হোল্ডার',
-          body: 'আপনি সফলভাবে সমবায় সমিতির শেয়ার হোল্ডার পদে যুক্ত হয়েছেন। এখন থেকে আপনি ব্যবসার শতভাগ (100%) বাণিজ্যিক মুনাফা ও ভোটাধিকার উপভোগ করবেন।',
-          message: 'আপনি সফলভাবে সমবায় সমিতির শেয়ার হোল্ডার পদে যুক্ত হয়েছেন। এখন থেকে আপনি ব্যবসার শতভাগ (100%) বাণিজ্যিক মুনাফা ও ভোটাধিকার উপভোগ করবেন।',
+          title: '🔵 অভিনন্দন! আপনি এখন শেয়ার হোল্ডার সদস্য',
+          body: 'আপনি সফলভাবে সমবায় সমিতির শেয়ার হোল্ডার পদে যুক্ত হয়েছেন। আপনার মাসিক কিস্তি ৳৩,০০০ (প্রতি মাসের ১৫ তারিখের ভিতরে বাধ্যতামূলক) নির্ধারিত হয়েছে এবং বছরে ৪ বার ঐচ্ছিক প্রজেক্ট ইনভেস্ট করতে পারবেন।',
+          message: 'আপনি সফলভাবে সমবায় সমিতির শেয়ার হোল্ডার পদে যুক্ত হয়েছেন। আপনার মাসিক কিস্তি ৳৩,০০০ (প্রতি মাসের ১৫ তারিখের ভিতরে বাধ্যতামূলক) নির্ধারিত হয়েছে এবং বছরে ৪ বার ঐচ্ছিক প্রজেক্ট ইনভেস্ট করতে পারবেন।',
           isPersonal: true,
           read: false,
           type: 'shareholder',
@@ -1703,8 +1864,8 @@ export const SamityScreen = React.memo(function SamityScreen({
       setShareholderUpgradePin('');
 
       setCustomAlert({
-        title: "👑 অভিনন্দন!",
-        message: "আপনি সফলভাবে শেয়ার হোল্ডার সদস্য হিসেবে নিবন্ধিত হয়েছেন। এখন থেকে আপনি সমিতির 100% পূর্ণ বাণিজ্যিক মুনাফা অংশীদারিত্ব ও ভোটাধিকারের সুবিধা পাবেন।"
+        title: "🔵 অভিনন্দন!",
+        message: "আপনি সফলভাবে শেয়ার হোল্ডার সদস্য হিসেবে নিবন্ধিত হয়েছেন। প্রতি মাসের ১৫ তারিখের ভিতরে মাসিক ৳৩,০০০ কিস্তি কার্যকর হবে এবং বছরে ৪ বার ঐচ্ছিক প্রজেক্ট ইনভেস্ট করতে পারবেন।"
       });
     } catch (err: any) {
       console.error("Error upgrading to shareholder:", err);
@@ -1792,9 +1953,9 @@ export const SamityScreen = React.memo(function SamityScreen({
     }
   };
 
-  // Sync admin users and transactions in real-time ONLY in Standalone Admin View
+  // Sync admin users and transactions in real-time ONLY for verified Official Admin Gmail
   useEffect(() => {
-    if (!isStandaloneAdminRoute() || !isAdminView || (user.role !== 'admin' && user.role !== 'sub_admin')) return;
+    if (!isAdminView || !isOfficialAdminUser(user)) return;
 
     setAdminLoading(true);
 
@@ -2528,47 +2689,30 @@ export const SamityScreen = React.memo(function SamityScreen({
     try {
       const txMap = new Map<string, Transaction>();
 
-      // 1. Seed with passed-in transactions from props
-      if (Array.isArray(transactions) && transactions.length > 0) {
+      // 1. Seed strictly with passed-in transactions belonging to user.uid
+      const ownUid = String(user?.uid || '').trim();
+      if (Array.isArray(transactions) && transactions.length > 0 && ownUid) {
         transactions.forEach(t => {
+          const tUid = String((t as any)?.userId || '').trim();
+          const tRxUid = String((t as any)?.receiverUid || '').trim();
+          if (tUid !== ownUid && tRxUid !== ownUid) return;
           const key = t.id || t.docId;
           if (key) txMap.set(key, t);
         });
       }
 
-      // 2. Query transactions by userId
-      if (user?.uid) {
+      // 2. Query transactions strictly by userId (never by duplicate memberId or phone)
+      if (ownUid) {
         const q1 = query(
           collection(db, 'transactions'),
-          where('userId', '==', user.uid)
+          where('userId', '==', ownUid)
         );
         const s1 = await getDocs(q1);
         s1.forEach(docSnap => {
-          txMap.set(docSnap.id, { id: docSnap.id, docId: docSnap.id, ...docSnap.data() } as Transaction);
-        });
-      }
-
-      // 3. Query transactions by memberId
-      if (user?.memberId) {
-        const q2 = query(
-          collection(db, 'transactions'),
-          where('memberId', '==', user.memberId)
-        );
-        const s2 = await getDocs(q2);
-        s2.forEach(docSnap => {
-          txMap.set(docSnap.id, { id: docSnap.id, docId: docSnap.id, ...docSnap.data() } as Transaction);
-        });
-      }
-
-      // 4. Query transactions by phone
-      if (user?.phone) {
-        const q3 = query(
-          collection(db, 'transactions'),
-          where('phone', '==', user.phone)
-        );
-        const s3 = await getDocs(q3);
-        s3.forEach(docSnap => {
-          txMap.set(docSnap.id, { id: docSnap.id, docId: docSnap.id, ...docSnap.data() } as Transaction);
+          const data = docSnap.data();
+          if (String(data?.userId || '').trim() === ownUid) {
+            txMap.set(docSnap.id, { id: docSnap.id, docId: docSnap.id, ...data } as Transaction);
+          }
         });
       }
 
@@ -2584,7 +2728,7 @@ export const SamityScreen = React.memo(function SamityScreen({
 
   useEffect(() => {
     fetchUserTransactions();
-  }, [user.uid, user.memberId, user.phone, activeSubView, transactions]);
+  }, [user.uid, activeSubView, transactions]);
 
   // Handle co-op deposit submission
   const handleCoopDepositSubmit = async (e: React.FormEvent) => {
@@ -2997,45 +3141,42 @@ export const SamityScreen = React.memo(function SamityScreen({
       return 0;
     }
 
-    // 3) Running Current Month Rule check
     const realNow = new Date();
     const evalDate = checkDate || realNow;
-    const isCurrentRunningMonth = evalDate.getFullYear() === realNow.getFullYear() && evalDate.getMonth() === realNow.getMonth();
-    if (!isCurrentRunningMonth) {
+    const evalYear = evalDate.getFullYear();
+    const evalMonthIdx = evalDate.getMonth();
+
+    // Future month -> 0 fine
+    if (evalYear > realNow.getFullYear() || (evalYear === realNow.getFullYear() && evalMonthIdx > realNow.getMonth())) {
       return 0;
     }
 
     const policy = appConfig?.samityPolicyConfig;
-    const currentYear = evalDate.getFullYear();
-    const currentMonthNum = String(evalDate.getMonth() + 1).padStart(2, '0');
-    const currentMonthKey = `${currentYear}-${currentMonthNum}`;
+    const currentMonthNum = String(evalMonthIdx + 1).padStart(2, '0');
+    const currentMonthKey = `${evalYear}-${currentMonthNum}`;
 
     const monthCfg = policy?.exemptedMonthsConfig?.[currentMonthKey];
-    const isExempted = monthCfg !== undefined 
-      ? monthCfg.isExempted 
+    const isExempted = monthCfg !== undefined
+      ? monthCfg.isExempted
       : Boolean(policy?.exemptedMonths?.[currentMonthKey] || policy?.pausePenaltyUntil15th);
-    
+
+    const isCurrentRunningMonth = evalYear === realNow.getFullYear() && evalMonthIdx === realNow.getMonth();
     if (isExempted) {
       const exemptionDay = monthCfg?.exemptUntilDay || policy?.penaltyExemptionUntilDay || 31;
-      if (day <= exemptionDay) {
+      if (!isCurrentRunningMonth || day <= exemptionDay) {
         return 0;
       }
     }
 
-    const customTiers = policy?.penaltyTiers;
-    if (customTiers && customTiers.length > 0) {
-      for (const tier of customTiers) {
-        if (day >= tier.fromDay && day <= tier.toDay) {
-          if (tier.isDaily) {
-            const extraDays = day - tier.fromDay + 1;
-            return (tier.fineAmount || 0) * extraDays;
-          }
-          return tier.fineAmount || 0;
-        }
-      }
+    const monthlyRate = memberObj ? getUserMonthlyInstallmentRate(memberObj) : targetMonthlyRate;
+    const ratePerThousand = Math.max(1, Number(appConfig?.lateFineAmount) || 1);
+
+    if (isCurrentRunningMonth) {
+      return calculateSamityFine(day, undefined, monthlyRate, ratePerThousand).fineAmount;
     }
 
-    return calculateSamityFine(day).fineAmount;
+    // Past unpaid month -> calculate days late past the 15th of that month at ৳1 per ৳1,000 per day
+    return calculateOverdueDaysAndFine(evalYear, evalMonthIdx, appConfig, memberObj).fineAmount;
   };
 
   const handleExecuteAutoDebit = async () => {
@@ -3447,7 +3588,13 @@ export const SamityScreen = React.memo(function SamityScreen({
     return `৳ ${val.toLocaleString('bn-BD')}`;
   };
 
-  // Membership Gatekeeper Check for Samity Section
+  // Membership Gatekeeper Check for Samity Section:
+  // ONLY the single Official Main Admin Gmail (networkbangladeshbnbbusiness@gmail.com) may enter directly without filling the form (for inspecting user dashboard & Samity workflow).
+  // All regular members MUST submit the Samity application form and be approved.
+  const isOfficialMainAdminSamityBypass = Boolean(
+    isOfficialAdminUser(user) || isOfficialAdminUser(effectiveUser)
+  );
+
   const hasSubmittedSamityApplication = Boolean(
     effectiveUser.samityAppliedAt ||
     Number(effectiveUser.samityApplicationInstallmentAmount) > 0 ||
@@ -3456,7 +3603,7 @@ export const SamityScreen = React.memo(function SamityScreen({
   );
 
   const isApprovedSamityMember = Boolean(
-    isAdminView ||
+    isOfficialMainAdminSamityBypass ||
     (hasSubmittedSamityApplication &&
       effectiveUser.samityStatus === 'approved' &&
       effectiveUser.samityApproved !== false)
@@ -3707,7 +3854,7 @@ export const SamityScreen = React.memo(function SamityScreen({
               )}
             </button>
 
-            {Boolean(isAdminView) && isStandaloneAdminRoute() && (user.role === 'admin' || user.role === 'sub_admin') && (
+            {Boolean(isAdminView) && isOfficialAdminUser(user) && (
               <button 
                 onClick={() => {
                   if (activeSubView === 'admin') {
@@ -4098,7 +4245,7 @@ export const SamityScreen = React.memo(function SamityScreen({
         )}
 
         {/* ================= SAMITY ADMINTRACTION VIEWS (ADMIN) ================= */}
-        {Boolean(isAdminView) && isStandaloneAdminRoute() && activeSubView === 'admin' && (user.role === 'admin' || user.role === 'sub_admin') && (
+        {Boolean(isAdminView) && activeSubView === 'admin' && isOfficialAdminUser(user) && (
           <motion.div
             initial={{ opacity: 0, y: 10 }}
             animate={{ opacity: 1, y: 0 }}
@@ -4150,9 +4297,11 @@ export const SamityScreen = React.memo(function SamityScreen({
                       ? 'bg-gradient-to-b from-rose-600 via-red-600 to-red-700 text-white ring-2 ring-red-400 shadow-md scale-[1.01]'
                       : 'bg-rose-50/80 hover:bg-rose-100/90 text-slate-800 border border-rose-300/80'
                   }`}
-                  title="🔴 ওনার: মাসিক ৳৫,০০০ | ৩ মাসে ৳১০,০০০ | নমিনি ৩ জন"
+                  title="🔴 ওনার: মাসিক ৳৫,০০০ (বাধ্যতামূলক) | বছরে ৪ বার ঐচ্ছিক প্রজেক্ট ইনভেস্ট | নমিনি ৩ জন"
                 >
-                  <span className="text-[9px] sm:text-[10.5px] font-black leading-tight flex items-center gap-0.5 text-rose-950">
+                  <span className={`text-[9px] sm:text-[10.5px] font-black leading-tight flex items-center gap-0.5 ${
+                    getMembershipCategory(effectiveUser).key === 'owner' ? 'text-white' : 'text-rose-950'
+                  }`}>
                     🔴 ওনার
                   </span>
                   <span className={`text-[8px] sm:text-[9px] font-black mt-0.5 block font-mono ${
@@ -4163,7 +4312,7 @@ export const SamityScreen = React.memo(function SamityScreen({
                   <span className={`text-[6.5px] sm:text-[7.5px] font-extrabold px-0.5 py-0.2 rounded mt-0.5 leading-tight ${
                     getMembershipCategory(effectiveUser).key === 'owner' ? 'bg-white/20 text-rose-100 font-black' : 'bg-rose-200/80 text-rose-900 font-bold'
                   }`}>
-                    ৩ মাসে ৳১০হাজার
+                    বাধ্যতামূলক
                   </span>
                 </button>
 
@@ -4176,9 +4325,11 @@ export const SamityScreen = React.memo(function SamityScreen({
                       ? 'bg-gradient-to-b from-blue-600 via-indigo-600 to-blue-700 text-white ring-2 ring-blue-400 shadow-md scale-[1.01]'
                       : 'bg-blue-50/80 hover:bg-blue-100/90 text-slate-800 border border-blue-300/80'
                   }`}
-                  title="🔵 শেয়ার হোল্ডার: মাসিক ৳৩,০০০ | ৩ মাসে ৳৫,০০০ | নমিনি ৩ জন"
+                  title="🔵 শেয়ার হোল্ডার: মাসিক ৳৩,০০০ (বাধ্যতামূলক) | বছরে ৪ বার ঐচ্ছিক প্রজেক্ট ইনভেস্ট | নমিনি ৩ জন"
                 >
-                  <span className="text-[9px] sm:text-[10.5px] font-black leading-tight flex items-center gap-0.5 text-blue-950">
+                  <span className={`text-[9px] sm:text-[10.5px] font-black leading-tight flex items-center gap-0.5 ${
+                    getMembershipCategory(effectiveUser).key === 'shareholder' ? 'text-white' : 'text-blue-950'
+                  }`}>
                     🔵 শেয়ার হোল্ডার
                   </span>
                   <span className={`text-[8px] sm:text-[9px] font-black mt-0.5 block font-mono ${
@@ -4189,7 +4340,7 @@ export const SamityScreen = React.memo(function SamityScreen({
                   <span className={`text-[6.5px] sm:text-[7.5px] font-extrabold px-0.5 py-0.2 rounded mt-0.5 leading-tight ${
                     getMembershipCategory(effectiveUser).key === 'shareholder' ? 'bg-white/20 text-blue-100 font-black' : 'bg-blue-200/80 text-blue-900 font-bold'
                   }`}>
-                    ৩ মাসে ৳৫হাজার
+                    বাধ্যতামূলক
                   </span>
                 </button>
 
@@ -4425,16 +4576,16 @@ export const SamityScreen = React.memo(function SamityScreen({
                   })}
                 </div>
 
-                {/* 🚀 প্রজেক্ট ভিত্তিক এক্সট্রা ইনভেস্টমেন্ট (বছরে সর্বোচ্চ ৪ বার: Q1 জানুয়ারি • Q2 এপ্রিল • Q3 জুলাই • Q4 অক্টোবর) */}
+                {/* 🚀 প্রজেক্ট ভিত্তিক ঐচ্ছিক ইনভেস্টমেন্ট (বছরে সর্বোচ্চ ৪ বার — যত ইচ্ছা পরিমাণ) */}
                 <div className="bg-amber-50/70 border border-amber-300 rounded-lg p-2 space-y-2 shadow-2xs">
                   {/* Selected Year Title Banner - Voluntary Extra Investment & Total Year Deposit */}
                   <div className="flex items-center justify-between text-[9px] font-bold text-slate-700 px-0.5 flex-wrap gap-1">
                     <div className="flex items-center gap-1.5 flex-wrap">
                       <span>
-                        🚀 <strong>{trackerSelectedYear} সালের</strong> প্রজেক্ট ভিত্তিক এক্সট্রা ইনভেস্টমেন্ট (বছরে সর্বোচ্চ ৪ বার)
+                        🚀 <strong>{trackerSelectedYear} সালের</strong> ঐচ্ছিক প্রজেক্ট ইনভেস্টমেন্ট (বছরে ৪ বার যত ইচ্ছা)
                       </span>
                       <span className="text-[7.5px] bg-amber-600 text-white px-1.5 py-0.2 rounded-full font-bold">
-                        স্বচ্ছিক / পছন্দমতো পরিমাণ
+                        ঐচ্ছিক / যত ইচ্ছা পরিমাণ
                       </span>
                       {quarterTargetMember && (
                         <span className="text-[7.5px] bg-emerald-700 text-white px-1.5 py-0.2 rounded font-black shadow-3xs">
@@ -4452,11 +4603,14 @@ export const SamityScreen = React.memo(function SamityScreen({
                     </div>
                   </div>
 
-                  {/* 4-Month Payment Matrix Grid (1 Line, 4 Columns) */}
+                  {/* 4-Month Payment Matrix Grid (1 Line, 4 Columns — No Hardcoded Month, Admin Controls Month/Sector/Details) */}
                   <div className="grid grid-cols-4 gap-1">
                     {SAMITY_QUARTERLY_MONTHS.map((q) => {
-                      const isPaid = isUserQuarterlyPaid(activeTarget, trackerSelectedYear, q.id);
-                      const paidAmt = getQuarterPaidAmount(activeTarget, trackerSelectedYear, q.id);
+                      const slotInfo = getExtraInvestSlotInfo(activeTarget, trackerSelectedYear, q.id);
+                      const isPaid = slotInfo.isPaid;
+                      const paidAmt = slotInfo.paidAmt;
+                      const displayAmt = isPaid ? paidAmt : slotInfo.assignedAmount;
+                      const paidSector = slotInfo.sector;
 
                       return (
                         <button
@@ -4464,36 +4618,63 @@ export const SamityScreen = React.memo(function SamityScreen({
                           type="button"
                           onClick={() => {
                             setExtraInvestQuarter({ id: q.id, name: q.name, quarter: q.quarter });
-                            setExtraInvestAmount('10000');
+                            setExtraInvestAmount(
+                              paidAmt > 0
+                                ? String(paidAmt)
+                                : slotInfo.assignedAmount > 0
+                                  ? String(slotInfo.assignedAmount)
+                                  : '10000'
+                            );
+                            setExtraInvestSector(paidSector || '');
+                            setExtraInvestDate(slotInfo.date || new Date().toISOString().split('T')[0]);
                             setExtraInvestPin('');
                             setShowExtraInvestModal(true);
                           }}
-                          className={`p-1 rounded-lg border text-center transition cursor-pointer flex flex-col items-center justify-between min-h-[48px] ${
+                          className={`p-1 rounded-lg border text-center transition cursor-pointer flex flex-col items-center justify-between min-h-[56px] ${
                             isPaid
                               ? 'bg-emerald-500/10 border-emerald-300 text-emerald-950 font-black shadow-3xs'
-                              : 'bg-amber-50/90 border-amber-300 hover:border-amber-500 text-slate-900 font-bold hover:shadow-2xs'
+                              : (slotInfo.sector || slotInfo.details || slotInfo.customMonth || slotInfo.assignedAmount > 0)
+                                ? 'bg-amber-100/80 border-amber-400 hover:border-amber-500 text-slate-900 font-bold hover:shadow-2xs'
+                                : 'bg-amber-50/90 border-amber-300 hover:border-amber-500 text-slate-900 font-bold hover:shadow-2xs'
                           }`}
                         >
-                          <div className="flex items-center justify-between w-full px-0.5">
-                            <span className="text-[9px] font-extrabold truncate leading-tight">{q.name}</span>
-                            <span className="text-[7px] font-bold text-amber-800 font-mono">({q.quarter})</span>
+                          <div className="flex items-center justify-between w-full px-0.5 gap-0.5">
+                            <span className="text-[8.5px] font-extrabold truncate leading-tight">{q.name}</span>
+                            {slotInfo.customMonth ? (
+                              <span className="text-[6.8px] font-black bg-emerald-700 text-white px-1 rounded truncate max-w-[44px]">
+                                {slotInfo.customMonth}
+                              </span>
+                            ) : (
+                              <span className="text-[6.8px] font-bold text-amber-800 font-mono shrink-0">({q.quarter})</span>
+                            )}
                           </div>
 
-                          <div className="my-0.5 text-[8.5px] font-black">
-                            {isPaid ? (
-                              <span className="text-rose-700 font-mono font-black">৳{paidAmt.toLocaleString('bn-BD')}</span>
-                            ) : (
+                          <div className="my-0.5 text-[8.5px] font-black w-full px-0.5 leading-tight space-y-0.5">
+                            {displayAmt > 0 && (
+                              <div className="text-rose-700 font-mono font-black">৳{displayAmt.toLocaleString('bn-BD')}</div>
+                            )}
+                            {paidSector && (
+                              <div className="text-[6.8px] text-emerald-800 font-bold truncate max-w-full" title={paidSector}>
+                                🏷️ {paidSector}
+                              </div>
+                            )}
+                            {slotInfo.details && (
+                              <div className="text-[6.5px] text-slate-600 font-medium truncate max-w-full" title={slotInfo.details}>
+                                📝 {slotInfo.details}
+                              </div>
+                            )}
+                            {!displayAmt && !paidSector && !slotInfo.details && (
                               <span className="text-amber-800 text-[7.5px] font-bold">পছন্দমতো পরিমাণ</span>
                             )}
                           </div>
 
                           {isPaid ? (
                             <span className="inline-flex items-center gap-0.5 text-[7.5px] bg-emerald-600 text-white px-1 py-0.2 rounded font-mono font-bold mt-0.5 shadow-3xs w-full justify-center">
-                              <CheckCircle2 className="w-2 h-2" /> জমার রেকর্ড
+                              <CheckCircle2 className="w-2 h-2" /> বিস্তারিত দেখুন
                             </span>
                           ) : (
                             <span className="inline-flex items-center gap-0.5 text-[7.5px] bg-amber-600 hover:bg-amber-700 text-white px-1 py-0.2 rounded font-mono font-bold mt-0.5 shadow-3xs w-full justify-center">
-                              <PlusCircle className="w-2 h-2" /> এক্সট্রা ইনভেস্ট ⚡
+                              <PlusCircle className="w-2 h-2" /> {slotInfo.details || paidSector ? 'দেখুন ও জমা দিন' : 'এক্সট্রা ইনভেস্ট ⚡'}
                             </span>
                           )}
                         </button>
@@ -4540,6 +4721,114 @@ export const SamityScreen = React.memo(function SamityScreen({
                     </div>
                   </div>
                 </div>
+
+            {/* 💚 বাম পাশে: সমিতির সর্বমোট জমা (ইনভেস্ট সহ) | 🔴 ডান পাশে: বকেয়া ও বিলম্ব জরিমানা (১৫ তারিখের পর হাজারে ১ টাকা/দিন) */}
+            {(() => {
+              const samitySum = getMemberSamitySummary(activeTarget || effectiveUser, appConfig);
+              return (
+                <div className="grid grid-cols-2 gap-2 text-left">
+                  {/* Left Green Card: Total Samity Deposit including Extra Investments */}
+                  <div className="bg-gradient-to-br from-emerald-50 via-green-50 to-teal-50 border-2 border-emerald-500 rounded-2xl p-2.5 shadow-xs flex flex-col justify-between space-y-1.5">
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-[9px] sm:text-[10px] font-black text-emerald-900 leading-tight">
+                        💚 সমিতির মোট জমা (ইনভেস্ট সহ)
+                      </span>
+                      <span className="text-[7.5px] font-black bg-emerald-600 text-white px-1.5 py-0.5 rounded-full shrink-0">
+                        মোট পুঁজি
+                      </span>
+                    </div>
+
+                    <div>
+                      <div className="text-base sm:text-lg font-black font-mono tabular-nums text-emerald-950 leading-none">
+                        ৳{samitySum.totalDepositWithInvest.toLocaleString('bn-BD')}
+                      </div>
+                      <p className="text-[8px] font-bold text-emerald-700 mt-1">
+                        মাসিক কিস্তি: ৳{samitySum.monthlyRate.toLocaleString('bn-BD')}/মাস
+                      </p>
+                    </div>
+
+                    <div className="bg-white/85 border border-emerald-200 rounded-lg px-1.5 py-1 space-y-0.5 text-[8px] sm:text-[8.5px] font-bold">
+                      <div className="flex items-center justify-between text-slate-700">
+                        <span>সঞ্চয় জমা:</span>
+                        <span className="font-mono font-black text-emerald-800">৳{samitySum.regularSavingsOnly.toLocaleString('bn-BD')}</span>
+                      </div>
+                      <div className="flex items-center justify-between text-slate-700">
+                        <span>এক্সট্রা ইনভেস্ট:</span>
+                        <span className="font-mono font-black text-amber-700">৳{samitySum.totalExtraInvest.toLocaleString('bn-BD')}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Right Red Card: Overdue Installments & Late Fine (৳1 per ৳1,000/day after 15th) */}
+                  <button
+                    type="button"
+                    onClick={() => setShowFineDetailModal(true)}
+                    className="text-left bg-gradient-to-br from-rose-50 via-red-50 to-amber-50/40 border-2 border-rose-500 hover:border-rose-600 rounded-2xl p-2.5 shadow-xs flex flex-col justify-between space-y-1.5 cursor-pointer transition active:scale-[0.99]"
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-[9px] sm:text-[10px] font-black text-rose-900 leading-tight">
+                        ⚠️ বকেয়া ও বিলম্ব জরিমানা
+                      </span>
+                      <span className={`text-[7.5px] font-black px-1.5 py-0.5 rounded-full shrink-0 ${
+                        samitySum.totalDueFine > 0
+                          ? 'bg-rose-600 text-white animate-pulse'
+                          : (!samitySum.fineEnabledForMember || !samitySum.globalFineEnabled)
+                            ? 'bg-slate-600 text-white'
+                            : samitySum.unpaidMonthsCount > 0
+                              ? 'bg-amber-500 text-slate-950'
+                              : 'bg-emerald-600 text-white'
+                      }`}>
+                        {samitySum.totalDueFine > 0
+                          ? 'বকেয়া জরিমানা'
+                          : (!samitySum.fineEnabledForMember || !samitySum.globalFineEnabled)
+                            ? 'মওকুফ/বন্ধ'
+                            : samitySum.unpaidMonthsCount > 0
+                              ? 'বকেয়া কিস্তি'
+                              : 'নিয়মিত ✓'}
+                      </span>
+                    </div>
+
+                    <div>
+                      <div className={`text-base sm:text-lg font-black font-mono tabular-nums leading-none ${
+                        samitySum.totalDueFine > 0 ? 'text-rose-700' : 'text-emerald-800'
+                      }`}>
+                        ৳{samitySum.totalDueFine.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      </div>
+                      <p className="text-[7.5px] sm:text-[8px] font-extrabold text-rose-800 mt-1 leading-tight">
+                        {samitySum.activeDailyFineRate > 0
+                          ? `চলমান: +৳${samitySum.activeDailyFineRate}/দিন (৳${samitySum.activeOverdueInstallmentTotal.toLocaleString('en-US')} বকেয়ায়)`
+                          : `হার: হাজারে ৳${samitySum.ratePerThousand}/দিন (৳${samitySum.dailyFineRate}/দিন)`}
+                      </p>
+                    </div>
+
+                    <div className="bg-white/90 border border-rose-200 rounded-lg px-1.5 py-1 space-y-0.5 text-[8px] sm:text-[8.5px] font-bold">
+                      <div className="flex items-center justify-between text-slate-700">
+                        <span>বকেয়া কিস্তি ({samitySum.unpaidMonthsCount} মাস):</span>
+                        <span className={`font-mono font-black ${samitySum.unpaidInstallmentTotal > 0 ? 'text-rose-700' : 'text-emerald-700'}`}>
+                          ৳{samitySum.unpaidInstallmentTotal.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        </span>
+                      </div>
+                      {samitySum.overdueMonthsForFine.length > 0 ? (
+                        <div className="text-[7.5px] text-rose-700 font-extrabold truncate" title={samitySum.overdueMonthsForFine.map(m => `${m.name}: ${m.daysLate} দিন × ৳${samitySum.dailyFineRate} = ৳${m.fineAmount}`).join(', ')}>
+                          ⏰ {samitySum.overdueMonthsForFine.map(m => `${m.name}: ${m.daysLate}দিন=৳${m.fineAmount}`).join(' • ')}
+                        </div>
+                      ) : samitySum.frozenFineAmount > 0 ? (
+                        <div className="text-[7.5px] text-amber-800 font-extrabold truncate">
+                          🔒 স্থির জরিমানা: ৳{samitySum.frozenFineAmount} (আর বাড়বে না)
+                        </div>
+                      ) : (
+                        <div className="text-[7.5px] text-rose-800 font-extrabold truncate">
+                          📌 ১৫ তারিখের ভিতরে পরিশোধ বাধ্যতামূলক
+                        </div>
+                      )}
+                      <div className="text-[7px] font-black text-rose-600 text-right pt-0.5 border-t border-rose-100">
+                        বিস্তারিত হিসাব ও পরিশোধ →
+                      </div>
+                    </div>
+                  </button>
+                </div>
+              );
+            })()}
 
             <div className="bg-white border border-slate-150 p-2.5 rounded-2xl text-left shadow-2xs space-y-1.5">
               <h4 className="text-[9px] font-black text-slate-400 tracking-wider uppercase">ক্ষুদ্র অ্যাকশন</h4>
@@ -4661,7 +4950,7 @@ export const SamityScreen = React.memo(function SamityScreen({
             <SamityInvestmentsView
               user={effectiveUser}
               onBack={() => setActiveSubView('main')}
-              isAdmin={Boolean(isAdminView) && isStandaloneAdminRoute() && (user.role === 'admin' || user.role === 'sub_admin')}
+              isAdmin={Boolean(isAdminView) && isOfficialAdminUser(user)}
             />
           </motion.div>
         )}
@@ -4832,9 +5121,8 @@ export const SamityScreen = React.memo(function SamityScreen({
                 {(appConfig?.samityPolicyConfig?.penaltyTiers && appConfig.samityPolicyConfig.penaltyTiers.length > 0
                   ? appConfig.samityPolicyConfig.penaltyTiers
                   : [
-                      { id: '1', rangeLabel: '১ থেকে ১৫ তারিখঃ', fineText: 'কোনো জরিমানা নেই (০ BDT - নিয়মিত কিস্তির সময়, শেষ তারিখ ১৫ই চলতি মাস)', bgClass: 'bg-emerald-50/40 border-emerald-100 text-emerald-800' },
-                      { id: '2', rangeLabel: '১৬ তারিখ থেকে প্রথম ৩০ দিনঃ', fineText: 'প্রতিদিন ৳১ জরিমানা (১৬ থেকে ৪৫তম দিন পর্যন্ত)', bgClass: 'bg-amber-50/40 border-amber-100 text-amber-800' },
-                      { id: '3', rangeLabel: '৩০ দিন পার হলে (৪৬তম দিন থেকে)ঃ', fineText: 'প্রতিদিন ৳১০ জরিমানা', bgClass: 'bg-rose-50/40 border-rose-100 text-rose-800' }
+                      { id: '1', rangeLabel: '১ থেকে ১৫ তারিখঃ', fineText: 'কোনো জরিমানা নেই (প্রতি মাসের ১৫ তারিখের ভিতরে কিস্তি পরিশোধ বাধ্যতামূলক)', bgClass: 'bg-emerald-50/40 border-emerald-100 text-emerald-800' },
+                      { id: '2', rangeLabel: '১৬ তারিখ থেকে (প্রতিদিন)ঃ', fineText: 'প্রতি হাজারে প্রতিদিন ৳১ জরিমানা (৳১,০০০=৳১/দিন, ৳২,০০০=৳২/দিন, ৳৩,০০০=৳৩/দিন, ৳৫,০০০=৳৫/দিন)', bgClass: 'bg-rose-50/40 border-rose-100 text-rose-800' }
                     ]
                 ).map((tier, idx) => (
                   <div key={tier.id || idx} className={`flex justify-between items-center p-2.5 rounded-xl border ${tier.bgClass || 'bg-slate-50 border-slate-200 text-slate-800'}`}>
@@ -4858,10 +5146,10 @@ export const SamityScreen = React.memo(function SamityScreen({
                 {(appConfig?.samityPolicyConfig?.customRules && appConfig.samityPolicyConfig.customRules.length > 0
                   ? appConfig.samityPolicyConfig.customRules
                   : [
-                      "প্রতি মাসের ১ থেকে ১০ তারিখ পর্যন্ত সদস্যকে নিজের ইচ্ছায় কিস্তি পরিশোধ করার সুযোগ দেওয়া হয়।",
-                      "১০ তারিখ পার হওয়ার পর চলতি মাসের কিস্তি পরিশোধ না করা থাকলে এবং মেইন ব্যালেন্সে পর্যাপ্ত টাকা থাকলে ১১ তারিখে স্বয়ংক্রিয়ভাবে ১টি কিস্তি কেটে নেওয়া হয়।",
-                      "১৫ তারিখ হলো কিস্তি পরিশোধের শেষ তারিখ (Due Date)।",
-                      "১৬ তারিখ থেকে প্রতিদিন ১ টাকা জরিমানা শুরু হয় (প্রথম ৩০ দিন প্রতিদিন ১ টাকা, ৩০ দিন অতিক্রান্ত হলে ৪৬তম দিন থেকে প্রতিদিন ১০ টাকা)।"
+                      "মাসিক ক্যাটাগরি (বাধ্যতামূলক): ওনার ৳৫,০০০/মাস, শেয়ার হোল্ডার ৳৩,০০০/মাস, ইনভেস্টার ৳২,০০০/মাস এবং সাপোর্টার ৳১,০০০/মাস।",
+                      "প্রতি মাসের কিস্তি সেই মাসের ১৫ তারিখের ভিতরে পরিশোধ করতে হবে (যেমন: জানুয়ারির কিস্তি ১৫ জানুয়ারির মধ্যে, ডিসেম্বরের কিস্তি ১৫ ডিসেম্বরের মধ্যে)।",
+                      "১৫ তারিখের ভিতরে কিস্তি পরিশোধ না করলে ১৬ তারিখ থেকে প্রতিদিন হাজারে ৳১ হারে জরিমানা যুক্ত হতে থাকবে (কিস্তি ক্লিয়ার না করা পর্যন্ত)।",
+                      "মাসিক কিস্তির পাশাপাশি যেকোনো সদস্য বছরে ৪ বার নিজের ইচ্ছামতো যেকোনো পরিমাণ টাকা ঐচ্ছিক প্রজেক্ট ইনভেস্টমেন্ট হিসেবে জমা দিতে পারবেন।"
                     ]
                 ).map((ruleItem, rIdx) => (
                   <div key={rIdx} className="bg-purple-50/50 border border-purple-100 p-3 rounded-2xl flex items-start gap-2 text-xs font-semibold text-purple-950">
@@ -6498,49 +6786,275 @@ export const SamityScreen = React.memo(function SamityScreen({
                   </button>
                 </div>
 
-                <div className="bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/50 p-3 rounded-2xl space-y-2 text-xs">
-                  <div className="flex justify-between items-center text-slate-700 dark:text-slate-300 font-bold">
-                    <span>মাসের নাম:</span>
-                    <span className="font-black text-emerald-800 dark:text-emerald-300">{selectedPayMonth.name}</span>
-                  </div>
-                  <div className="flex justify-between items-center text-slate-700 dark:text-slate-300 font-bold">
-                    <span>সঞ্চয় কিস্তি পরিমাণ:</span>
-                    <span className="font-black text-emerald-700 font-mono">৳{targetMonthlyRate.toLocaleString('bn-BD')}</span>
-                  </div>
-                  <div className="flex justify-between items-center text-slate-700 dark:text-slate-300 font-bold border-t border-emerald-200/60 pt-1.5">
-                    <span>আপনার মেইন ব্যালেন্স:</span>
-                    <span className="font-black font-mono text-teal-900 dark:text-teal-300">৳{getEffectiveBalance(effectiveUser).toLocaleString('bn-BD')}</span>
-                  </div>
-                </div>
+                {(() => {
+                  const payYearModal = selectedPayMonth.year || trackerSelectedYear;
+                  const yearMonthKeyModal = `${payYearModal}-${selectedPayMonth.id}`;
+                  const fineAlreadyPaid = Array.isArray(effectiveUser?.samityPaidFines) &&
+                    effectiveUser.samityPaidFines.some((f) => String(f.monthKey || '').toLowerCase() === yearMonthKeyModal.toLowerCase());
+                  const overdueModal = fineAlreadyPaid
+                    ? { daysLate: 0, fineAmount: 0, dailyRate: Math.max(1, Math.round(targetMonthlyRate / 1000)) }
+                    : calculateOverdueDaysAndFine(payYearModal, selectedPayMonth.monthNum - 1, appConfig, effectiveUser);
+                  const modalFineAmt = overdueModal.fineAmount;
+                  const totalDeductModal = targetMonthlyRate + modalFineAmt;
+                  return (
+                    <>
+                      <div className="bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/50 p-3 rounded-2xl space-y-2 text-xs">
+                        <div className="flex justify-between items-center text-slate-700 dark:text-slate-300 font-bold">
+                          <span>মাসের নাম:</span>
+                          <span className="font-black text-emerald-800 dark:text-emerald-300">{selectedPayMonth.name} {payYearModal}</span>
+                        </div>
+                        <div className="flex justify-between items-center text-slate-700 dark:text-slate-300 font-bold">
+                          <span>সঞ্চয় কিস্তি পরিমাণ:</span>
+                          <span className="font-black text-emerald-700 font-mono">৳{targetMonthlyRate.toLocaleString('bn-BD')}</span>
+                        </div>
+                        {modalFineAmt > 0 && (
+                          <div className="flex justify-between items-center text-rose-700 font-bold bg-rose-50 px-2 py-1 rounded-lg border border-rose-200">
+                            <span>⏰ বিলম্ব জরিমানা ({overdueModal.daysLate} দিন × ৳{overdueModal.dailyRate}/দিন):</span>
+                            <span className="font-black font-mono">+৳{modalFineAmt.toLocaleString('bn-BD')}</span>
+                          </div>
+                        )}
+                        {modalFineAmt > 0 && (
+                          <div className="flex justify-between items-center text-slate-900 font-black border-t border-emerald-200/60 pt-1.5">
+                            <span>কিস্তি + জরিমানা সর্বমোট:</span>
+                            <span className="font-mono text-rose-700">৳{totalDeductModal.toLocaleString('bn-BD')}</span>
+                          </div>
+                        )}
+                        <div className="flex justify-between items-center text-slate-700 dark:text-slate-300 font-bold border-t border-emerald-200/60 pt-1.5">
+                          <span>আপনার মেইন ব্যালেন্স:</span>
+                          <span className="font-black font-mono text-teal-900 dark:text-teal-300">৳{getEffectiveBalance(effectiveUser).toLocaleString('bn-BD')}</span>
+                        </div>
+                      </div>
 
-                <p className="text-[10.5px] text-slate-500 dark:text-slate-400 font-semibold leading-relaxed">
-                  💡 আপনি মেইন ব্যালেন্স থেকে <strong className="text-emerald-700">{selectedPayMonth.name}</strong> মাসের কিস্তি ৳{targetMonthlyRate.toLocaleString('bn-BD')} টাকা জমা দিতে নিশ্চিত করুন। জমা সম্পন্ন হলে তা সরাসরি সমবায় সঞ্চয় আমানতে যোগ হবে।
-                </p>
+                      <p className="text-[10.5px] text-slate-500 dark:text-slate-400 font-semibold leading-relaxed">
+                        {modalFineAmt > 0
+                          ? `💡 আজ কিস্তি পরিশোধ করলে এই মাসের জরিমানা বাড়ানো বন্ধ হয়ে যাবে। আপনি চাইলে কিস্তি + জরিমানা একসাথে (৳${totalDeductModal.toLocaleString('bn-BD')}) অথবা শুধু কিস্তি (৳${targetMonthlyRate.toLocaleString('bn-BD')}) জমা দিতে পারবেন — সেক্ষেত্রে জরিমানা ৳${modalFineAmt.toLocaleString('bn-BD')}-এ স্থির থাকবে।`
+                          : `💡 আপনি মেইন ব্যালেন্স থেকে ${selectedPayMonth.name} মাসের কিস্তি ৳${targetMonthlyRate.toLocaleString('bn-BD')} টাকা জমা দিতে নিশ্চিত করুন। নির্ধারিত সময়ের মধ্যে পরিশোধ করায় কোনো জরিমানা নেই।`}
+                      </p>
 
-                <div className="flex gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => setSelectedPayMonth(null)}
-                    className="w-1/2 py-2.5 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-extrabold rounded-xl text-xs hover:bg-slate-200 transition cursor-pointer"
-                  >
-                    বাতিল
-                  </button>
-                  <button
-                    type="button"
-                    disabled={monthPayLoading}
-                    onClick={handleConfirmMonthPayment}
-                    className="w-1/2 py-2.5 bg-emerald-700 hover:bg-emerald-800 text-white font-black rounded-xl text-xs transition shadow-md flex items-center justify-center gap-1 cursor-pointer"
-                  >
-                    {monthPayLoading ? (
-                      <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
-                    ) : (
-                      'জমা নিশ্চিত করুন ⚡'
-                    )}
-                  </button>
-                </div>
+                      {modalFineAmt > 0 ? (
+                        <div className="space-y-1.5 pt-1">
+                          <button
+                            type="button"
+                            disabled={monthPayLoading}
+                            onClick={() => handleConfirmMonthPayment(true)}
+                            className="w-full py-2.5 bg-emerald-700 hover:bg-emerald-800 text-white font-black rounded-xl text-xs transition shadow-md flex items-center justify-center gap-1 cursor-pointer"
+                          >
+                            {monthPayLoading ? (
+                              <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                            ) : (
+                              `কিস্তি + জরিমানা একসাথে জমা (৳${totalDeductModal.toLocaleString('bn-BD')}) ⚡`
+                            )}
+                          </button>
+                          <div className="flex gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setSelectedPayMonth(null)}
+                              className="w-1/3 py-2 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-extrabold rounded-xl text-[11px] hover:bg-slate-200 transition cursor-pointer"
+                            >
+                              বাতিল
+                            </button>
+                            <button
+                              type="button"
+                              disabled={monthPayLoading}
+                              onClick={() => handleConfirmMonthPayment(false)}
+                              className="w-2/3 py-2 bg-amber-500 hover:bg-amber-600 text-slate-950 font-black rounded-xl text-[10.5px] transition shadow-xs cursor-pointer"
+                            >
+                              শুধু কিস্তি (৳{targetMonthlyRate.toLocaleString('bn-BD')}) • জরিমানা স্থির রাখুন 🔒
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="flex gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => setSelectedPayMonth(null)}
+                            className="w-1/2 py-2.5 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-extrabold rounded-xl text-xs hover:bg-slate-200 transition cursor-pointer"
+                          >
+                            বাতিল
+                          </button>
+                          <button
+                            type="button"
+                            disabled={monthPayLoading}
+                            onClick={() => handleConfirmMonthPayment(true)}
+                            className="w-1/2 py-2.5 bg-emerald-700 hover:bg-emerald-800 text-white font-black rounded-xl text-xs transition shadow-md flex items-center justify-center gap-1 cursor-pointer"
+                          >
+                            {monthPayLoading ? (
+                              <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                            ) : (
+                              'জমা নিশ্চিত করুন ⚡'
+                            )}
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
               </motion.div>
             </div>
           )}
+        </AnimatePresence>
+
+        {/* Detailed Overdue & Late Fine Breakdown + Self-Pay Modal */}
+        <AnimatePresence>
+          {showFineDetailModal && (() => {
+            const fineTarget = activeTarget || effectiveUser;
+            const fineSum = getMemberSamitySummary(fineTarget, appConfig);
+            const isSelfTarget = !activeTarget || activeTarget.uid === effectiveUser?.uid;
+            return (
+              <div className="fixed inset-0 z-[9996] flex items-center justify-center p-3 sm:p-4">
+                <motion.div
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  onClick={() => setShowFineDetailModal(false)}
+                  className="fixed inset-0 bg-slate-950/75 backdrop-blur-xs"
+                />
+                <motion.div
+                  initial={{ opacity: 0, scale: 0.94, y: 12 }}
+                  animate={{ opacity: 1, scale: 1, y: 0 }}
+                  exit={{ opacity: 0, scale: 0.94, y: 12 }}
+                  className="relative z-10 w-full max-w-md bg-white rounded-3xl border-2 border-rose-500 shadow-2xl overflow-hidden text-left"
+                >
+                  <div className="bg-gradient-to-r from-rose-600 to-red-700 text-white px-4 py-3 flex items-center justify-between">
+                    <div>
+                      <h3 className="text-xs sm:text-sm font-black">⚠️ বকেয়া কিস্তি ও বিলম্ব জরিমানার সম্পূর্ণ হিসাব</h3>
+                      <p className="text-[10px] text-rose-100 font-bold">
+                        প্রতি মাসের ১৫ তারিখের ভিতরে কিস্তি বাধ্যতামূলক • হাজারে ৳{fineSum.ratePerThousand}/দিন
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowFineDetailModal(false)}
+                      className="p-1.5 rounded-full bg-white/15 hover:bg-white/25 text-white transition cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="p-4 space-y-3 max-h-[75vh] overflow-y-auto">
+                    {/* Top Summary Strip */}
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="bg-rose-50 border border-rose-200 rounded-xl p-2.5">
+                        <div className="text-[10px] font-bold text-rose-800">মোট বকেয়া জরিমানা</div>
+                        <div className="text-lg font-black font-mono text-rose-700">
+                          ৳{fineSum.totalDueFine.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        </div>
+                        <div className="text-[9px] font-bold text-rose-600 mt-0.5">
+                          {fineSum.activeDailyFineRate > 0
+                            ? `চলমান হার: +৳${fineSum.activeDailyFineRate}/দিন`
+                            : 'বর্তমানে দৈনিক বৃদ্ধি বন্ধ'}
+                        </div>
+                      </div>
+                      <div className="bg-amber-50 border border-amber-200 rounded-xl p-2.5">
+                        <div className="text-[10px] font-bold text-amber-900">বকেয়া কিস্তি ({fineSum.unpaidMonthsCount} মাস)</div>
+                        <div className="text-lg font-black font-mono text-amber-900">
+                          ৳{fineSum.unpaidInstallmentTotal.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        </div>
+                        <div className="text-[9px] font-bold text-amber-800 mt-0.5">
+                          কিস্তি হার: ৳{fineSum.monthlyRate.toLocaleString('en-US')}/মাস (৳{fineSum.dailyFineRate}/দিন)
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Live Accruing Overdue Months */}
+                    {fineSum.overdueMonthsForFine.length > 0 && (
+                      <div className="bg-rose-50/70 border border-rose-200 rounded-xl p-2.5 space-y-1.5">
+                        <div className="text-[10.5px] font-black text-rose-900 flex items-center justify-between">
+                          <span>🔥 চলমান বিলম্ব জরিমানা (প্রতিদিন বাড়ছে)</span>
+                          <span className="font-mono text-rose-700">+৳{fineSum.activeDailyFineRate}/দিন</span>
+                        </div>
+                        {fineSum.overdueMonthsForFine.map((om) => (
+                          <div key={om.monthKey} className="flex items-center justify-between bg-white border border-rose-200 rounded-lg px-2.5 py-1.5 text-[10.5px]">
+                            <div>
+                              <span className="font-black text-slate-900">{om.name} {om.year}</span>
+                              <span className="text-rose-700 font-bold ml-1.5">({om.daysLate} দিন × ৳{fineSum.dailyFineRate}/দিন)</span>
+                            </div>
+                            <span className="font-mono font-black text-rose-700">৳{om.fineAmount.toLocaleString('en-US')}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Frozen Fines (Paid Late — Stopped Growing!) */}
+                    {fineSum.frozenFinesDue.length > 0 && (
+                      <div className="bg-amber-50/80 border border-amber-200 rounded-xl p-2.5 space-y-1.5">
+                        <div className="text-[10.5px] font-black text-amber-900">
+                          🔒 স্থির বকেয়া জরিমানা (কিস্তি পরিশোধ হওয়ায় আর বাড়বে না)
+                        </div>
+                        {fineSum.frozenFinesDue.map((ff) => (
+                          <div key={ff.id} className="flex items-center justify-between bg-white border border-amber-200 rounded-lg px-2.5 py-1.5 text-[10.5px]">
+                            <div>
+                              <span className="font-black text-slate-900">{ff.monthLabel}</span>
+                              <span className="text-amber-800 font-bold ml-1.5">({ff.daysLate} দিন স্থির)</span>
+                            </div>
+                            <span className="font-mono font-black text-amber-800">৳{ff.amount.toLocaleString('en-US')}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {fineSum.manualDueFine > 0 && (
+                      <div className="flex items-center justify-between bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-[10.5px] font-bold">
+                        <span className="text-slate-700">📌 এডমিন নির্ধারিত বকেয়া জরিমানা:</span>
+                        <span className="font-mono font-black text-rose-700">৳{fineSum.manualDueFine.toLocaleString('en-US')}</span>
+                      </div>
+                    )}
+
+                    {/* Current Month Upcoming Deadline Notice */}
+                    {fineSum.currentMonthUnpaidBeforeDeadline && (
+                      <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-2.5 text-[10.5px] font-bold text-emerald-900">
+                        📅 চলতি মাসের কিস্তি আগামী <strong>১৫ তারিখের</strong> ভিতরে ({fineSum.daysUntilCurrentDeadline} দিন বাকি) পরিশোধ করলে চলতি মাসে কোনো জরিমানা আসবে না। ১৬ তারিখ থেকে আরও <strong>+৳{fineSum.dailyFineRate}/দিন</strong> যুক্ত হবে{fineSum.activeDailyFineRate > 0 ? ` (মোট +৳${fineSum.activeDailyFineRate + fineSum.dailyFineRate}/দিন)` : ''}।
+                      </div>
+                    )}
+
+                    {/* Rules Summary */}
+                    <div className="bg-slate-50 border border-slate-200 rounded-xl p-2.5 space-y-1 text-[10px] text-slate-700 font-semibold leading-relaxed">
+                      <div className="font-black text-slate-900">📋 জরিমানা হিসাবের নিয়মাবলী:</div>
+                      <div>• প্রতি মাসের <strong>১৫ তারিখের ভিতরে</strong> কিস্তি পরিশোধ করলে ৳০ জরিমানা।</div>
+                      <div>• ১৬ তারিখ থেকে প্রতিটি বকেয়া কিস্তির জন্য প্রতিদিন <strong>হাজারে ৳{fineSum.ratePerThousand}</strong> হারে জরিমানা অটো যুক্ত হয় (যেমন: ৳২,০০০ কিস্তিতে ৳২/দিন; ২ মাস বকেয়া ৳৪,০০০-এ ৳৪/দিন)।</div>
+                      <div>• যেই মাসের কিস্তি পরিশোধ হয়ে যাবে সেই মাসের জরিমানা বৃদ্ধি সাথে সাথে বন্ধ হয়ে যাবে।</div>
+                      <div>• বকেয়া জরিমানা পরিশোধ না করলে এডমিন নোটিশ দিয়ে ওয়ালেট থেকে কর্তন করতে পারবেন।</div>
+                    </div>
+
+                    {/* Action Buttons */}
+                    <div className="flex gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setShowFineDetailModal(false)}
+                        className="flex-1 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-black rounded-xl text-xs transition cursor-pointer"
+                      >
+                        বন্ধ করুন
+                      </button>
+                      {isSelfTarget && fineSum.totalDueFine > 0 && (
+                        <button
+                          type="button"
+                          disabled={payFineLoading}
+                          onClick={async () => {
+                            setPayFineLoading(true);
+                            try {
+                              const res = await memberPaySamityDueFine({ member: effectiveUser, summary: fineSum });
+                              if (res.success) {
+                                await syncLiveProfile();
+                                setShowFineDetailModal(false);
+                                setCustomAlert({ title: '✅ জরিমানা পরিশোধ সফল', message: res.message });
+                              } else {
+                                setCustomAlert({ title: '⚠️ পরিশোধ ব্যর্থ', message: res.message });
+                              }
+                            } finally {
+                              setPayFineLoading(false);
+                            }
+                          }}
+                          className="flex-[1.6] py-2.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-black rounded-xl text-xs transition shadow-md cursor-pointer"
+                        >
+                          {payFineLoading ? 'প্রসেস হচ্ছে...' : `⚡ জরিমানা পরিশোধ (৳${fineSum.totalDueFine.toLocaleString('en-US')})`}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </motion.div>
+              </div>
+            );
+          })()}
         </AnimatePresence>
 
         {/* 50-Year Multi-Year Calendar & Target Modal (2024 - 2050) */}
@@ -7048,7 +7562,7 @@ export const SamityScreen = React.memo(function SamityScreen({
                           ? 'আপনার ওনার সদস্য একাউন্ট'
                           : '🔴 ওনার সদস্য পদবী ও শর্তাবলী'}
                       </h3>
-                      <p className="text-[10px] text-rose-700 font-bold">মাসিক ৳৪,০০০ | ৩ মাসে ৳১০,০০০ | নমিনি ৩ জন</p>
+                      <p className="text-[10px] text-rose-700 font-bold">মাসিক ৳৫,০০০ (বাধ্যতামূলক) | বছরে ৪ বার ঐচ্ছিক ইনভেস্ট | নমিনি ৩ জন</p>
                     </div>
                   </div>
                   <button
@@ -7067,9 +7581,9 @@ export const SamityScreen = React.memo(function SamityScreen({
                     <span className="bg-rose-600 text-white text-[9px] px-1.5 py-0.2 rounded font-mono">Red ক্যাটাগরি</span>
                   </div>
                   <ul className="space-y-1 text-[10.5px] font-semibold text-rose-900 leading-tight">
-                    <li>• <strong>মাসিক কিস্তি:</strong> ৳৪,০০০ (১-১০ তারিখ নিজস্ব পেমেন্ট সময়, ১১ তারিখ অটো পেমেন্ট, ১৫ তারিখ শেষ সময়)</li>
-                    <li>• <strong>৩ মাস পর পর কিস্তি:</strong> ৳১০,০০০ (বছরে ৪ কিস্তি: জানুয়ারি, এপ্রিল, জুলাই, অক্টোবর)</li>
-                    <li>• <strong>কিস্তির মাস:</strong> জানুয়ারি • এপ্রিল • জুলাই • অক্টোবর</li>
+                    <li>• <strong>মাসিক কিস্তি (বাধ্যতামূলক):</strong> ৳৫,০০০ (প্রতি মাসের ১৫ তারিখের ভিতরে পরিশোধ বাধ্যতামূলক)</li>
+                    <li>• <strong>বিলম্ব জরিমানা:</strong> ১৬ তারিখ থেকে প্রতি হাজারে প্রতিদিন ৳১ হারে (৳৫/দিন) জরিমানা চলতে থাকবে।</li>
+                    <li>• <strong>ঐচ্ছিক প্রজেক্ট ইনভেস্টমেন্ট:</strong> বছরে ৪ বার যত ইচ্ছা পরিমাণ জমা দিতে পারবেন।</li>
                     <li>• <strong>নমিনি:</strong> ফর্মে সর্বোচ্চ ৩ জনের নাম দিতে পারবেন।</li>
                   </ul>
                 </div>
@@ -7177,8 +7691,8 @@ export const SamityScreen = React.memo(function SamityScreen({
                           <span className="text-xs font-black text-rose-700">৳৫,০০০/মাস</span>
                         </div>
                         <div className="bg-white p-2 rounded-xl border border-rose-200/80 shadow-3xs">
-                          <span className="text-[9px] font-bold text-slate-500 block">ত্রৈমাসিক কিস্তি (৪ বার)</span>
-                          <span className="text-xs font-black text-emerald-700">৳১০,০০০/কিস্তি</span>
+                          <span className="text-[9px] font-bold text-slate-500 block">ঐচ্ছিক প্রজেক্ট ইনভেস্ট</span>
+                          <span className="text-xs font-black text-emerald-700">বছরে ৪ বার (যত ইচ্ছা)</span>
                         </div>
                       </div>
                     </div>
@@ -7201,7 +7715,7 @@ export const SamityScreen = React.memo(function SamityScreen({
                         className="mt-0.5 w-4 h-4 rounded text-rose-600 focus:ring-rose-500 border-slate-300 shrink-0 cursor-pointer"
                       />
                       <span className="text-[10px] font-black text-rose-950 leading-tight">
-                        আমি ওনার হিসেবে মাসিক ৳৫,০০০ সঞ্চয় এবং ৩ মাস পর পর ৳১০,০০০ কিস্তি (জানুয়ারি, এপ্রিল, জুলাই, অক্টোবর) প্রদানে সম্পূর্ণ একমত এবং সম্মতি জ্ঞাপন করছি।
+                        আমি ওনার হিসেবে প্রতি মাসের ১৫ তারিখের ভিতরে মাসিক ৳৫,০০০ কিস্তি প্রদানে এবং ১৬ তারিখ থেকে বিলম্ব জরিমানার নীতিমালায় সম্পূর্ণ একমত ও সম্মতি জ্ঞাপন করছি।
                       </span>
                     </label>
 
@@ -7278,7 +7792,7 @@ export const SamityScreen = React.memo(function SamityScreen({
                           ? 'আপনার শেয়ার হোল্ডার একাউন্ট'
                           : '🔵 শেয়ার হোল্ডার পদবী ও শর্তাবলী'}
                       </h3>
-                      <p className="text-[10px] text-blue-700 font-bold">মাসিক ৳৩,০০০ | ৩ মাসে ৳৫,০০০ | নমিনি ৩ জন</p>
+                      <p className="text-[10px] text-blue-700 font-bold">মাসিক ৳৩,০০০ (বাধ্যতামূলক) | বছরে ৪ বার ঐচ্ছিক ইনভেস্ট | নমিনি ৩ জন</p>
                     </div>
                   </div>
                   <button
@@ -7297,9 +7811,9 @@ export const SamityScreen = React.memo(function SamityScreen({
                     <span className="bg-blue-600 text-white text-[9px] px-1.5 py-0.2 rounded font-mono">Blue ক্যাটাগরি</span>
                   </div>
                   <ul className="space-y-1 text-[10.5px] font-semibold text-blue-900 leading-tight">
-                    <li>• <strong>মাসিক কিস্তি:</strong> ৳৩,০০০ (১-১০ তারিখ নিজস্ব পেমেন্ট সময়, ১১ তারিখ অটো পেমেন্ট, ১৫ তারিখ শেষ সময়)</li>
-                    <li>• <strong>৩ মাস পর পর কিস্তি:</strong> ৳৫,০০০ (বছরে ৪ কিস্তি: জানুয়ারি, এপ্রিল, জুলাই, অক্টোবর)</li>
-                    <li>• <strong>কিস্তির মাস:</strong> জানুয়ারি • এপ্রিল • জুলাই • অক্টোবর</li>
+                    <li>• <strong>মাসিক কিস্তি (বাধ্যতামূলক):</strong> ৳৩,০০০ (প্রতি মাসের ১৫ তারিখের ভিতরে পরিশোধ বাধ্যতামূলক)</li>
+                    <li>• <strong>বিলম্ব জরিমানা:</strong> ১৬ তারিখ থেকে প্রতি হাজারে প্রতিদিন ৳১ হারে (৳৩/দিন) জরিমানা চলতে থাকবে।</li>
+                    <li>• <strong>ঐচ্ছিক প্রজেক্ট ইনভেস্টমেন্ট:</strong> বছরে ৪ বার যত ইচ্ছা পরিমাণ জমা দিতে পারবেন।</li>
                     <li>• <strong>নমিনি:</strong> ফর্মে সর্বোচ্চ ৩ জনের নাম দিতে পারবেন।</li>
                   </ul>
                 </div>
@@ -7407,8 +7921,8 @@ export const SamityScreen = React.memo(function SamityScreen({
                           <span className="text-xs font-black text-amber-800">৳৩,০০০/মাস</span>
                         </div>
                         <div className="bg-white p-2 rounded-xl border border-amber-200/80 shadow-3xs">
-                          <span className="text-[9px] font-bold text-slate-500 block">ত্রৈমাসিক কিস্তি (৪ বার)</span>
-                          <span className="text-xs font-black text-emerald-700">৳৫,০০০/কিস্তি</span>
+                          <span className="text-[9px] font-bold text-slate-500 block">ঐচ্ছিক প্রজেক্ট ইনভেস্ট</span>
+                          <span className="text-xs font-black text-emerald-700">বছরে ৪ বার (যত ইচ্ছা)</span>
                         </div>
                       </div>
                     </div>
@@ -7431,7 +7945,7 @@ export const SamityScreen = React.memo(function SamityScreen({
                         className="mt-0.5 w-4 h-4 rounded text-amber-600 focus:ring-amber-500 border-slate-300 shrink-0 cursor-pointer"
                       />
                       <span className="text-[10px] font-black text-amber-950 leading-tight">
-                        আমি শেয়ার হোল্ডার হিসেবে মাসিক ৳৩,০০০ সঞ্চয় এবং ৩ মাস পর পর ৳৫,০০০ কিস্তি (জানুয়ারি, এপ্রিল, জুলাই, অক্টোবর) প্রদানে সম্পূর্ণ একমত এবং সম্মতি জ্ঞাপন করছি।
+                        আমি শেয়ার হোল্ডার হিসেবে প্রতি মাসের ১৫ তারিখের ভিতরে মাসিক ৳৩,০০০ কিস্তি প্রদানে এবং ১৬ তারিখ থেকে বিলম্ব জরিমানার নীতিমালায় সম্পূর্ণ একমত ও সম্মতি জ্ঞাপন করছি।
                       </span>
                     </label>
 
@@ -7508,7 +8022,7 @@ export const SamityScreen = React.memo(function SamityScreen({
                           ? 'আপনার ইনভেস্টার একাউন্ট'
                           : '🟢 ইনভেস্টার সদস্য পদবী ও শর্তাবলী'}
                       </h3>
-                      <p className="text-[10px] text-emerald-700 font-bold">মাসিক ৳২,০০০ | ৩ মাসে কিস্তি নেই | নমিনি ২ জন</p>
+                      <p className="text-[10px] text-emerald-700 font-bold">মাসিক ৳২,০০০ (বাধ্যতামূলক) | বছরে ৪ বার ঐচ্ছিক ইনভেস্ট | নমিনি ২ জন</p>
                     </div>
                   </div>
                   <button
@@ -7527,8 +8041,9 @@ export const SamityScreen = React.memo(function SamityScreen({
                     <span className="bg-emerald-600 text-white text-[9px] px-1.5 py-0.2 rounded font-mono">Green ক্যাটাগরি</span>
                   </div>
                   <ul className="space-y-1 text-[10.5px] font-semibold text-emerald-900 leading-tight">
-                    <li>• <strong>মাসিক কিস্তি:</strong> ৳২,০০০ (১-১০ তারিখ নিজস্ব পেমেন্ট সময়, ১১ তারিখ অটো পেমেন্ট, ১৫ তারিখ শেষ সময়)</li>
-                    <li>• <strong>৩ মাস পর পর কিস্তি:</strong> কোনো অতিরিক্ত কিস্তি নেই।</li>
+                    <li>• <strong>মাসিক কিস্তি (বাধ্যতামূলক):</strong> ৳২,০০০ (প্রতি মাসের ১৫ তারিখের ভিতরে পরিশোধ বাধ্যতামূলক)</li>
+                    <li>• <strong>বিলম্ব জরিমানা:</strong> ১৬ তারিখ থেকে প্রতি হাজারে প্রতিদিন ৳১ হারে (৳২/দিন) জরিমানা চলতে থাকবে।</li>
+                    <li>• <strong>ঐচ্ছিক প্রজেক্ট ইনভেস্টমেন্ট:</strong> বছরে ৪ বার যত ইচ্ছা পরিমাণ জমা দিতে পারবেন।</li>
                     <li>• <strong>নমিনি:</strong> ফর্মে সর্বোচ্চ ২ জনের নাম দিতে পারবেন।</li>
                   </ul>
                 </div>
@@ -7629,8 +8144,8 @@ export const SamityScreen = React.memo(function SamityScreen({
                           <span className="text-xs font-black text-slate-800">৳২,০০০/মাস</span>
                         </div>
                         <div className="bg-white p-2 rounded-xl border border-slate-200/80 shadow-3xs">
-                          <span className="text-[9px] font-bold text-slate-500 block">ত্রৈমাসিক অতিরিক্ত</span>
-                          <span className="text-xs font-black text-slate-600">কোনো কিস্তি নেই</span>
+                          <span className="text-[9px] font-bold text-slate-500 block">ঐচ্ছিক প্রজেক্ট ইনভেস্ট</span>
+                          <span className="text-xs font-black text-emerald-700">বছরে ৪ বার (যত ইচ্ছা)</span>
                         </div>
                       </div>
                     </div>
@@ -7730,7 +8245,7 @@ export const SamityScreen = React.memo(function SamityScreen({
                           ? 'আপনার সাপোর্টার একাউন্ট'
                           : '🟡 সাপোর্টার সদস্য পদবী ও শর্তাবলী'}
                       </h3>
-                      <p className="text-[10px] text-amber-700 font-bold">মাসিক ৳১,০০০ | ৩ মাসে কিস্তি নেই | নমিনি ১ জন</p>
+                      <p className="text-[10px] text-amber-700 font-bold">মাসিক ৳১,০০০ (বাধ্যতামূলক) | বছরে ৪ বার ঐচ্ছিক ইনভেস্ট | নমিনি ১ জন</p>
                     </div>
                   </div>
                   <button
@@ -7749,8 +8264,9 @@ export const SamityScreen = React.memo(function SamityScreen({
                     <span className="bg-amber-600 text-white text-[9px] px-1.5 py-0.2 rounded font-mono">Yellow ক্যাটাগরি</span>
                   </div>
                   <ul className="space-y-1 text-[10.5px] font-semibold text-amber-900 leading-tight">
-                    <li>• <strong>মাসিক কিস্তি:</strong> ৳১,০০০ (১-১০ তারিখ নিজস্ব পেমেন্ট সময়, ১১ তারিখ অটো পেমেন্ট, ১৫ তারিখ শেষ সময়)</li>
-                    <li>• <strong>৩ মাস পর পর কিস্তি:</strong> কোনো অতিরিক্ত কিস্তি নেই।</li>
+                    <li>• <strong>মাসিক কিস্তি (বাধ্যতামূলক):</strong> ৳১,০০০ (প্রতি মাসের ১৫ তারিখের ভিতরে পরিশোধ বাধ্যতামূলক)</li>
+                    <li>• <strong>বিলম্ব জরিমানা:</strong> ১৬ তারিখ থেকে প্রতি হাজারে প্রতিদিন ৳১ হারে (৳১/দিন) জরিমানা চলতে থাকবে।</li>
+                    <li>• <strong>ঐচ্ছিক প্রজেক্ট ইনভেস্টমেন্ট:</strong> বছরে ৪ বার যত ইচ্ছা পরিমাণ জমা দিতে পারবেন।</li>
                     <li>• <strong>নমিনি:</strong> ফর্মে ১ জনের নাম দিতে পারবেন।</li>
                   </ul>
                 </div>
@@ -7953,200 +8469,241 @@ export const SamityScreen = React.memo(function SamityScreen({
           )}
         </AnimatePresence>
 
-        {/* ================= MODAL 4: VOLUNTARY PROJECT EXTRA INVESTMENT MODAL ================= */}
+        {/* ================= MODAL 4: EXTRA INVESTMENT VIEW & DEPOSIT MODAL (READ-ONLY ADMIN DETAILS FOR MEMBER) ================= */}
         <AnimatePresence>
-          {showExtraInvestModal && extraInvestQuarter && (
-            <div className="fixed inset-0 z-[10005] flex items-center justify-center p-4">
-              <motion.div
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                onClick={() => setShowExtraInvestModal(false)}
-                className="absolute inset-0 bg-slate-950/70 backdrop-blur-xs"
-              />
-              <motion.div
-                initial={{ opacity: 0, scale: 0.92, y: 15 }}
-                animate={{ opacity: 1, scale: 1, y: 0 }}
-                exit={{ opacity: 0, scale: 0.92, y: 15 }}
-                className="relative bg-white border border-amber-200 w-full max-w-sm rounded-3xl p-5 shadow-2xl space-y-4 text-left z-10 overflow-hidden max-h-[90vh] overflow-y-auto"
-              >
-                <div className="absolute top-0 inset-x-0 h-1.5 bg-gradient-to-r from-amber-500 via-emerald-500 to-indigo-500" />
+          {showExtraInvestModal && extraInvestQuarter && (() => {
+            const slotInfo = getExtraInvestSlotInfo(activeTarget, trackerSelectedYear, extraInvestQuarter.id);
+            const hasFixedAmount = !slotInfo.isPaid && slotInfo.assignedAmount > 0;
 
-                <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
-                  <div className="flex items-center gap-2">
-                    <div className="w-9 h-9 rounded-2xl bg-amber-50 text-amber-600 flex items-center justify-center text-lg font-black">
-                      🚀
+            return (
+              <div className="fixed inset-0 z-[10005] flex items-center justify-center p-4">
+                <motion.div
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  onClick={() => setShowExtraInvestModal(false)}
+                  className="absolute inset-0 bg-slate-950/70 backdrop-blur-xs"
+                />
+                <motion.div
+                  initial={{ opacity: 0, scale: 0.92, y: 15 }}
+                  animate={{ opacity: 1, scale: 1, y: 0 }}
+                  exit={{ opacity: 0, scale: 0.92, y: 15 }}
+                  className="relative bg-white border border-amber-200 w-full max-w-sm rounded-3xl p-5 shadow-2xl space-y-4 text-left z-10 overflow-hidden max-h-[90vh] overflow-y-auto"
+                >
+                  <div className="absolute top-0 inset-x-0 h-1.5 bg-gradient-to-r from-amber-500 via-emerald-500 to-indigo-500" />
+
+                  <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
+                    <div className="flex items-center gap-2">
+                      <div className="w-9 h-9 rounded-2xl bg-amber-50 text-amber-600 flex items-center justify-center text-lg font-black">
+                        🚀
+                      </div>
+                      <div>
+                        <h3 className="text-sm font-black text-slate-900">প্রজেক্ট এক্সট্রা ইনভেস্টমেন্ট</h3>
+                        <p className="text-[10px] text-emerald-700 font-bold">
+                          {extraInvestQuarter.name}{slotInfo.customMonth ? ` • ${slotInfo.customMonth}` : ''} - {trackerSelectedYear}
+                        </p>
+                      </div>
                     </div>
-                    <div>
-                      <h3 className="text-sm font-black text-slate-900">প্রজেক্ট এক্সট্রা ইনভেস্টমেন্ট</h3>
-                      <p className="text-[10px] text-emerald-700 font-bold">{extraInvestQuarter.quarter} ({extraInvestQuarter.name}) - {trackerSelectedYear}</p>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setShowExtraInvestModal(false)}
-                    className="w-7 h-7 rounded-full bg-slate-100 text-slate-400 hover:text-slate-600 flex items-center justify-center text-xs font-bold cursor-pointer"
-                  >
-                    ✕
-                  </button>
-                </div>
-
-                {/* Info Notice */}
-                <div className="bg-gradient-to-r from-amber-50 to-emerald-50 border border-amber-200/80 p-3 rounded-2xl text-[10.5px] text-slate-800 leading-relaxed space-y-1 font-medium">
-                  <div className="flex items-center gap-1.5 font-black text-amber-900 text-xs">
-                    <span>💡</span>
-                    <span>স্বচ্ছিক প্রজেক্ট বিনিয়োগ নির্দেশিকা</span>
-                  </div>
-                  <p>
-                    নতুন নিয়মানুযায়ী এটি <strong>সম্পূর্ণ ঐচ্ছিক (Voluntary)</strong> প্রজেক্ট আমানত। নির্দিষ্ট প্রজেক্টে আপনার সামর্থ্য অনুযায়ী যেকোনো পরিমাণ (যেমন: ৳১,০০০, ৳১০,০০০, ৳৫০,০০০ বা ৳১,০০,০০০+) বছর সর্বোচ্চ ৪ বার জমা দিতে পারবেন।
-                  </p>
-                </div>
-
-                <form onSubmit={(e) => {
-                  e.preventDefault();
-                  const amt = parseFloat(extraInvestAmount) || 0;
-                  if (amt <= 0) {
-                    setCustomAlert({ title: '⚠️ পরিমাণ সঠিক নয়', message: 'অনুগ্রহ করে একটি বৈধ ইনভেস্টমেন্ট পরিমাণ প্রদান করুন।' });
-                    return;
-                  }
-                  const userPin = String(user?.pin || (user as any)?.pinCode || (user as any)?.securityPin || '').trim();
-                  if (userPin && extraInvestPin.trim() !== userPin) {
-                    setCustomAlert({ title: '❌ ভুল পিন কোড', message: 'আপনার ৪ ডিজিটের সিকিউরিটি পিন কোডটি সঠিক নয়!' });
-                    return;
-                  }
-                  if (!userPin && extraInvestPin.trim().length !== 4) {
-                    setCustomAlert({ title: '❌ ৪ ডিজিটের পিন আবশ্যক', message: 'অনুগ্রহ করে আপনার ৪ ডিজিটের পিন কোড প্রদান করুন।' });
-                    return;
-                  }
-                  if (extraInvestQuarter) {
-                    handlePayQuarterly(extraInvestQuarter.id, trackerSelectedYear, amt);
-                  }
-                }} className="space-y-3.5">
-                  {/* Manual 12-Month Selection Field */}
-                  <div>
-                    <label className="block text-[10.5px] font-black text-slate-700 mb-1 flex items-center justify-between">
-                      <span>📅 প্রজেক্ট / ইনভেস্টমেন্ট মাস সিলেক্ট করুন *</span>
-                      <span className="text-[9.5px] font-bold text-amber-700 font-mono">{trackerSelectedYear} সাল</span>
-                    </label>
-                    <select
-                      value={extraInvestQuarter.id}
-                      onChange={(e) => {
-                        const selectedId = e.target.value;
-                        const foundM = SAMITY_MONTHS.find(m => m.id === selectedId) || {
-                          id: selectedId,
-                          name: selectedId
-                        };
-                        setExtraInvestQuarter({ id: foundM.id, name: foundM.name, quarter: foundM.name });
-                      }}
-                      className="w-full text-xs font-black p-2.5 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-500 text-slate-900 cursor-pointer"
-                    >
-                      {SAMITY_MONTHS.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.name} ({trackerSelectedYear})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  {/* Manual Date Selection Field */}
-                  <div>
-                    <label className="block text-[10.5px] font-black text-slate-700 mb-1">
-                      📆 ইনভেস্টমেন্ট ও জমার তারিখ *
-                    </label>
-                    <input
-                      type="date"
-                      required
-                      value={extraInvestDate}
-                      onChange={(e) => setExtraInvestDate(e.target.value)}
-                      className="w-full text-xs font-black p-2.5 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-500 text-slate-900 cursor-pointer font-mono"
-                    />
-                  </div>
-                  {/* Preset Amount Chips */}
-                  <div>
-                    <label className="block text-[10.5px] font-black text-slate-700 mb-1.5">
-                      দ্রুত পরিমাণ নির্বাচন করুন বা নিচে টাইপ করুন:
-                    </label>
-                    <div className="grid grid-cols-3 gap-1.5">
-                      {[1000, 5000, 10000, 25000, 50000, 100000].map((presetAmt) => (
-                        <button
-                          key={presetAmt}
-                          type="button"
-                          onClick={() => setExtraInvestAmount(String(presetAmt))}
-                          className={`py-1.5 px-2 rounded-xl text-xs font-black border transition ${
-                            extraInvestAmount === String(presetAmt)
-                              ? 'bg-amber-500 text-white border-amber-600 shadow-xs'
-                              : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-amber-50'
-                          }`}
-                        >
-                          ৳{presetAmt.toLocaleString('bn-BD')}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  {/* Manual Amount Input */}
-                  <div>
-                    <label className="block text-[10.5px] font-black text-slate-700 mb-1">
-                      ইনভেস্টমেন্ট পরিমাণ (টাকা) *
-                    </label>
-                    <div className="relative">
-                      <span className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 font-bold text-sm">৳</span>
-                      <input
-                        type="number"
-                        min={100}
-                        required
-                        value={extraInvestAmount}
-                        onChange={(e) => setExtraInvestAmount(e.target.value)}
-                        placeholder="যেমন: 10000"
-                        className="w-full pl-8 pr-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-500 font-bold text-slate-900 text-sm"
-                      />
-                    </div>
-                  </div>
-
-                  {/* Security PIN */}
-                  <div>
-                    <label className="block text-[10.5px] font-black text-slate-700 mb-1">
-                      আপনার ৪ ডিজিটের সিকিউরিটি পিন *
-                    </label>
-                    <input
-                      type="password"
-                      maxLength={4}
-                      pattern="\d*"
-                      required
-                      value={extraInvestPin}
-                      onChange={(e) => setExtraInvestPin(e.target.value.replace(/\D/g, ''))}
-                      placeholder="••••"
-                      className="w-full text-center tracking-[0.5em] font-mono py-2.5 px-3 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-500 text-base font-black text-slate-900"
-                    />
-                  </div>
-
-                  <div className="flex gap-2 pt-1">
                     <button
                       type="button"
                       onClick={() => setShowExtraInvestModal(false)}
-                      className="w-1/3 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-extrabold text-xs rounded-xl transition cursor-pointer"
+                      className="w-7 h-7 rounded-full bg-slate-100 text-slate-400 hover:text-slate-600 flex items-center justify-center text-xs font-bold cursor-pointer"
                     >
-                      বাতিল
-                    </button>
-                    <button
-                      type="submit"
-                      disabled={quarterlyPaying || extraInvestPin.length < 4 || !extraInvestAmount}
-                      className="w-2/3 py-2.5 bg-gradient-to-r from-amber-600 to-emerald-600 hover:from-amber-700 hover:to-emerald-700 text-white font-black text-xs rounded-xl transition shadow-md shadow-amber-600/20 disabled:opacity-50 cursor-pointer flex items-center justify-center gap-1.5"
-                    >
-                      {quarterlyPaying ? (
-                        <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
-                      ) : (
-                        <>
-                          <span>⚡</span>
-                          <span>প্রজেক্ট ইনভেস্ট জমা দিন</span>
-                        </>
-                      )}
+                      ✕
                     </button>
                   </div>
-                </form>
-              </motion.div>
-            </div>
-          )}
+
+                  {/* Read-Only Admin Details Card */}
+                  <div className="bg-gradient-to-br from-emerald-50 via-teal-50/70 to-amber-50 border border-emerald-200 p-3.5 rounded-2xl space-y-2 text-[11px] text-slate-800">
+                    <div className="flex items-center justify-between border-b border-emerald-200/70 pb-1.5">
+                      <span className="font-black text-emerald-950 text-xs">📋 এডমিন নির্ধারিত ইনভেস্টমেন্টের বিবরণ</span>
+                      <span className={`px-2 py-0.5 rounded-full text-[9.5px] font-black ${
+                        slotInfo.isPaid ? 'bg-emerald-600 text-white' : 'bg-amber-600 text-white'
+                      }`}>
+                        {slotInfo.isPaid ? '✓ পরিশোধিত' : '⏳ জমার জন্য নির্ধারিত'}
+                      </span>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-slate-600 font-bold">📅 মাস:</span>
+                        <span className="font-black text-slate-900">
+                          {slotInfo.customMonth || 'নির্ধারিত নয়'}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-600 font-bold shrink-0">🏷️ ইনভেস্টের খাত:</span>
+                        <span className="font-black text-emerald-900 text-right">
+                          {slotInfo.sector || 'সাধারণ প্রজেক্ট ইনভেস্ট'}
+                        </span>
+                      </div>
+                      {slotInfo.date && (
+                        <div className="flex items-center justify-between">
+                          <span className="text-slate-600 font-bold">📆 তারিখ:</span>
+                          <span className="font-mono font-bold text-slate-900">{slotInfo.date}</span>
+                        </div>
+                      )}
+                      {(slotInfo.paidAmt > 0 || slotInfo.assignedAmount > 0) && (
+                        <div className="flex items-center justify-between">
+                          <span className="text-slate-600 font-bold">💰 টাকার পরিমাণ:</span>
+                          <span className="font-mono font-black text-rose-700 text-xs">
+                            ৳{(slotInfo.isPaid ? slotInfo.paidAmt : slotInfo.assignedAmount).toLocaleString('bn-BD')}
+                          </span>
+                        </div>
+                      )}
+                      <div className="pt-1 border-t border-emerald-200/70">
+                        <span className="text-slate-600 font-bold block mb-0.5">📝 বিস্তারিত বিবরণ:</span>
+                        <p className="bg-white/80 border border-emerald-100 rounded-xl p-2 text-[10.5px] font-medium text-slate-800 leading-relaxed whitespace-pre-wrap">
+                          {slotInfo.details || 'এডমিন কর্তৃক বিস্তারিত বিবরণ যুক্ত করা হয়নি।'}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  {slotInfo.isPaid ? (
+                    <div className="space-y-3">
+                      <div className="bg-emerald-50 border border-emerald-300 rounded-2xl p-3 text-center space-y-1">
+                        <p className="text-xs font-black text-emerald-900">
+                          ✅ এই এক্সট্রা ইনভেস্টমেন্ট ({trackerSelectedYear}) ইতিমধ্যে পরিশোধিত হয়েছে
+                        </p>
+                        <p className="text-[11px] font-bold text-emerald-800">
+                          মোট জমা: <span className="font-mono font-black">৳{slotInfo.paidAmt.toLocaleString('bn-BD')}</span>
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setShowExtraInvestModal(false)}
+                        className="w-full py-2.5 bg-slate-900 hover:bg-slate-800 text-white font-black text-xs rounded-xl transition cursor-pointer"
+                      >
+                        বন্ধ করুন
+                      </button>
+                    </div>
+                  ) : (
+                    <form onSubmit={(e) => {
+                      e.preventDefault();
+                      const amt = hasFixedAmount ? slotInfo.assignedAmount : (parseFloat(extraInvestAmount) || 0);
+                      if (amt <= 0) {
+                        setCustomAlert({ title: '⚠️ পরিমাণ সঠিক নয়', message: 'অনুগ্রহ করে একটি বৈধ ইনভেস্টমেন্ট পরিমাণ প্রদান করুন।' });
+                        return;
+                      }
+                      const userPin = String(user?.pin || (user as any)?.pinCode || (user as any)?.securityPin || '').trim();
+                      if (userPin && extraInvestPin.trim() !== userPin) {
+                        setCustomAlert({ title: '❌ ভুল পিন কোড', message: 'আপনার ৪ ডিজিটের সিকিউরিটি পিন কোডটি সঠিক নয়!' });
+                        return;
+                      }
+                      if (!userPin && extraInvestPin.trim().length !== 4) {
+                        setCustomAlert({ title: '❌ ৪ ডিজিটের পিন আবশ্যক', message: 'অনুগ্রহ করে আপনার ৪ ডিজিটের পিন কোড প্রদান করুন।' });
+                        return;
+                      }
+                      if (extraInvestQuarter) {
+                        handlePayQuarterly(
+                          extraInvestQuarter.id,
+                          trackerSelectedYear,
+                          amt,
+                          slotInfo.sector || 'সাধারণ প্রজেক্ট ইনভেস্ট',
+                          slotInfo.date || new Date().toISOString().split('T')[0]
+                        );
+                      }
+                    }} className="space-y-3">
+                      {hasFixedAmount ? (
+                        <div className="bg-amber-50 border border-amber-300 rounded-xl p-2.5 flex items-center justify-between">
+                          <span className="text-[11px] font-black text-amber-950">এডমিন নির্ধারিত ইনভেস্ট পরিমাণ:</span>
+                          <span className="text-sm font-mono font-black text-rose-700">
+                            ৳{slotInfo.assignedAmount.toLocaleString('bn-BD')}
+                          </span>
+                        </div>
+                      ) : (
+                        <>
+                          {/* Preset Amount Chips */}
+                          <div>
+                            <label className="block text-[10.5px] font-black text-slate-700 mb-1.5">
+                              দ্রুত পরিমাণ নির্বাচন করুন বা নিচে টাইপ করুন:
+                            </label>
+                            <div className="grid grid-cols-3 gap-1.5">
+                              {[1000, 5000, 10000, 25000, 50000, 100000].map((presetAmt) => (
+                                <button
+                                  key={presetAmt}
+                                  type="button"
+                                  onClick={() => setExtraInvestAmount(String(presetAmt))}
+                                  className={`py-1.5 px-2 rounded-xl text-xs font-black border transition ${
+                                    extraInvestAmount === String(presetAmt)
+                                      ? 'bg-amber-500 text-white border-amber-600 shadow-xs'
+                                      : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-amber-50'
+                                  }`}
+                                >
+                                  ৳{presetAmt.toLocaleString('bn-BD')}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          {/* Manual Amount Input */}
+                          <div>
+                            <label className="block text-[10.5px] font-black text-slate-700 mb-1">
+                              ইনভেস্টমেন্ট পরিমাণ (টাকা) *
+                            </label>
+                            <div className="relative">
+                              <span className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 font-bold text-sm">৳</span>
+                              <input
+                                type="number"
+                                min={100}
+                                required
+                                value={extraInvestAmount}
+                                onChange={(e) => setExtraInvestAmount(e.target.value)}
+                                placeholder="যেমন: 10000"
+                                className="w-full pl-8 pr-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-500 font-bold text-slate-900 text-sm"
+                              />
+                            </div>
+                          </div>
+                        </>
+                      )}
+
+                      {/* Security PIN */}
+                      <div>
+                        <label className="block text-[10.5px] font-black text-slate-700 mb-1">
+                          আপনার ৪ ডিজিটের সিকিউরিটি পিন *
+                        </label>
+                        <input
+                          type="password"
+                          maxLength={4}
+                          pattern="\d*"
+                          required
+                          value={extraInvestPin}
+                          onChange={(e) => setExtraInvestPin(e.target.value.replace(/\D/g, ''))}
+                          placeholder="••••"
+                          className="w-full text-center tracking-[0.5em] font-mono py-2.5 px-3 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-500 text-base font-black text-slate-900"
+                        />
+                      </div>
+
+                      <div className="flex gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => setShowExtraInvestModal(false)}
+                          className="w-1/3 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-extrabold text-xs rounded-xl transition cursor-pointer"
+                        >
+                          বাতিল
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={quarterlyPaying || extraInvestPin.length < 4 || (!hasFixedAmount && !extraInvestAmount)}
+                          className="w-2/3 py-2.5 bg-gradient-to-r from-amber-600 to-emerald-600 hover:from-amber-700 hover:to-emerald-700 text-white font-black text-xs rounded-xl transition shadow-md shadow-amber-600/20 disabled:opacity-50 cursor-pointer flex items-center justify-center gap-1.5"
+                        >
+                          {quarterlyPaying ? (
+                            <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                          ) : (
+                            <>
+                              <span>⚡</span>
+                              <span>টাকা জমা দিন</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </motion.div>
+              </div>
+            );
+          })()}
         </AnimatePresence>
 
       {/* Full-Screen BNB Payment Receipt Modal */}

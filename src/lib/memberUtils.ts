@@ -485,10 +485,10 @@ export function getMembershipCategory(user: User | null | undefined): Membership
       badgeBn: 'ওনার',
       shortLabel: 'ওনার',
       monthlyRate: 5000,
-      quarterlyRate: 10000,
+      quarterlyRate: 0,
       maxNominees: 3,
       requiredNominees: 3,
-      descBn: 'মাসিক কিস্তি: ৳৫,০০০ | ৩ মাস পর পর কিস্তি: ৳১০,০০০ (জানুয়ারি • এপ্রিল • জুলাই • অক্টোবর) | লাল ভেরিফাইড প্রোফাইল | ৩ জন নমিনি তথ্য বাধ্যতামূলক।',
+      descBn: 'মাসিক কিস্তি: ৳৫,০০০ (১৫ তারিখের ভিতরে বাধ্যতামূলক, ১৬ তারিখ থেকে প্রতিদিন ৳৫ জরিমানা) | বছরে ৪ বার যত ইচ্ছা ঐচ্ছিক প্রজেক্ট ইনভেস্ট | লাল ভেরিফাইড প্রোফাইল | ৩ জন নমিনি।',
       emoji: '🔴',
       bgGradient: 'from-rose-600 to-red-800',
       borderColor: 'border-red-500',
@@ -504,10 +504,10 @@ export function getMembershipCategory(user: User | null | undefined): Membership
       badgeBn: 'শেয়ার হোল্ডার',
       shortLabel: 'শেয়ার হোল্ডার',
       monthlyRate: 3000,
-      quarterlyRate: 5000,
+      quarterlyRate: 0,
       maxNominees: 3,
       requiredNominees: 3,
-      descBn: 'মাসিক কিস্তি: ৳৩,০০০ | ৩ মাস পর পর কিস্তি: ৳৫,০০০ (জানুয়ারি • এপ্রিল • জুলাই • অক্টোবর) | নীল ভেরিফাইড প্রোফাইল | ৩ জন নমিনি তথ্য বাধ্যতামূলক।',
+      descBn: 'মাসিক কিস্তি: ৳৩,০০০ (১৫ তারিখের ভিতরে বাধ্যতামূলক, ১৬ তারিখ থেকে প্রতিদিন ৳৩ জরিমানা) | বছরে ৪ বার যত ইচ্ছা ঐচ্ছিক প্রজেক্ট ইনভেস্ট | নীল ভেরিফাইড প্রোফাইল | ৩ জন নমিনি।',
       emoji: '🔵',
       bgGradient: 'from-blue-600 to-blue-800',
       borderColor: 'border-blue-500',
@@ -526,7 +526,7 @@ export function getMembershipCategory(user: User | null | undefined): Membership
       quarterlyRate: 0,
       maxNominees: 2,
       requiredNominees: 2,
-      descBn: 'মাসিক কিস্তি: ৳২,০০০ | অতিরিক্ত কোনো কিস্তি নেই | সবুজ ভেরিফাইড প্রোফাইল | ২ জন নমিনি তথ্য বাধ্যতামূলক।',
+      descBn: 'মাসিক কিস্তি: ৳২,০০০ (১৫ তারিখের ভিতরে বাধ্যতামূলক, ১৬ তারিখ থেকে প্রতিদিন ৳২ জরিমানা) | বছরে ৪ বার যত ইচ্ছা ঐচ্ছিক প্রজেক্ট ইনভেস্ট | সবুজ ভেরিফাইড প্রোফাইল | ২ জন নমিনি।',
       emoji: '🟢',
       bgGradient: 'from-emerald-600 to-green-800',
       borderColor: 'border-emerald-500',
@@ -545,7 +545,7 @@ export function getMembershipCategory(user: User | null | undefined): Membership
       quarterlyRate: 0,
       maxNominees: 1,
       requiredNominees: 1,
-      descBn: 'মাসিক কিস্তি: ৳১,০০০ | অতিরিক্ত কোনো কিস্তি নেই | হলুদ ভেরিফাইড প্রোফাইল | ১ জন নমিনি তথ্য বাধ্যতামূলক।',
+      descBn: 'মাসিক কিস্তি: ৳১,০০০ (১৫ তারিখের ভিতরে বাধ্যতামূলক, ১৬ তারিখ থেকে প্রতিদিন ৳১ জরিমানা) | বছরে ৪ বার যত ইচ্ছা ঐচ্ছিক প্রজেক্ট ইনভেস্ট | হলুদ ভেরিফাইড প্রোফাইল | ১ জন নমিনি।',
       emoji: '🟡',
       bgGradient: 'from-amber-500 to-yellow-600',
       borderColor: 'border-amber-400',
@@ -581,10 +581,10 @@ export function getMembershipCategory(user: User | null | undefined): Membership
       badgeBn: 'ওনার',
       shortLabel: 'ওনার',
       monthlyRate: 5000,
-      quarterlyRate: 10000,
+      quarterlyRate: 0,
       maxNominees: 3,
       requiredNominees: 3,
-      descBn: 'মাসিক কিস্তি: ৳৫,০০০ | ৩ মাস পর পর কিস্তি: ৳১০,০০০ | লাল প্রোফাইল | ৩ জন নমিনি বাধ্যতামূলক।',
+      descBn: 'মাসিক কিস্তি: ৳৫,০০০ (বাধ্যতামূলক) | বছরে ৪ বার ঐচ্ছিক প্রজেক্ট ইনভেস্ট | লাল প্রোফাইল | ৩ জন নমিনি।',
       emoji: '🔴',
       bgGradient: 'from-rose-600 to-red-800',
       borderColor: 'border-red-500',
@@ -600,10 +600,10 @@ export function getMembershipCategory(user: User | null | undefined): Membership
       badgeBn: 'শেয়ার হোল্ডার',
       shortLabel: 'শেয়ার হোল্ডার',
       monthlyRate: 3000,
-      quarterlyRate: 5000,
+      quarterlyRate: 0,
       maxNominees: 3,
       requiredNominees: 3,
-      descBn: 'মাসিক কিস্তি: ৳৩,০০০ | ৩ মাস পর পর কিস্তি: ৳৫,০০০ | নীল প্রোফাইল | ৩ জন নমিনি বাধ্যতামূলক।',
+      descBn: 'মাসিক কিস্তি: ৳৩,০০০ (বাধ্যতামূলক) | বছরে ৪ বার ঐচ্ছিক প্রজেক্ট ইনভেস্ট | নীল প্রোফাইল | ৩ জন নমিনি।',
       emoji: '🔵',
       bgGradient: 'from-blue-600 to-blue-800',
       borderColor: 'border-blue-500',
@@ -622,7 +622,7 @@ export function getMembershipCategory(user: User | null | undefined): Membership
       quarterlyRate: 0,
       maxNominees: 2,
       requiredNominees: 2,
-      descBn: 'মাসিক কিস্তি: ৳২,০০০ | অতিরিক্ত কিস্তি নেই | সবুজ প্রোফাইল | ২ জন নমিনি বাধ্যতামূলক।',
+      descBn: 'মাসিক কিস্তি: ৳২,০০০ (বাধ্যতামূলক) | বছরে ৪ বার ঐচ্ছিক প্রজেক্ট ইনভেস্ট | সবুজ প্রোফাইল | ২ জন নমিনি।',
       emoji: '🟢',
       bgGradient: 'from-emerald-600 to-green-800',
       borderColor: 'border-emerald-500',
@@ -641,7 +641,7 @@ export function getMembershipCategory(user: User | null | undefined): Membership
       quarterlyRate: 0,
       maxNominees: 1,
       requiredNominees: 1,
-      descBn: 'মাসিক কিস্তি: ৳১,০০০ | অতিরিক্ত কিস্তি নেই | হলুদ প্রোফাইল | ১ জন নমিনি বাধ্যতামূলক।',
+      descBn: 'মাসিক কিস্তি: ৳১,০০০ (বাধ্যতামূলক) | বছরে ৪ বার ঐচ্ছিক প্রজেক্ট ইনভেস্ট | হলুদ প্রোফাইল | ১ জন নমিনি।',
       emoji: '🟡',
       bgGradient: 'from-amber-500 to-yellow-600',
       borderColor: 'border-amber-400',
@@ -726,46 +726,108 @@ export function maskSecretPhone(phone: string | undefined | null): string {
 }
 
 /**
+ * Extracts a reliable account creation timestamp (epoch ms) from a user record
+ * across Firestore Timestamps, ISO strings, numeric timestamps, or embedded UID timestamps.
+ * Returns Number.MAX_SAFE_INTEGER if no creation timestamp is available.
+ */
+export function getUserCreationTimestampMs(u: any, fallbackDocId?: string): number {
+  const parseCandidate = (val: any): number => {
+    if (!val) return 0;
+    if (typeof val === 'number' && Number.isFinite(val) && val > 100000000000) {
+      return val;
+    }
+    if (typeof val === 'object') {
+      if (typeof val.toMillis === 'function') {
+        const ms = val.toMillis();
+        if (Number.isFinite(ms) && ms > 0) return ms;
+      }
+      if (typeof val.seconds === 'number' && Number.isFinite(val.seconds) && val.seconds > 0) {
+        return val.seconds * 1000 + Math.floor((Number(val.nanoseconds) || 0) / 1e6);
+      }
+      if (typeof val._seconds === 'number' && Number.isFinite(val._seconds) && val._seconds > 0) {
+        return val._seconds * 1000;
+      }
+    }
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (!trimmed) return 0;
+      if (/^\d{12,15}$/.test(trimmed)) {
+        const num = Number(trimmed);
+        if (Number.isFinite(num) && num > 100000000000) return num;
+      }
+      const parsed = Date.parse(trimmed);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+    return 0;
+  };
+
+  const candidates = [
+    u?.createdAt,
+    u?.registeredAt,
+    u?.joinedAt,
+    u?.created_at,
+    u?.timestamp,
+    u?.samityAppliedAt
+  ];
+  for (const c of candidates) {
+    const ms = parseCandidate(c);
+    if (ms > 0) return ms;
+  }
+
+  // Fallback: extract embedded epoch ms from doc/uid like user_1740123456789_abc or usr_1740123456789_abc
+  const idStr = String(u?.uid || u?.id || fallbackDocId || '');
+  const uidMatch = idStr.match(/(?:user|usr|mem|u)_(\d{13})/i);
+  if (uidMatch && uidMatch[1]) {
+    const ms = Number(uidMatch[1]);
+    if (Number.isFinite(ms) && ms > 1500000000000 && ms < 2500000000000) {
+      return ms;
+    }
+  }
+
+  return Number.MAX_SAFE_INTEGER;
+}
+
+/**
  * Generates the next strictly sequential Member ID (e.g., BNB00000014)
- * using an atomic Firestore transaction on the master serial counter.
- * Ensures serials are clean, contiguous, and never skip or generate random numbers.
+ * using an atomic Firestore transaction on the master serial counter,
+ * always cross-checked against the highest existing valid member serial to prevent duplicates.
  */
 export async function getNextSequentialMemberId(): Promise<string> {
   const counterRef = doc(db, 'app_config', 'member_counter');
   const sysCounterRef = doc(db, 'system_settings', 'member_counter');
 
+  // Always check existing highest valid serial so stale/reset counters can never issue duplicate IDs
+  let maxFromUsers = 0;
+  let regularUsersCount = 0;
+  try {
+    const usersSnap = await getDocs(collection(db, 'users'));
+    usersSnap.forEach((uDoc) => {
+      if (uDoc.id === 'admin_master') return;
+      const uData = uDoc.data();
+      if (uData?.memberId === 'MAIN_ADMIN' || uData?.isArchivedDuplicate) return;
+      regularUsersCount += 1;
+      if (uData.memberId && typeof uData.memberId === 'string') {
+        const rawId = uData.memberId.trim().toUpperCase();
+        if (rawId.startsWith('BNB') && !rawId.includes('TEST') && !rawId.includes('DEMO')) {
+          const digits = rawId.replace(/\D/g, '');
+          const num = parseInt(digits, 10);
+          // Ignore invalid astronomical numbers (e.g. phone hashes or corrupted numbers >= 100000)
+          if (!isNaN(num) && num > maxFromUsers && num < 100000) {
+            maxFromUsers = num;
+          }
+        }
+      }
+    });
+  } catch (e) {}
+
   try {
     const nextSerial = await runTransaction(db, async (transaction) => {
       const counterSnap = await transaction.get(counterRef);
-      let currentSerial = 0;
+      const currentSerial = counterSnap.exists() ? (Number(counterSnap.data().lastSerial) || 0) : 0;
+      const safeCurrent = currentSerial < 100000 ? currentSerial : 0;
 
-      if (counterSnap.exists()) {
-        currentSerial = Number(counterSnap.data().lastSerial) || 0;
-      }
-
-      // If counter is 0 or uninitialized, scan the users collection for the actual max valid serial
-      if (currentSerial <= 0) {
-        const usersSnap = await getDocs(collection(db, 'users'));
-        let maxFromUsers = 0;
-        usersSnap.forEach((uDoc) => {
-          if (uDoc.id === 'admin_master') return;
-          const uData = uDoc.data();
-          if (uData.memberId && typeof uData.memberId === 'string') {
-            const rawId = uData.memberId.trim().toUpperCase();
-            if ((rawId.startsWith('BNB') || rawId.startsWith('BNB')) && !rawId.includes('TEST') && !rawId.includes('DEMO')) {
-              const digits = rawId.replace(/\D/g, '');
-              const num = parseInt(digits, 10);
-              // Ignore invalid astronomical numbers (e.g. phone hashes or demo numbers > 10000)
-              if (!isNaN(num) && num > maxFromUsers && num < 10000) {
-                maxFromUsers = num;
-              }
-            }
-          }
-        });
-        currentSerial = maxFromUsers > 0 ? maxFromUsers : Math.max(1, usersSnap.size - 1);
-      }
-
-      const newSerial = currentSerial + 1;
+      const baseSerial = Math.max(safeCurrent, maxFromUsers, regularUsersCount);
+      const newSerial = baseSerial + 1;
       const payload = {
         lastSerial: newSerial,
         lastAssignedId: `BNB${String(newSerial).padStart(8, '0')}`,
@@ -780,26 +842,8 @@ export async function getNextSequentialMemberId(): Promise<string> {
 
     return `BNB${String(nextSerial).padStart(8, '0')}`;
   } catch (err) {
-    console.warn("Transaction failed for member counter, scanning users collection fallback:", err);
-    let maxSerial = 0;
-    try {
-      const usersSnap = await getDocs(collection(db, 'users'));
-      usersSnap.forEach((uDoc) => {
-        if (uDoc.id === 'admin_master') return;
-        const uData = uDoc.data();
-        if (uData.memberId && typeof uData.memberId === 'string') {
-          const rawId = uData.memberId.trim().toUpperCase();
-          if ((rawId.startsWith('BNB') || rawId.startsWith('BNB')) && !rawId.includes('TEST') && !rawId.includes('DEMO')) {
-            const digits = rawId.replace(/\D/g, '');
-            const num = parseInt(digits, 10);
-            if (!isNaN(num) && num > maxSerial && num < 10000) {
-              maxSerial = num;
-            }
-          }
-        }
-      });
-    } catch (e) {}
-    const nextSerial = (maxSerial > 0 ? maxSerial : 1) + 1;
+    console.warn("Transaction failed for member counter, using scanned max serial fallback:", err);
+    const nextSerial = Math.max(maxFromUsers, regularUsersCount) + 1;
     const payload = {
       lastSerial: nextSerial,
       lastAssignedId: `BNB${String(nextSerial).padStart(8, '0')}`,
@@ -961,33 +1005,6 @@ export async function findUserInFirestoreByPhone(
   const normalized = normalizePhoneNumber(trimmedQuery);
   const last9Digits = digitsOnly.length >= 9 ? digitsOnly.slice(-9) : '';
   const normalizedMemberQuery = normalizeMemberId(trimmedQuery);
-
-  // 1. Check if query is secret admin phone (+8801111222233) or admin_master
-  if (
-    digitsOnly.endsWith('01111222233') ||
-    digitsOnly.endsWith('1111222233') ||
-    trimmedQuery.includes('01111222233')
-  ) {
-    try {
-      const adminSnap = await getDoc(doc(db, 'users', 'admin_master'));
-      if (adminSnap.exists()) {
-        const uData = adminSnap.data() as User;
-        const userObj: User = { 
-          ...uData, 
-          uid: 'admin_master', 
-          role: 'admin', 
-          approved: true,
-          phone: uData.phone || '+8801111222233',
-          pin: uData.pin || '0008',
-          memberId: 'MAIN_ADMIN'
-        };
-        saveUserToLocalBackup(userObj);
-        return formatResult('admin_master', userObj);
-      }
-    } catch (e) {
-      console.warn("admin_master lookup warning:", e);
-    }
-  }
 
   const pickBestUserCandidate = (items: Array<{ docId: string; user: User }>): { docId: string; user: User } | null => {
     if (!items || items.length === 0) return null;
@@ -1250,6 +1267,8 @@ export async function recoverOldAccount(phoneOrMemberId: string, name?: string, 
 
 /**
  * Strict PIN verification for a user object.
+ * Always matches ONLY the single current authoritative PIN so updating a PIN
+ * immediately invalidates any previously stored PIN.
  * Never accepts backdoor PINs ('1234', '6666', phoneLast4, memberIdLast4) and never auto-sets an empty PIN.
  */
 export function verifyUserPin(user: User | any, inputPin: string | number | undefined | null): boolean {
@@ -1259,37 +1278,41 @@ export function verifyUserPin(user: User | any, inputPin: string | number | unde
 
   if (!user) return false;
 
-  const candidates = [
-    user.pin,
-    user.appLockCode,
-    user.walletPin,
-    user.securityPin,
-    typeof window !== 'undefined' ? sessionStorage.getItem('amb_verified_pin') : null,
-    typeof window !== 'undefined' ? localStorage.getItem('amb_user_pin') : null
-  ];
+  const effectivePin = getEffectivePin(user);
+  if (!effectivePin || effectivePin.length < 4) return false;
 
-  for (const cand of candidates) {
-    if (cand !== undefined && cand !== null) {
-      const engCand = convertBengaliToEnglishDigits(String(cand)).trim();
-      if (engCand && engCand.length >= 4 && engCand === engInput) {
-        return true;
-      }
-    }
-  }
-
-  return false;
+  return effectivePin === engInput;
 }
 
 export function getEffectivePin(user: User | any): string {
   if (!user) return '';
-  const candidate =
-    user.pin ??
-    user.appLockCode ??
-    user.walletPin ??
-    user.securityPin ??
-    (typeof window !== 'undefined' ? (sessionStorage.getItem('amb_verified_pin') || localStorage.getItem('amb_user_pin')) : '');
-  if (candidate !== undefined && candidate !== null) {
-    return convertBengaliToEnglishDigits(String(candidate)).trim();
+  const directFields = [user.pin, user.appLockCode, user.walletPin, user.securityPin];
+  for (const val of directFields) {
+    if (val !== undefined && val !== null) {
+      const cleaned = convertBengaliToEnglishDigits(String(val)).trim();
+      if (/^\d{4}$/.test(cleaned)) {
+        return cleaned;
+      }
+    }
+  }
+
+  // Only trust local cache if it belongs to this exact user (and matches current pinHash if present)
+  if (typeof window !== 'undefined') {
+    try {
+      const cachedUid = localStorage.getItem('amb_user_pin_uid') || '';
+      const cachedHash = localStorage.getItem('amb_user_pin_hash') || '';
+      const userUid = String(user.uid || user.id || '');
+      const userHash = String(user.pinHash || '');
+      const uidMatches = !cachedUid || !userUid || cachedUid === userUid;
+      const hashMatches = !userHash || !cachedHash || cachedHash === userHash;
+      if (uidMatches && hashMatches) {
+        const cached = sessionStorage.getItem('amb_verified_pin') || localStorage.getItem('amb_user_pin') || '';
+        const cleaned = convertBengaliToEnglishDigits(String(cached)).trim();
+        if (/^\d{4}$/.test(cleaned)) {
+          return cleaned;
+        }
+      }
+    } catch (e) {}
   }
   return '';
 }
@@ -1630,62 +1653,71 @@ export async function verifyPinUniversal(
       let matched = false;
       const storedHash = String(userData.pinHash || '').trim();
 
-      // A. 0ms Instant Check against plain PIN fields on Firestore document
-      const legacyCandidates = [
-        userData.pin,
-        userData.appLockCode,
-        userData.walletPin,
-        userData.securityPin,
-        userData.password
-      ];
-      for (const cand of legacyCandidates) {
-        if (cand !== undefined && cand !== null) {
-          const engCand = convertBengaliToEnglishDigits(String(cand)).trim();
-          if (/^\d{4}$/.test(engCand) && engCand === cleanPin) {
-            matched = true;
-            break;
+      if (storedHash.startsWith('scrypt$')) {
+        // Authoritative Mode: When pinHash exists, ONLY the current pinHash is valid.
+        // Changing PIN immediately invalidates any old PIN (even if stale legacy fields existed).
+
+        // A. 0ms Instant Check against verified local cache cryptographically tied to exact current storedHash
+        if (typeof window !== 'undefined' && targetUid) {
+          try {
+            const cachedPin = localStorage.getItem('amb_user_pin');
+            const cachedUid = localStorage.getItem('amb_user_pin_uid');
+            const cachedHash = localStorage.getItem('amb_user_pin_hash');
+            if (
+              cachedPin === cleanPin &&
+              cachedUid === targetUid &&
+              cachedHash === storedHash
+            ) {
+              matched = true;
+            }
+          } catch (e) {}
+        }
+
+        // B. ~120ms Authoritative Scrypt Check against Firestore pinHash
+        if (!matched) {
+          const parts = storedHash.split('$');
+          if (parts.length === 3 && parts[1] && parts[2]) {
+            const computedHex = await scryptHexAsync(cleanPin, parts[1]);
+            if (computedHex === parts[2].toLowerCase()) {
+              matched = true;
+            }
           }
         }
-      }
-
-      // B. 0ms Instant Check against verified local cache (when hash matches current Firestore pinHash)
-      if (!matched && typeof window !== 'undefined' && targetUid) {
-        try {
-          const cachedPin = localStorage.getItem('amb_user_pin');
-          const cachedUid = localStorage.getItem('amb_user_pin_uid');
-          const cachedHash = localStorage.getItem('amb_user_pin_hash');
-          if (
-            cachedPin === cleanPin &&
-            cachedUid === targetUid &&
-            (!storedHash || cachedHash === storedHash)
-          ) {
-            matched = true;
-          }
-        } catch (e) {}
-      }
-
-      // C. ~120ms Register-Inlined Scrypt Check if not yet matched
-      if (!matched && storedHash.startsWith('scrypt$')) {
-        const parts = storedHash.split('$');
-        if (parts.length === 3 && parts[1] && parts[2]) {
-          const computedHex = await scryptHexAsync(cleanPin, parts[1]);
-          if (computedHex === parts[2].toLowerCase()) {
-            matched = true;
+      } else {
+        // Legacy Mode: Only for ancient accounts that have NO pinHash stored yet
+        const legacyCandidates = [
+          userData.pin,
+          userData.appLockCode,
+          userData.walletPin,
+          userData.securityPin
+        ];
+        for (const cand of legacyCandidates) {
+          if (cand !== undefined && cand !== null) {
+            const engCand = convertBengaliToEnglishDigits(String(cand)).trim();
+            if (/^\d{4}$/.test(engCand)) {
+              // Check only the first valid stored legacy PIN
+              matched = engCand === cleanPin;
+              break;
+            }
           }
         }
       }
 
       if (matched) {
+        const finalHashToCache = storedHash.startsWith('scrypt$')
+          ? storedHash
+          : await hashPinClientAsync(cleanPin);
+
         try {
           if (typeof window !== 'undefined') {
             sessionStorage.setItem('amb_verified_pin', cleanPin);
             localStorage.setItem('amb_user_pin', cleanPin);
             if (targetUid) localStorage.setItem('amb_user_pin_uid', targetUid);
-            if (storedHash) localStorage.setItem('amb_user_pin_hash', storedHash);
+            if (finalHashToCache) localStorage.setItem('amb_user_pin_hash', finalHashToCache);
           }
         } catch (e) {}
 
-        // Non-blocking background sync to Firestore so unlock returns in 0ms!
+        // Non-blocking background sync to Firestore so plain/hash stay 100% consistent and stale legacy fields are cleared
         if (targetUid) {
           (async () => {
             try {
@@ -1693,11 +1725,13 @@ export async function verifyPinUniversal(
                 pinFailedAttempts: 0,
                 pinLockedUntil: 0,
                 pin: cleanPin,
-                appLockCode: cleanPin
+                appLockCode: cleanPin,
+                walletPin: '',
+                securityPin: '',
+                pinSet: true
               };
               if (!storedHash.startsWith('scrypt$')) {
-                updates.pinHash = await hashPinClientAsync(cleanPin);
-                updates.pinSet = true;
+                updates.pinHash = finalHashToCache;
               }
               await updateDoc(doc(db, 'users', targetUid), updates);
             } catch (e) {}

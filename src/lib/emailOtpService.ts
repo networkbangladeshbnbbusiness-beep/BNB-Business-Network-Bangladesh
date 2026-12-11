@@ -212,6 +212,10 @@ export async function verifyEmailOtpUniversal(
   verified: boolean;
   user?: any;
   otpVerificationToken?: string;
+  adminToken?: string;
+  isOfficialAdmin?: boolean;
+  requiresAdminPin?: boolean;
+  hasAdminPin?: boolean;
   code?: string;
   error?: string;
 }> {
@@ -245,7 +249,11 @@ export async function verifyEmailOtpUniversal(
       return {
         verified: true,
         user: verifyData.user || null,
-        otpVerificationToken: verifyData.otpVerificationToken || ''
+        otpVerificationToken: verifyData.otpVerificationToken || '',
+        adminToken: verifyData.adminToken || '',
+        isOfficialAdmin: Boolean(verifyData.isOfficialAdmin),
+        requiresAdminPin: Boolean(verifyData.requiresAdminPin),
+        hasAdminPin: verifyData.hasAdminPin !== false
       };
     }
     if (verifyData?.code === 'user_not_found') {

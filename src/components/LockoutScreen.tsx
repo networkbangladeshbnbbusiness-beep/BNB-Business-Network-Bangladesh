@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { ShieldAlert, Clock, PhoneCall, MessageSquare, ExternalLink, RotateCcw } from 'lucide-react';
 import { motion } from 'motion/react';
-import { formatRemainingTime, toBengaliDigits, resetLockout } from '../lib/lockoutUtils';
+import { formatRemainingTime, resetLockout } from '../lib/lockoutUtils';
 
 interface LockoutScreenProps {
   identifier?: string;
@@ -104,7 +104,7 @@ export default function LockoutScreen({
         <div className="flex items-center justify-center gap-2 py-1">
           <div className="bg-slate-800/90 border border-slate-700 rounded-xl px-4 py-2 text-center min-w-[75px]">
             <span className="text-2xl sm:text-3xl font-mono font-black text-emerald-400">
-              {appLanguage === 'en' ? String(minutes).padStart(2, '0') : toBengaliDigits(String(minutes).padStart(2, '0'))}
+              {String(minutes).padStart(2, '0')}
             </span>
             <span className="block text-[9px] uppercase tracking-widest text-slate-400 font-bold mt-0.5">
               {appLanguage === 'en' ? 'MINUTES' : 'মিনিট'}
@@ -115,7 +115,7 @@ export default function LockoutScreen({
 
           <div className="bg-slate-800/90 border border-slate-700 rounded-xl px-4 py-2 text-center min-w-[75px]">
             <span className="text-2xl sm:text-3xl font-mono font-black text-emerald-400">
-              {appLanguage === 'en' ? String(seconds).padStart(2, '0') : toBengaliDigits(String(seconds).padStart(2, '0'))}
+              {String(seconds).padStart(2, '0')}
             </span>
             <span className="block text-[9px] uppercase tracking-widest text-slate-400 font-bold mt-0.5">
               {appLanguage === 'en' ? 'SECONDS' : 'সেকেন্ড'}

@@ -4,6 +4,7 @@ import { db } from '../lib/firebase';
 import UnifiedBackButton from './UnifiedBackButton';
 import { doc, updateDoc, setDoc, addDoc, collection, query, where, getDocs, runTransaction } from 'firebase/firestore';
 import { apiUrl } from '../config/api';
+import { getSessionAuthHeaders, emitSessionInvalidated } from '../lib/sessionGuard';
 import { 
   Smartphone, 
   CheckCircle, 
@@ -353,7 +354,7 @@ export default function BNBAutoRechargeScreen({
       // Trigger server-authoritative Success TopUp Gateway
       const res = await fetch(apiUrl('/api/recharge'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...getSessionAuthHeaders() },
         body: JSON.stringify({
           userId: user.uid,
           number: cleanCashNumber,
@@ -366,6 +367,9 @@ export default function BNBAutoRechargeScreen({
       });
 
       const data = await res.json().catch(() => null);
+      if (res.status === 401 || data?.code === 'session_invalidated' || data?.code === 'logged_out') {
+        emitSessionInvalidated(data?.error);
+      }
 
       if (!res.ok || !data || data.success === false) {
         throw new Error(data?.error || data?.message || 'সার্ভার থেকে রিচার্জ গ্রহণ করা যায়নি।');

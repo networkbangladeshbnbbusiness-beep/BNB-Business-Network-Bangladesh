@@ -220,7 +220,7 @@ export interface DispatchReport {
   id: string;
   timestamp: string;
   actionType: 'bonus' | 'fine' | 'notice';
-  targetType: 'all' | 'single';
+  targetType: 'all' | 'samity' | 'general' | 'agent' | 'single' | 'multi';
   targetName: string;
   targetCount: number;
   amount: number;
@@ -471,751 +471,419 @@ export function AdminDashboardOverview(props: any) {
 
   return (
     <>
-                            {/* 2. 4-Section Auto-Tracking & Live Fine Hub (সবুজ দাগে চিহ্নিত 4টি অটো সেকশন) */}
+              {/* ✨ UNIFIED SINGLE-FRAME 16-CARD MASTER ACCOUNTING & AUDIT CONTROL HUB (Zero Duplicates, Compact & Crisp) */}
               {(() => {
-                // 1. Auto Fine & Late Fee Data
-                const autoFineTotal = valFineFund;
-                const autoFineCount = fineHistoryItems.length;
+                const eng = props.sectionAuditEngine;
+                const statsMap = eng?.allSectionsStatsMap || ({} as any);
+                const samityCap = eng?.computeSamityCapitalAudit
+                  ? eng.computeSamityCapitalAudit(new Date().getFullYear())
+                  : null;
+                const masterSum = eng?.masterBalanceSummary;
 
-                // 2. Auto Savings & Installment Deduct Data
-                const savingUsers = users.filter(u => (u.savings || 0) > 0);
-                const autoSavingsMembersList = (savingUsers.length > 0 ? savingUsers : users).map(u => ({
-                  userId: u.id,
-                  userObj: u,
-                  name: u.name || u.phone || 'সমিতি সদস্য',
-                  phone: u.phone || '—',
-                  memberId: u.memberId || 'N/A',
-                  profilePic: u.profilePic,
-                  balance: getUserMainWalletBalance(u),
-                  savings: Number(u.savings) || 0,
-                  dueLoan: Number(u.dueLoan) || 0,
-                  amount: Number(u.savings) || 0,
-                  date: (u as any).lastSavingsDate || (u.createdAt ? new Date(u.createdAt).toLocaleDateString('en-US') : 'চলতি'),
-                  type: '🔄 অটো সঞ্চয় স্থিতি',
-                  status: (u.savings || 0) > 0 ? 'সঞ্চয় জমা রয়েছে' : 'নিয়মিত'
-                })).sort((a, b) => b.savings - a.savings);
+                const fmt = (n: number) =>
+                  `৳${(Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 1 })}`;
 
-                const autoSavingsTxList = transactions
-                  .filter(t => (
-                    t.type === 'coop_savings_deposit' || 
-                    (t.type === 'samity_deposit' && (t.description?.includes('অটো') || t.description?.includes('কিস্তি'))) || 
-                    (t.type === 'savings_deposit' && (t.description?.includes('অটো') || t.description?.includes('কিস্তি'))) || 
-                    (t.category === 'savings' && (t.description?.includes('অটো') || t.description?.includes('কিস্তি'))) ||
-                    (t.description && (t.description.includes('অটো') || t.description.includes('কিস্তি')))
-                  ) && (t.status === 'success' || t.status === 'approved' || !t.status))
-                  .map(t => {
-                    const u = users.find(usr => usr.uid === t.userId || usr.id === t.userId || usr.phone === t.userPhone || usr.phone === t.phoneNumber);
-                    const amt = Number(t.amount || 0);
-                    const formattedDate = t.createdAt 
-                      ? new Date(t.createdAt).toLocaleString('en-US', { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true }) 
-                      : (t.date || 'আজ');
-                    return {
-                      userId: u?.id || t.userId,
-                      userObj: u,
-                      name: t.userName || t.senderName || u?.name || 'সমিতি সদস্য',
-                      phone: t.userPhone || t.senderPhone || u?.phone || '—',
-                      memberId: u?.memberId || t.memberId || t.trxId || 'SAV-AUTO',
-                      profilePic: u?.profilePic,
-                      balance: u ? getUserMainWalletBalance(u) : 0,
-                      savings: u?.savings || 0,
-                      date: formattedDate,
-                      rawCreatedAt: t.createdAt || '',
-                      amount: amt,
-                      reason: t.description || `মেইন ব্যালেন্স হতে ৳${amt.toLocaleString('en-US')} কেটে সমবায় সমিতি সঞ্চয় তহবিলে সফলভাবে জমা করা হয়েছে।`,
-                      noticeText: `মেইন ব্যালেন্স হতে ৳${amt.toLocaleString('en-US')} কেটে সমবায় সমিতি সঞ্চয় তহবিলে ক্রেডিট করা হয়েছে।`,
-                      type: '🔄 অটো সঞ্চয় কর্তন নোটিশ',
-                      category: 'auto',
-                      status: 'সফলভাবে কর্তন ও ক্রেডিট'
-                    };
-                  })
-                  .sort((a, b) => {
-                    const timeA = a.rawCreatedAt ? new Date(a.rawCreatedAt).getTime() : 0;
-                    const timeB = b.rawCreatedAt ? new Date(b.rawCreatedAt).getTime() : 0;
-                    return timeB - timeA;
-                  });
+                const effectiveMaster = masterSum ? masterSum.effectiveMasterTotal : valMasterFund;
+                const heldByPeople = masterSum ? masterSum.totalHeldByPeople : 0;
+                const purchasedTotal = masterSum ? masterSum.totalPurchased : 0;
 
-                const autoSavingsCombined = autoSavingsTxList.length > 0 ? autoSavingsTxList : autoSavingsMembersList;
-                const autoSavingsTotal = savingUsers.reduce((s, u) => s + (Number(u.savings) || 0), 0) || valSamityFund;
+                const samityCapitalVal = samityCap ? samityCap.totalSamityCapital : valSamityFund;
+                const samityInvestVal = samityCap ? samityCap.totalInvestedBuy : 0;
+                const samityCashVal = samityCap ? samityCap.cashRemainingInHand : samityCapitalVal;
 
-                // 3. Auto Qard & Loan Data
-                const autoQardBorrowers = users.filter(u => (u.dueLoan || 0) > 0 || (u.loanAmount || 0) > 0).map(u => ({
-                  userId: u.id,
-                  userObj: u,
-                  name: u.name || u.phone || 'হাওলাত গ্রহীতা',
-                  phone: u.phone || '—',
-                  memberId: u.memberId || 'N/A',
-                  profilePic: u.profilePic,
-                  balance: getUserMainWalletBalance(u),
-                  savings: u.savings || 0,
-                  loanAmount: u.loanAmount || 0,
-                  paidLoan: u.paidLoan || 0,
-                  dueLoan: u.dueLoan || 0,
-                  amount: u.dueLoan || 0,
-                  category: 'borrower',
-                  type: '🔴 হাওলাত ঋণ (বকেয়া)',
-                  status: (u.dueLoan || 0) > 0 ? 'বকেয়া ঋণ রয়েছে' : 'পরিশোধিত',
-                  date: (u as any).lastLoanDate || (u.createdAt ? new Date(u.createdAt).toLocaleDateString('en-US') : 'চলতি')
-                })).sort((a, b) => b.dueLoan - a.dueLoan);
-                const autoQardTotal = valQardFund;
+                const auditKeys = [
+                  'samity',
+                  'safedeals_admin',
+                  'qard_admin',
+                  'bank_admin',
+                  'telecom',
+                  'ration_admin',
+                  'salary_admin',
+                  'safi_admin',
+                  'auto_recharge_admin',
+                  'bill_pay_admin',
+                  'agent_admin'
+                ] as const;
 
-                // 4. Auto Refund, Cashback & Payout Data
-                const autoRefundList = transactions
-                  .filter(t => (
-                    ['cashback', 'refund', 'bonus', 'telecom_cashback', 'commission'].includes(t.type) || 
-                    (t.description && (t.description.includes('ক্যাশব্যাক') || t.description.includes('রিফান্ড') || t.description.includes('বোনাস') || t.description.includes('ডিসেম্বর')))
-                  ) && (t.status === 'success' || t.status === 'approved'))
-                  .map(t => {
-                    const u = users.find(usr => usr.uid === t.userId || usr.phone === t.userPhone || usr.phone === t.phoneNumber);
-                    return {
-                      userId: u?.id || t.userId,
-                      userObj: u,
-                      name: t.userName || u?.name || 'গ্রাহক',
-                      phone: t.userPhone || u?.phone || '—',
-                      memberId: u?.memberId || t.trxId || 'RFD-LOG',
-                      profilePic: u?.profilePic,
-                      balance: u ? getUserMainWalletBalance(u) : 0,
-                      date: t.date || (t.createdAt ? new Date(t.createdAt).toLocaleDateString('en-US') : 'আজ'),
-                      amount: Number(t.amount || 0),
-                      reason: t.description || 'অটোমেটিক ক্যাশব্যাক / রিফান্ড ক্রেডিট',
-                      type: '🎁 অটো রিফান্ড / ক্যাশব্যাক',
-                      status: 'সফলভাবে ক্রেডিট'
-                    };
-                  });
-                const autoRefundTotal = autoRefundList.reduce((s, i) => s + i.amount, 0) || valMobileCashbackFund;
-
-                // Calculate Live Unseen Counts for each of the 4 boxes
-                const unseenFineCount = fineHistoryItems.filter((f: any) => !adminSeenNoticeIds.includes('fine-' + (f.id || f.phone || f.memberId || '') + '-' + f.date)).length;
-                const unseenSavingsCount = autoSavingsCombined.filter((s, idx) => !adminSeenNoticeIds.includes('savings-' + (s.userId || s.memberId || idx) + '-' + s.date)).length;
-                const unseenLoanCount = autoQardBorrowers.filter(q => !adminSeenNoticeIds.includes('loan-' + (q.userId || q.memberId || '') + '-' + q.date)).length;
-                const unseenRefundCount = autoRefundList.filter((r, idx) => !adminSeenNoticeIds.includes('refund-' + (r.userId || r.memberId || idx) + '-' + r.date)).length;
-
-                return (
-                  <div className="space-y-2 mb-2.5">
-
-
-                    <div className="grid grid-cols-4 gap-1 sm:gap-2">
-                    {/* Box 1: অটো জরিমানা */}
-                    <div 
-                      onClick={() => {
-                        setSelectedAutoNoticeCategory('fine');
-                        setShowAutoNoticeModal(true);
-                      }}
-                      className="bg-gradient-to-br from-rose-950 via-slate-900 to-rose-900 border border-rose-700/50 rounded-xl sm:rounded-2xl p-1.5 sm:p-2.5 text-white shadow-xs cursor-pointer hover:border-rose-400 transition active:scale-98 flex flex-col justify-between overflow-hidden relative group"
-                    >
-                      <div className="flex items-center justify-between gap-0.5 text-[8px] sm:text-[10px] md:text-xs font-black text-rose-300">
-                        <span className="flex items-center gap-0.5 sm:gap-1 truncate">
-                          <ShieldAlert className="w-2.5 h-2.5 sm:w-3.5 sm:h-3.5 text-rose-400 shrink-0" />
-                          <span className="truncate">অটো জরিমানা</span>
-                        </span>
-                        <span className={`text-[7.5px] sm:text-[9px] px-1 py-0.2 rounded-full font-mono font-black border shrink-0 transition ${
-                          unseenFineCount > 0 
-                            ? 'bg-rose-500 text-white border-rose-400 animate-pulse ring-1 ring-rose-300' 
-                            : 'bg-slate-800/80 text-rose-200 border-rose-500/40'
-                        }`}>
-                          {unseenFineCount > 0 ? `${unseenFineCount}টি` : `${autoFineCount}টি`}
-                        </span>
-                      </div>
-                      <div className="mt-1">
-                        <div className="text-[9.5px] sm:text-xs md:text-sm font-black text-white font-mono tracking-tight truncate">
-                          ৳{autoFineTotal.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 1 })}
-                        </div>
-                        <div className="text-[6.5px] sm:text-[8px] md:text-[9px] text-rose-200/80 font-bold truncate mt-0.5 flex items-center justify-between">
-                          <span>লেট ফি ও পেনাল্টি</span>
-                          {unseenFineCount > 0 && <span className="text-[6.5px] bg-rose-500/80 text-white px-0.8 py-0.2 rounded-xs font-black">নতুন</span>}
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Box 2: অটো সঞ্চয় ও কিস্তি কর্তন */}
-                    <div 
-                      onClick={() => {
-                        setSelectedAutoNoticeCategory('savings');
-                        setShowAutoNoticeModal(true);
-                      }}
-                      className="bg-gradient-to-br from-emerald-950 via-slate-900 to-teal-900 border border-emerald-700/50 rounded-xl sm:rounded-2xl p-1.5 sm:p-2.5 text-white shadow-xs cursor-pointer hover:border-emerald-400 transition active:scale-98 flex flex-col justify-between overflow-hidden relative group"
-                    >
-                      <div className="flex items-center justify-between gap-0.5 text-[8px] sm:text-[10px] md:text-xs font-black text-emerald-300">
-                        <span className="flex items-center gap-0.5 sm:gap-1 truncate">
-                          <RefreshCw className="w-2.5 h-2.5 sm:w-3.5 sm:h-3.5 text-emerald-400 shrink-0" />
-                          <span className="truncate">অটো সঞ্চয়</span>
-                        </span>
-                        <span className={`text-[7.5px] sm:text-[9px] px-1 py-0.2 rounded-full font-mono font-black border shrink-0 transition ${
-                          unseenSavingsCount > 0 
-                            ? 'bg-emerald-500 text-white border-emerald-300 animate-pulse ring-1 ring-emerald-300' 
-                            : 'bg-slate-800/80 text-emerald-200 border-emerald-500/40'
-                        }`}>
-                          {unseenSavingsCount > 0 ? `${unseenSavingsCount}টি` : `${savingUsers.length || autoSavingsCombined.length}জন`}
-                        </span>
-                      </div>
-                      <div className="mt-1">
-                        <div className="text-[9.5px] sm:text-xs md:text-sm font-black text-white font-mono tracking-tight truncate">
-                          ৳{autoSavingsTotal.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 1 })}
-                        </div>
-                        <div className="text-[6.5px] sm:text-[8px] md:text-[9px] text-emerald-200/80 font-bold truncate mt-0.5 flex items-center justify-between">
-                          <span>ব্যালেন্স হতে সঞ্চয়</span>
-                          {unseenSavingsCount > 0 && <span className="text-[6.5px] bg-emerald-500/80 text-white px-0.8 py-0.2 rounded-xs font-black">নতুন</span>}
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Box 3: সুদমুক্ত হাওলাত ও ঋণ */}
-                    <div 
-                      onClick={() => {
-                        setSelectedAutoNoticeCategory('loan');
-                        setShowAutoNoticeModal(true);
-                      }}
-                      className="bg-gradient-to-br from-indigo-950 via-slate-900 to-blue-900 border border-indigo-700/50 rounded-xl sm:rounded-2xl p-1.5 sm:p-2.5 text-white shadow-xs cursor-pointer hover:border-indigo-400 transition active:scale-98 flex flex-col justify-between overflow-hidden relative group"
-                    >
-                      <div className="flex items-center justify-between gap-0.5 text-[8px] sm:text-[10px] md:text-xs font-black text-indigo-300">
-                        <span className="flex items-center gap-0.5 sm:gap-1 truncate">
-                          <TrendingUp className="w-2.5 h-2.5 sm:w-3.5 sm:h-3.5 text-indigo-400 shrink-0" />
-                          <span className="truncate">হাওলাত ঋণ</span>
-                        </span>
-                        <span className={`text-[7.5px] sm:text-[9px] px-1 py-0.2 rounded-full font-mono font-black border shrink-0 transition ${
-                          unseenLoanCount > 0 
-                            ? 'bg-indigo-500 text-white border-indigo-300 animate-pulse ring-1 ring-indigo-300' 
-                            : 'bg-slate-800/80 text-indigo-200 border-indigo-500/40'
-                        }`}>
-                          {unseenLoanCount > 0 ? `${unseenLoanCount}টি` : `${autoQardBorrowers.length}জন`}
-                        </span>
-                      </div>
-                      <div className="mt-1">
-                        <div className="text-[9.5px] sm:text-xs md:text-sm font-black text-white font-mono tracking-tight truncate">
-                          ৳{autoQardTotal.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 1 })}
-                        </div>
-                        <div className="text-[6.5px] sm:text-[8px] md:text-[9px] text-indigo-200/80 font-bold truncate mt-0.5 flex items-center justify-between">
-                          <span>বকেয়া ও রিকভারি</span>
-                          {unseenLoanCount > 0 && <span className="text-[6.5px] bg-indigo-500/80 text-white px-0.8 py-0.2 rounded-xs font-black">নতুন</span>}
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Box 4: অটো রিফান্ড ও ক্যাশব্যাক */}
-                    <div 
-                      onClick={() => {
-                        setSelectedAutoNoticeCategory('refund');
-                        setShowAutoNoticeModal(true);
-                      }}
-                      className="bg-gradient-to-br from-amber-950 via-slate-900 to-yellow-900 border border-amber-700/50 rounded-xl sm:rounded-2xl p-1.5 sm:p-2.5 text-white shadow-xs cursor-pointer hover:border-amber-400 transition active:scale-98 flex flex-col justify-between overflow-hidden relative group"
-                    >
-                      <div className="flex items-center justify-between gap-0.5 text-[8px] sm:text-[10px] md:text-xs font-black text-amber-300">
-                        <span className="flex items-center gap-0.5 sm:gap-1 truncate">
-                          <Sparkles className="w-2.5 h-2.5 sm:w-3.5 sm:h-3.5 text-amber-400 shrink-0" />
-                          <span className="truncate">অটো রিফান্ড</span>
-                        </span>
-                        <span className={`text-[7.5px] sm:text-[9px] px-1 py-0.2 rounded-full font-mono font-black border shrink-0 transition ${
-                          unseenRefundCount > 0 
-                            ? 'bg-amber-500 text-slate-950 border-amber-300 animate-pulse ring-1 ring-amber-300' 
-                            : 'bg-slate-800/80 text-amber-200 border-amber-500/40'
-                        }`}>
-                          {unseenRefundCount > 0 ? `${unseenRefundCount}টি` : `${autoRefundList.length}টি`}
-                        </span>
-                      </div>
-                      <div className="mt-1">
-                        <div className="text-[9.5px] sm:text-xs md:text-sm font-black text-white font-mono tracking-tight truncate">
-                          ৳{autoRefundTotal.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 1 })}
-                        </div>
-                        <div className="text-[6.5px] sm:text-[8px] md:text-[9px] text-amber-200/80 font-bold truncate mt-0.5 flex items-center justify-between">
-                          <span>ক্যাশব্যাক / বোনাস</span>
-                          {unseenRefundCount > 0 && <span className="text-[6.5px] bg-amber-500 text-slate-950 px-0.8 py-0.2 rounded-xs font-black">নতুন</span>}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              );
-            })()}
-
-
-              {/* 👑 Super Admin Exclusive: Live Admin Team, Online Logins & Permanent Ban Control */}
-              {(isSuperAdmin || isSuperAdminUser(currentUser)) && typeof setShowAdminTeamModal === 'function' && (() => {
-                const activeAdminList = users.filter((u: User) => isAdminAccountRole(u) && !u.isAdminBanned);
-                const bannedAdminList = users.filter((u: User) => u.isAdminBanned === true);
-                const onlineAdmins = activeAdminList.filter((u: User) => isUserAdminCurrentlyOnline(u, adminSessions || []));
-                return (
-                  <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 border border-amber-400/40 rounded-2xl p-3 sm:p-3.5 text-white shadow-md mb-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-left">
-                    <div className="space-y-1 min-w-0">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-400/20 text-amber-300 border border-amber-400/40 text-[10px] font-black">
-                          <Crown className="w-3 h-3 text-amber-400" />
-                          সুপার এডমিন কন্ট্রোল
-                        </span>
-                        <span className="text-xs sm:text-sm font-black text-white">
-                          মোট এডমিন: {activeAdminList.length} জন • এখন লগইন: {onlineAdmins.length} জন • ব্যানকৃত: {bannedAdminList.length} জন
-                        </span>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                        {onlineAdmins.length > 0 ? onlineAdmins.slice(0, 5).map((adm: User) => (
-                          <span
-                            key={adm.uid}
-                            className="inline-flex items-center gap-1 text-[10px] font-bold bg-emerald-500/20 text-emerald-200 border border-emerald-400/40 px-2 py-0.5 rounded-full"
-                          >
-                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                            {adm.name || adm.phone}
-                          </span>
-                        )) : (
-                          <span className="text-[10px] text-slate-300 font-semibold">এই মুহূর্তে অন্য কোনো এডমিন অনলাইনে নেই</span>
-                        )}
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const adminUrl = getAdminPortalUrl();
-                          copyTextToClipboard(adminUrl, 'এডমিন প্যানেল লিংক');
-                        }}
-                        className="px-2.5 py-2 bg-white/10 hover:bg-white/20 text-emerald-200 border border-white/15 rounded-xl text-[11px] font-black transition cursor-pointer flex items-center gap-1"
-                      >
-                        <Copy className="w-3.5 h-3.5" />
-                        <span>লিংক কপি</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setShowAdminTeamModal(true)}
-                        className="px-3 py-2 bg-amber-400 hover:bg-amber-300 text-slate-950 rounded-xl text-[11px] font-black transition cursor-pointer shadow-sm flex items-center gap-1"
-                      >
-                        <ShieldCheck className="w-3.5 h-3.5" />
-                        <span>এডমিন মনিটর ও ব্যান</span>
-                      </button>
-                    </div>
-                  </div>
+                const auditGrand = auditKeys.reduce(
+                  (acc, k) => {
+                    const s = statsMap[k];
+                    if (!s) return acc;
+                    acc.profit += s.effectiveProfit || 0;
+                    acc.loss += s.effectiveLoss || 0;
+                    acc.expense += s.effectiveExpense || 0;
+                    return acc;
+                  },
+                  { profit: 0, loss: 0, expense: 0 }
                 );
-              })()}
 
-              {/* ✨ 3 x 4 = 12 Box Financial Dashboard & Balance Control */}
-              <div className="bg-white border border-slate-200/90 rounded-3xl p-4 sm:p-5 shadow-xs text-left mb-4 font-sans space-y-4">
-                {/* Header */}
-                <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2 border-b border-slate-100 pb-3">
-                  <div className="flex items-center gap-2">
-                    <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
-                    <div>
-                      <h3 className="text-sm sm:text-base font-black text-slate-800 flex items-center gap-1.5">
-                        🏛️ কোম্পানির আর্থিক স্থিতি ও ব্যালেন্স কন্ট্রোল
+                const combinedIncomeVal = Math.max(valIncome, auditGrand.profit);
+                const combinedExpenseVal = Math.max(valExpense, auditGrand.expense);
+
+                // 8 Non-Duplicate Service Audit Cards (Telecom + Auto Recharge merged cleanly into 1 card)
+                const telecomSt = statsMap['telecom'];
+                const autoRechSt = statsMap['auto_recharge_admin'];
+                const serviceAuditCards: Array<{
+                  key: 'bank_admin' | 'safedeals_admin' | 'telecom' | 'safi_admin' | 'ration_admin' | 'salary_admin' | 'bill_pay_admin' | 'agent_admin';
+                  title: string;
+                  profit: number;
+                  expense: number;
+                  loss: number;
+                  tone: string;
+                }> = [
+                  {
+                    key: 'bank_admin',
+                    title: 'BNB লেনদেন',
+                    profit: statsMap['bank_admin']?.effectiveProfit || 0,
+                    expense: statsMap['bank_admin']?.effectiveExpense || 0,
+                    loss: statsMap['bank_admin']?.effectiveLoss || 0,
+                    tone: 'bg-amber-50/70 border-amber-200 hover:bg-amber-100/70 text-amber-950'
+                  },
+                  {
+                    key: 'safedeals_admin',
+                    title: 'নিরাপদ ডিল',
+                    profit: statsMap['safedeals_admin']?.effectiveProfit || 0,
+                    expense: statsMap['safedeals_admin']?.effectiveExpense || 0,
+                    loss: statsMap['safedeals_admin']?.effectiveLoss || 0,
+                    tone: 'bg-emerald-50/70 border-emerald-200 hover:bg-emerald-100/70 text-emerald-950'
+                  },
+                  {
+                    key: 'telecom',
+                    title: 'টেলিকম ও রিচার্জ',
+                    profit: (telecomSt?.effectiveProfit || 0) + (autoRechSt?.effectiveProfit || 0),
+                    expense: (telecomSt?.effectiveExpense || 0) + (autoRechSt?.effectiveExpense || 0),
+                    loss: (telecomSt?.effectiveLoss || 0) + (autoRechSt?.effectiveLoss || 0),
+                    tone: 'bg-sky-50/70 border-sky-200 hover:bg-sky-100/70 text-sky-950'
+                  },
+                  {
+                    key: 'safi_admin',
+                    title: 'al safi শপ',
+                    profit: statsMap['safi_admin']?.effectiveProfit || 0,
+                    expense: statsMap['safi_admin']?.effectiveExpense || 0,
+                    loss: statsMap['safi_admin']?.effectiveLoss || 0,
+                    tone: 'bg-orange-50/70 border-orange-200 hover:bg-orange-100/70 text-orange-950'
+                  },
+                  {
+                    key: 'ration_admin',
+                    title: 'রেশন কার্ড',
+                    profit: statsMap['ration_admin']?.effectiveProfit || 0,
+                    expense: statsMap['ration_admin']?.effectiveExpense || 0,
+                    loss: statsMap['ration_admin']?.effectiveLoss || 0,
+                    tone: 'bg-yellow-50/70 border-yellow-200 hover:bg-yellow-100/70 text-yellow-950'
+                  },
+                  {
+                    key: 'salary_admin',
+                    title: 'সেলারি পে',
+                    profit: statsMap['salary_admin']?.effectiveProfit || 0,
+                    expense: statsMap['salary_admin']?.effectiveExpense || 0,
+                    loss: statsMap['salary_admin']?.effectiveLoss || 0,
+                    tone: 'bg-teal-50/70 border-teal-200 hover:bg-teal-100/70 text-teal-950'
+                  },
+                  {
+                    key: 'bill_pay_admin',
+                    title: 'BNB বিল পে',
+                    profit: statsMap['bill_pay_admin']?.effectiveProfit || 0,
+                    expense: statsMap['bill_pay_admin']?.effectiveExpense || 0,
+                    loss: statsMap['bill_pay_admin']?.effectiveLoss || 0,
+                    tone: 'bg-purple-50/70 border-purple-200 hover:bg-purple-100/70 text-purple-950'
+                  },
+                  {
+                    key: 'agent_admin',
+                    title: 'BNB এজেন্ট',
+                    profit: statsMap['agent_admin']?.effectiveProfit || 0,
+                    expense: statsMap['agent_admin']?.effectiveExpense || 0,
+                    loss: statsMap['agent_admin']?.effectiveLoss || 0,
+                    tone: 'bg-slate-50 border-slate-200 hover:bg-slate-100 text-slate-900'
+                  }
+                ];
+
+                return (
+                  <div className="bg-white border border-emerald-200/90 rounded-2xl p-3 sm:p-4 shadow-2xs text-left mb-3.5 font-sans space-y-2.5">
+                    {/* Single Compact Header Row */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
+                      <h3 className="text-xs sm:text-sm font-black text-slate-900 tracking-tight whitespace-nowrap">
+                        মাস্টার হিসাব ও অডিট
                       </h3>
-                      <span className="text-[10px] text-slate-500 font-bold block">3 × 4 লেআউট • 12টি মূল ব্যালেন্স মডিউল (সংখ্যা ইংলিশে, বিবরণ বাংলায়)</span>
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                    {isMasterAdmin ? (
-                      <>
+
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <button
+                          type="button"
+                          onClick={() => props.openSectionAuditModal?.('samity', 'ledger')}
+                          className="bg-[#008769] hover:bg-[#006e55] text-white text-[10.5px] sm:text-xs font-bold px-2.5 py-1.5 rounded-lg transition cursor-pointer flex items-center gap-1 whitespace-nowrap shrink-0"
+                        >
+                          <Plus className="w-3 h-3" /> খরচ/লাভ
+                        </button>
+                        {isMasterAdmin && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAdjustFundKey('master_fund');
+                              setAdjustCustomValue(String(valMasterFund));
+                              setShowFundAdjustModal(true);
+                            }}
+                            className="bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 text-[10.5px] sm:text-xs font-bold px-2.5 py-1.5 rounded-lg transition cursor-pointer flex items-center gap-1 whitespace-nowrap shrink-0"
+                          >
+                            <Settings className="w-3 h-3 text-amber-700" /> টিউন
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => {
-                            setAdjustFundKey('master_fund');
-                            setAdjustCustomValue(String(valMasterFund));
-                            setShowFundAdjustModal(true);
+                            setSelectedAutoNoticeCategory('all');
+                            setShowAutoNoticeModal(true);
                           }}
-                          className="bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 text-xs font-black px-3 py-1.5 rounded-xl transition cursor-pointer flex items-center gap-1 shadow-2xs"
+                          className="bg-slate-50 hover:bg-slate-100 text-slate-700 border border-slate-200 text-[10.5px] sm:text-xs font-bold px-2.5 py-1.5 rounded-lg transition cursor-pointer whitespace-nowrap shrink-0"
                         >
-                          <Settings className="w-3.5 h-3.5 text-amber-600" /> ⚙️ ম্যানুয়াল ব্যালেন্স টিউন/এডিট
+                          অটো লগ
                         </button>
                         <button
                           type="button"
-                          onClick={() => {
-                            requestPrompt(
-                              'প্রারম্ভিক কোম্পানি ফান্ড পরিবর্তন',
-                              'সর্বমোট প্রারম্ভিক কোম্পানি ফান্ডের মূল অংক (টাকায়) প্রবেশ করান:',
-                              String(appConfig?.initialCompanyFund || 1200000),
-                              async (val) => {
-                                const parsed = Number(val);
-                                if (!isNaN(parsed) && parsed >= 0) {
-                                  const updated = { ...appConfig, initialCompanyFund: parsed };
-                                  await saveAppConfig(updated);
-                                  onChangeConfig(updated);
-                                  alert('কোম্পানি প্রারম্ভিক ফান্ড সফলভাবে আপডেট করা হয়েছে!');
-                                }
-                              }
-                            );
-                          }}
-                          className="bg-emerald-50 hover:bg-emerald-100 text-[#00a884] border border-emerald-200 text-xs font-black px-3 py-1.5 rounded-xl transition cursor-pointer flex items-center gap-1 shrink-0"
+                          onClick={() => setShowSection12ReportModal(true)}
+                          className="bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border border-emerald-200 text-[10.5px] sm:text-xs font-bold px-2.5 py-1.5 rounded-lg transition cursor-pointer flex items-center gap-1 whitespace-nowrap shrink-0"
                         >
-                          <Pencil className="w-3.5 h-3.5" /> প্রারম্ভিক ফান্ড
+                          <FileText className="w-3 h-3 text-emerald-700" /> রিপোর্ট
                         </button>
-                      </>
-                    ) : (
-                      <span className="text-[10px] bg-slate-100 text-slate-600 font-bold px-2.5 py-1 rounded-xl border border-slate-200 flex items-center gap-1">
-                        🔒 মাস্টার এডমিন ব্যালেন্স কন্ট্রোল (রিড-অনলি ভিউ)
-                      </span>
-                    )}
-                  </div>
-                </div>
+                      </div>
+                    </div>
 
-                {/* 3 x 4 = 12 Metric Cards Grid (Strictly 4 cols per row across all screens - Slim & Clean) */}
-                <div className="grid grid-cols-4 gap-1.5 sm:gap-2.5">
-                  {/* Row 1, Box 1: Master Fund */}
-                  <div 
-                    onClick={() => setDrillDownModalData({
-                      title: '1. কোম্পানির সর্বমোট ফান্ড (Master Fund)',
-                      amount: valMasterFund,
-                      type: 'master_fund',
-                      history: masterAccounts
-                    })}
-                    className="bg-gradient-to-br from-[#008769] to-[#006e55] text-white p-2 sm:p-2.5 rounded-xl sm:rounded-2xl shadow-2xs flex flex-col justify-between cursor-pointer hover:opacity-95 transition active:scale-98 min-h-[56px] sm:min-h-[68px]"
-                  >
-                    <div className="flex justify-between items-center text-[9px] sm:text-[11px] font-bold text-teal-100">
-                      <span className="truncate">1. মাস্টার ফান্ড</span>
-                      <span className="text-[11px] sm:text-sm shrink-0">🏛️</span>
-                    </div>
-                    <div className="text-xs sm:text-lg font-black text-white tracking-tighter sm:tracking-tight font-mono">
-                      ৳ {valMasterFund.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}
-                    </div>
-                  </div>
+                    {/* PART 1: Core 8 Financial Cards (Zero Duplication, 4x2 Grid) */}
+                    <div className="grid grid-cols-4 gap-1.5 sm:gap-2">
+                      {/* 1. মাস্টার ব্যালেন্স (Focal Anchor — replaces both Master Fund & #12 Master Balance) */}
+                      <button
+                        type="button"
+                        onClick={() => props.openSectionAuditModal?.('notices', 'ledger')}
+                        className="bg-gradient-to-br from-[#008769] to-[#006e55] text-white p-2 sm:p-2.5 rounded-xl flex flex-col justify-between text-left cursor-pointer hover:brightness-105 transition active:scale-98 min-h-[62px] sm:min-h-[70px] border border-emerald-700"
+                      >
+                        <span className="text-[9px] sm:text-[11px] font-bold text-emerald-100 truncate w-full">
+                          ১. মাস্টার ব্যালেন্স
+                        </span>
+                        <span className="text-[11px] sm:text-base font-black font-mono tabular-nums text-white truncate w-full">
+                          {fmt(effectiveMaster)}
+                        </span>
+                        <span className="text-[7.5px] sm:text-[9.5px] font-semibold text-emerald-100/90 truncate w-full font-mono tabular-nums">
+                          হাতে {fmt(heldByPeople)} · কেনা {fmt(purchasedTotal)}
+                        </span>
+                      </button>
 
-                  {/* Row 1, Box 2: Samity Fund */}
-                  <div 
-                    onClick={() => setDrillDownModalData({
-                      title: '2. সমবায় সমিতি ফান্ড (সদস্য আমানত ও শেয়ার)',
-                      amount: valSamityFund,
-                      type: 'samity_fund',
-                      history: users.map((u, idx) => ({
-                        userId: u.id,
-                        userObj: u,
-                        name: u.name,
-                        phone: u.phone,
-                        memberId: u.memberId,
-                        savings: Number(u.savings !== undefined ? u.savings : u.dpsBalance) || 0,
-                        amount: Number(u.savings !== undefined ? u.savings : u.dpsBalance) || 0,
-                        type: 'সমিতি আমানত',
-                        status: (u.samityStatus === 'approved' || u.samityApproved === true || u.isSamityMember === true) ? 'সমবায় সমিতি সদস্য' : 'নরমাল সদস্য (BNB ইনভেস্টার)'
-                      })).sort((a, b) => b.amount - a.amount)
-                    })}
-                    className="bg-teal-50/90 border border-teal-200 p-2 sm:p-2.5 rounded-xl sm:rounded-2xl text-slate-800 flex flex-col justify-between shadow-2xs cursor-pointer hover:bg-teal-100/90 transition active:scale-98 min-h-[56px] sm:min-h-[68px]"
-                  >
-                    <div className="flex justify-between items-center text-[9px] sm:text-[11px] font-bold text-teal-900">
-                      <span className="truncate">2. সমিতি ফান্ড</span>
-                      <Users className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-teal-700 shrink-0" />
-                    </div>
-                    <div className="text-xs sm:text-lg font-black text-teal-950 tracking-tighter sm:tracking-tight font-mono">
-                      ৳ {valSamityFund.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}
-                    </div>
-                  </div>
+                      {/* 2. সমবায় সমিতি (Replaces Auto Savings + Samity Fund + Samity Portal) */}
+                      <button
+                        type="button"
+                        onClick={() => props.openSectionAuditModal?.('samity', 'ledger')}
+                        className="bg-teal-50/90 hover:bg-teal-100/90 border border-teal-200 text-teal-950 p-2 sm:p-2.5 rounded-xl flex flex-col justify-between text-left cursor-pointer transition active:scale-98 min-h-[62px] sm:min-h-[70px]"
+                      >
+                        <span className="text-[9px] sm:text-[11px] font-bold text-teal-900 truncate w-full">
+                          ২. সমবায় সমিতি
+                        </span>
+                        <span className="text-[11px] sm:text-base font-black font-mono tabular-nums text-teal-950 truncate w-full">
+                          {fmt(samityCapitalVal)}
+                        </span>
+                        <span className="text-[7.5px] sm:text-[9.5px] font-semibold text-teal-800 truncate w-full font-mono tabular-nums">
+                          কেনা {fmt(samityInvestVal)} · নগদ {fmt(samityCashVal)}
+                        </span>
+                      </button>
 
-                  {/* Row 1, Box 3: Mobile Recharge Fund */}
-                  <div 
-                    onClick={() => setDrillDownModalData({
-                      title: '3. মোবাইল রিচার্জ ফান্ড ও টেলিকম লেনদেন',
-                      amount: valMobileRechargeFund,
-                      type: 'telecom_fund',
-                      history: transactions.filter(t => t.type === 'telecom' || t.type === 'telecom_recharge' || (t.type as any) === 'recharge').map((t, idx) => ({
-                        name: t.userName || t.phoneNumber || 'টেলিকম রিচার্জ',
-                        phone: t.phoneNumber || t.userPhone || '—',
-                        memberId: t.operator ? `${t.operator.toUpperCase()} - ${t.packageType || 'Recharge'}` : 'Telecom',
-                        date: t.date || (t.createdAt ? new Date(t.createdAt).toLocaleDateString('bn-BD') : 'আজ'),
-                        amount: t.amount || 0,
-                        status: t.status === 'success' ? 'সফল' : t.status === 'pending' ? 'পেন্ডিং' : 'বাতিল',
-                        type: 'মোবাইল রিচার্জ'
-                      })).sort((a, b) => b.amount - a.amount)
-                    })}
-                    className="bg-sky-50/90 border border-sky-200 p-2 sm:p-2.5 rounded-xl sm:rounded-2xl text-slate-800 flex flex-col justify-between shadow-2xs cursor-pointer hover:bg-sky-100/90 transition active:scale-98 min-h-[56px] sm:min-h-[68px]"
-                  >
-                    <div className="flex justify-between items-center text-[9px] sm:text-[11px] font-bold text-sky-900">
-                      <span className="truncate">3. রিচার্জ ফান্ড</span>
-                      <Smartphone className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-sky-700 shrink-0" />
-                    </div>
-                    <div className="text-xs sm:text-lg font-black text-sky-950 tracking-tighter sm:tracking-tight font-mono">
-                      ৳ {valMobileRechargeFund.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}
-                    </div>
-                  </div>
+                      {/* 3. কর্জে হাসানা (Replaces Hawlat Loan + Card 5 Qard + Audit #3 Qard) */}
+                      <button
+                        type="button"
+                        onClick={() => props.openSectionAuditModal?.('qard_admin', 'ledger')}
+                        className="bg-amber-50/90 hover:bg-amber-100/90 border border-amber-200 text-amber-950 p-2 sm:p-2.5 rounded-xl flex flex-col justify-between text-left cursor-pointer transition active:scale-98 min-h-[62px] sm:min-h-[70px]"
+                      >
+                        <span className="text-[9px] sm:text-[11px] font-bold text-amber-900 truncate w-full">
+                          ৩. কর্জে হাসানা
+                        </span>
+                        <span className="text-[11px] sm:text-base font-black font-mono tabular-nums text-emerald-900 truncate w-full">
+                          {fmt(valQardMainFund)}
+                        </span>
+                        <span className="text-[7.5px] sm:text-[9.5px] font-semibold text-rose-700 truncate w-full font-mono tabular-nums">
+                          হাওলাত: {fmt(valQardFund)}
+                        </span>
+                      </button>
 
-                  {/* Row 1, Box 4: Mobile Cashback/Bonus Fund */}
-                  <div 
-                    onClick={() => setDrillDownModalData({
-                      title: '4. মোবাইল ক্যাশব্যাক/বোনাস ফান্ড (সদস্য অনুযায়ী)',
-                      amount: valMobileCashbackFund,
-                      type: 'cashback_fund',
-                      history: users.map((u, idx) => ({
-                        userId: u.id,
-                        userObj: u,
-                        name: u.name,
-                        phone: u.phone,
-                        memberId: u.memberId,
-                        cashback: u.cashback || 0,
-                        amount: u.cashback || 0,
-                        type: 'সদস্য অর্জিত ক্যাশব্যাক',
-                        status: (u.cashback || 0) > 0 ? 'ক্যাশব্যাক প্রাপ্ত' : 'শূন্য ক্যাশব্যাক'
-                      })).sort((a, b) => b.amount - a.amount)
-                    })}
-                    className="bg-emerald-50/90 border border-emerald-200 p-2 sm:p-2.5 rounded-xl sm:rounded-2xl text-slate-800 flex flex-col justify-between shadow-2xs cursor-pointer hover:bg-emerald-100/90 transition active:scale-98 min-h-[56px] sm:min-h-[68px]"
-                  >
-                    <div className="flex justify-between items-center text-[9px] sm:text-[11px] font-bold text-emerald-900">
-                      <span className="truncate">4. ক্যাশব্যাক ফান্ড</span>
-                      <Gift className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-emerald-700 shrink-0" />
-                    </div>
-                    <div className="text-xs sm:text-lg font-black text-emerald-950 tracking-tighter sm:tracking-tight font-mono">
-                      ৳ {valMobileCashbackFund.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}
-                    </div>
-                  </div>
-
-                  {/* Row 2, Box 5: Qard Hasana Loan & Main Fund */}
-                  <div 
-                    onClick={() => {
-                      setDrillDownModalData({
-                        title: qardBoxViewHawlat ? '5. কর্জে হাসানা (বিতরণকৃত হাওলাত ঋণ)' : '5. কর্জে হাসানা (মূল কল্যাণ তহবিল)',
-                        amount: qardBoxViewHawlat ? valQardFund : valQardMainFund,
-                        loanAmount: valQardFund,
-                        type: 'qard_fund',
-                        history: [
-                          ...users.filter(u => (u.dueLoan || 0) > 0 || (u.loanAmount || 0) > 0).map((u) => ({
+                      {/* 4. ক্যাশ ও ব্যাংক (Member Wallets) */}
+                      <button
+                        type="button"
+                        onClick={() => setDrillDownModalData({
+                          title: 'ক্যাশ, ব্যাংক ও সদস্য ওয়ালেট ব্যালেন্স',
+                          amount: valCashAndBankBalance,
+                          type: 'cash_bank_fund',
+                          history: users.map((u) => ({
                             userId: u.id,
                             userObj: u,
                             name: u.name,
                             phone: u.phone,
                             memberId: u.memberId,
-                            loanAmount: u.loanAmount || 0,
-                            paidLoan: u.paidLoan || 0,
-                            dueLoan: u.dueLoan || 0,
-                            amount: u.dueLoan || 0,
-                            category: 'borrower',
-                            type: 'হাওলাত ঋণ (বকেয়া)',
-                            status: (u.dueLoan || 0) > 0 ? 'বকেয়া ঋণ রয়েছে' : 'পরিশোধিত',
-                            date: (u as any).lastLoanDate || (u.createdAt ? new Date(u.createdAt).toLocaleDateString('bn-BD') : 'চলতি')
-                          })),
-                          ...qardAllTransactions.filter(t => t.type === 'qard_donation' && (t.status === 'success' || t.status === 'approved')).map(t => {
-                            const pId = (t as any).donationPurpose || (t as any).purpose || '';
-                            const desc = (t.description || t.details || '').toLowerCase();
-                            let sId = 'general';
-                            let sTitle = 'সাধারণ করযে হাসানা ফান্ড';
-                            let sEmoji = '🤝';
-                            if (pId === 'medical' || desc.includes('চিকিৎসা') || desc.includes('ঔষধ') || desc.includes('ওষুধ') || desc.includes('রোগী') || desc.includes('medicine')) {
-                              sId = 'medical';
-                              sTitle = 'চিকিৎসা সহায়তা খাতের দান';
-                              sEmoji = '🩺';
-                            } else if (pId === 'education' || desc.includes('শিক্ষা') || desc.includes('শিক্ষার্থী') || desc.includes('ছাত্র') || desc.includes('education')) {
-                              sId = 'education';
-                              sTitle = 'দরিদ্র শিক্ষার্থীদের শিক্ষা';
-                              sEmoji = '🎓';
-                            } else if (pId === 'micro' || desc.includes('ক্ষুদ্র') || desc.includes('স্বনির্ভর') || desc.includes('ভ্যান') || desc.includes('সেলাই') || desc.includes('micro')) {
-                              sId = 'micro';
-                              sTitle = 'ক্ষুদ্র স্বনির্ভর ব্যবসা';
-                              sEmoji = '🚜';
-                            } else if (pId === 'emergency' || desc.includes('জরুরি') || desc.includes('ত্রাণ') || desc.includes('বন্যা') || desc.includes('দুর্যোগ') || desc.includes('emergency')) {
-                              sId = 'emergency';
-                              sTitle = 'জরুরি মানবিক ও ত্রাণ সহায়তা';
-                              sEmoji = '🚨';
-                            }
+                            balance: u.balance || 0,
+                            amount: u.balance || 0,
+                            type: 'মেইন অ্যাপস ব্যালেন্স',
+                            status: (u.balance || 0) > 0 ? 'জমা ব্যালেন্স' : 'শূন্য ব্যালেন্স'
+                          })).sort((a, b) => b.amount - a.amount)
+                        })}
+                        className="bg-indigo-50/80 hover:bg-indigo-100/80 border border-indigo-200 text-indigo-950 p-2 sm:p-2.5 rounded-xl flex flex-col justify-between text-left cursor-pointer transition active:scale-98 min-h-[62px] sm:min-h-[70px]"
+                      >
+                        <span className="text-[9px] sm:text-[11px] font-bold text-indigo-900 truncate w-full">
+                          ৪. ক্যাশ ও ব্যাংক
+                        </span>
+                        <span className="text-[11px] sm:text-base font-black font-mono tabular-nums text-indigo-950 truncate w-full">
+                          {fmt(valCashAndBankBalance)}
+                        </span>
+                        <span className="text-[7.5px] sm:text-[9.5px] font-semibold text-indigo-700 truncate w-full">
+                          মেম্বার ওয়ালেট
+                        </span>
+                      </button>
+
+                      {/* 5. আয় ও লাভ */}
+                      <button
+                        type="button"
+                        onClick={() => setDrillDownModalData({
+                          title: 'কোম্পানির আয় ও অর্জিত লাভ',
+                          amount: combinedIncomeVal,
+                          type: 'income_fund',
+                          history: transactions.filter(t => (t.status === 'success' || t.status === 'approved' || (t as any).isApproved) && (
+                            Number((t as any).adminProfit || (t as any).companyProfit || (t as any).profitAmount || 0) > 0 ||
+                            Number(t.charge || t.fee || 0) > 0 ||
+                            t.type === 'deposit' || (t.type as any) === 'add_money' || (t.type as any) === 'fee' || (t.type as any) === 'fee_payment'
+                          )).map((t) => {
+                            const profit = Number((t as any).adminProfit || (t as any).companyProfit || (t as any).profitAmount || 0);
+                            const fee = Number(t.charge || t.fee || (t.type === 'fee' || (t.type as any) === 'fee_payment' ? t.amount : 0) || 0);
+                            const effectiveAmt = profit > 0 ? profit : fee;
                             return {
-                              userId: t.userId,
-                              name: t.senderName || t.userName || 'দাতা সদস্য',
-                              phone: t.senderPhone || t.userPhone || t.mobileNumber || t.accountNumber || '—',
-                              memberId: t.memberId || t.trxId,
-                              amount: t.amount || 0,
-                              category: 'donor',
-                              sectorId: sId,
-                              sectorTitle: sTitle,
-                              sectorEmoji: sEmoji,
-                              type: `🎁 ${sEmoji} ${sTitle}`,
-                              status: 'তহবিলে জমা (+)',
-                              date: t.date || (t.createdAt ? new Date(t.createdAt).toLocaleDateString('bn-BD') : 'আজ')
+                              name: (t as any).profitNote || t.userName || t.description || 'সার্ভিস ফি / লাভ',
+                              phone: t.userPhone || (t as any).phone || 'সিস্টেম আয়',
+                              memberId: t.trxId || (t as any).transactionId || t.type?.toUpperCase() || 'PROFIT',
+                              date: t.date || (t.createdAt ? new Date(t.createdAt).toLocaleDateString('bn-BD') : 'আজ'),
+                              amount: effectiveAmt,
+                              status: profit > 0 ? 'অর্জিত লাভ' : 'সার্ভিস ফি',
+                              type: t.typeLabel || t.type || 'Income'
                             };
-                          }),
-                          ...qardAllTransactions.filter(t => t.type === 'qard_loan_repayment' && t.status === 'success').map(t => ({
-                            userId: t.userId,
-                            name: t.senderName || t.userName || 'ঋণ গ্রহীতা',
-                            phone: t.senderPhone || t.userPhone || t.mobileNumber || '—',
-                            memberId: t.memberId || t.trxId,
+                          }).filter(item => item.amount > 0).sort((a, b) => b.amount - a.amount)
+                        })}
+                        className="bg-emerald-50/90 hover:bg-emerald-100/90 border border-emerald-200 text-emerald-950 p-2 sm:p-2.5 rounded-xl flex flex-col justify-between text-left cursor-pointer transition active:scale-98 min-h-[62px] sm:min-h-[70px]"
+                      >
+                        <span className="text-[9px] sm:text-[11px] font-bold text-emerald-900 truncate w-full">
+                          ৫. মোট আয় / লাভ
+                        </span>
+                        <span className="text-[11px] sm:text-base font-black font-mono tabular-nums text-emerald-950 truncate w-full">
+                          {fmt(combinedIncomeVal)}
+                        </span>
+                        <span className="text-[7.5px] sm:text-[9.5px] font-semibold text-emerald-700 truncate w-full">
+                          অর্জিত আয়
+                        </span>
+                      </button>
+
+                      {/* 6. ব্যয় ও লস */}
+                      <button
+                        type="button"
+                        onClick={() => setDrillDownModalData({
+                          title: 'কোম্পানির মোট ব্যয় ও খরচ',
+                          amount: combinedExpenseVal,
+                          type: 'expense_fund',
+                          history: transactions.filter(t => t.type === 'expense' as any || t.type === 'withdraw' || t.type === 'payout' as any).map((t) => ({
+                            name: t.description || t.userName || 'পরিচালনা ব্যয়',
+                            phone: t.userPhone || 'সিস্টেম ব্যয়',
+                            memberId: 'EXPENSE',
+                            date: t.date || (t.createdAt ? new Date(t.createdAt).toLocaleDateString('bn-BD') : 'আজ'),
                             amount: t.amount || 0,
-                            category: 'repayment',
-                            type: '🔄 ঋণ ফেরত/পরিশোধ (+)',
-                            status: 'ফান্ডে ফেরত (+)',
-                            date: t.date || (t.createdAt ? new Date(t.createdAt).toLocaleDateString('bn-BD') : 'আজ')
-                          }))
-                        ]
-                      });
-                    }}
-                    className="bg-amber-50/90 border border-amber-200 p-2 sm:p-2.5 rounded-xl sm:rounded-2xl text-slate-800 flex flex-col justify-between shadow-2xs cursor-pointer hover:bg-amber-100/90 transition active:scale-98 min-h-[56px] sm:min-h-[68px]"
-                    title="টিপ দিয়ে মূল তহবিল ও হাওলাত ঋণ দেখুন"
-                  >
-                    <div className="flex justify-between items-center text-[9px] sm:text-[11px] font-bold text-amber-900">
-                      <span className="truncate">{qardBoxViewHawlat ? '5. কর্জে (হাওলাত)' : '5. কর্জে হাসানা'}</span>
-                      <TrendingUp className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-amber-700 shrink-0" />
+                            status: 'পরিশোধিত ব্যয়',
+                            type: 'Expense'
+                          })).sort((a, b) => b.amount - a.amount)
+                        })}
+                        className="bg-rose-50/90 hover:bg-rose-100/90 border border-rose-200 text-rose-950 p-2 sm:p-2.5 rounded-xl flex flex-col justify-between text-left cursor-pointer transition active:scale-98 min-h-[62px] sm:min-h-[70px]"
+                      >
+                        <span className="text-[9px] sm:text-[11px] font-bold text-rose-900 truncate w-full">
+                          ৬. ব্যয় ও লস
+                        </span>
+                        <span className="text-[11px] sm:text-base font-black font-mono tabular-nums text-rose-950 truncate w-full">
+                          {fmt(combinedExpenseVal)}
+                        </span>
+                        <span className="text-[7.5px] sm:text-[9.5px] font-semibold text-rose-700 truncate w-full font-mono tabular-nums">
+                          লস: {fmt(auditGrand.loss)}
+                        </span>
+                      </button>
+
+                      {/* 7. জরিমানা ও রিফান্ড */}
+                      <button
+                        type="button"
+                        onClick={() => setDrillDownModalData({
+                          title: 'জরিমানা, পেনাল্টি ও ক্যাশব্যাক খতিয়ান',
+                          amount: valFineFund,
+                          type: 'fine_fund',
+                          history: fineHistoryItems
+                        })}
+                        className="bg-white hover:bg-rose-50/50 border border-slate-200 text-slate-900 p-2 sm:p-2.5 rounded-xl flex flex-col justify-between text-left cursor-pointer transition active:scale-98 min-h-[62px] sm:min-h-[70px]"
+                      >
+                        <span className="text-[9px] sm:text-[11px] font-bold text-slate-700 truncate w-full">
+                          ৭. জরিমানা
+                        </span>
+                        <span className="text-[11px] sm:text-base font-black font-mono tabular-nums text-rose-800 truncate w-full">
+                          {fmt(valFineFund)}
+                        </span>
+                        <span className="text-[7.5px] sm:text-[9.5px] font-semibold text-slate-500 truncate w-full font-mono tabular-nums">
+                          রিফান্ড: {fmt(valMobileCashbackFund)}
+                        </span>
+                      </button>
+
+                      {/* 8. নেট মূলধন ও দায় */}
+                      <button
+                        type="button"
+                        onClick={() => setDrillDownModalData({
+                          title: 'নেট মূলধন ও দায়-পাওনা হিসাব',
+                          amount: valNetAsset,
+                          type: 'net_asset_fund',
+                          history: [
+                            { name: '১. মাস্টার ব্যালেন্স মোট ফান্ড', phone: 'কোম্পানি সম্পদ', memberId: 'ASSET-1', amount: effectiveMaster, type: 'Credit Asset', status: 'সম্পদ' },
+                            { name: '২. সদস্য ওয়ালেট ব্যালেন্স দায়', phone: `মোট ${users.length} জন`, memberId: 'LIAB-1', amount: -totalMemberBalance, type: 'Debit Liability', status: 'দায়' },
+                            { name: '৩. সমবায় সমিতি সঞ্চয় আমানত', phone: 'সমিতি আমানত', memberId: 'LIAB-2', amount: -valSamityFund, type: 'Debit Liability', status: 'দায়' },
+                            { name: '৪. মোট পরিচালনা ব্যয় ও বোনাস', phone: 'পরিচালনা খরচ', memberId: 'LIAB-3', amount: -totalExpenses, type: 'Debit Liability', status: 'ব্যয়' }
+                          ]
+                        })}
+                        className="bg-slate-900 hover:bg-slate-800 border border-slate-800 text-white p-2 sm:p-2.5 rounded-xl flex flex-col justify-between text-left cursor-pointer transition active:scale-98 min-h-[62px] sm:min-h-[70px]"
+                      >
+                        <span className="text-[9px] sm:text-[11px] font-bold text-emerald-300 truncate w-full">
+                          ৮. নেট মূলধন
+                        </span>
+                        <span className="text-[11px] sm:text-base font-black font-mono tabular-nums text-emerald-400 truncate w-full">
+                          {fmt(valNetAsset)}
+                        </span>
+                        <span className="text-[7.5px] sm:text-[9.5px] font-semibold text-amber-300 truncate w-full font-mono tabular-nums">
+                          দায়: {fmt(valLiabilities)}
+                        </span>
+                      </button>
                     </div>
-                    <div className={`text-xs sm:text-lg font-black tracking-tighter sm:tracking-tight font-mono ${qardBoxViewHawlat ? 'text-rose-900' : 'text-emerald-900'}`}>
-                      ৳ {(qardBoxViewHawlat ? valQardFund : valQardMainFund).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}
+
+                    {/* Subtle Divider + PART 2: 8 Non-Duplicate Service Audit Cards (4x2 Grid) */}
+                    <div className="pt-2 border-t border-slate-100">
+                      <div className="grid grid-cols-4 gap-1.5 sm:gap-2">
+                        {serviceAuditCards.map((card, i) => (
+                          <button
+                            key={card.key}
+                            type="button"
+                            onClick={() => props.openSectionAuditModal?.(card.key, 'ledger')}
+                            className={`${card.tone} border p-1.5 sm:p-2 rounded-xl flex flex-col justify-between text-left cursor-pointer transition active:scale-98 min-h-[54px] sm:min-h-[60px]`}
+                          >
+                            <span className="text-[8.5px] sm:text-[10.5px] font-extrabold truncate w-full">
+                              {i + 9}. {card.title}
+                            </span>
+                            <div className="mt-1 space-y-0.5 w-full">
+                              <div className="flex items-center justify-between text-[7.5px] sm:text-[9.5px] font-bold leading-tight">
+                                <span className="text-emerald-800">লাভ:</span>
+                                <span className="font-mono font-black tabular-nums text-emerald-950 truncate">
+                                  {fmt(card.profit)}
+                                </span>
+                              </div>
+                              <div className="flex items-center justify-between text-[7.5px] sm:text-[9.5px] font-bold leading-tight">
+                                <span className="text-amber-800">খরচ:</span>
+                                <span className="font-mono font-black tabular-nums text-slate-900 truncate">
+                                  {fmt(card.expense + card.loss)}
+                                </span>
+                              </div>
+                            </div>
+                          </button>
+                        ))}
+                      </div>
                     </div>
                   </div>
-
-                  {/* Row 2, Box 6: Cash & Bank Balance */}
-                  <div 
-                    onClick={() => setDrillDownModalData({
-                      title: '6. ক্যাশ, ব্যাংক ও অ্যাপস একাউন্ট ব্যালেন্স (কার একাউন্টে কত আছে)',
-                      amount: valCashAndBankBalance,
-                      type: 'cash_bank_fund',
-                      history: users.map((u, idx) => ({
-                        userId: u.id,
-                        userObj: u,
-                        name: u.name,
-                        phone: u.phone,
-                        memberId: u.memberId,
-                        balance: u.balance || 0,
-                        amount: u.balance || 0,
-                        type: 'মেইন অ্যাপস ব্যালেন্স',
-                        status: (u.balance || 0) > 0 ? 'জমা ব্যালেন্স' : 'শূন্য ব্যালেন্স'
-                      })).sort((a, b) => b.amount - a.amount)
-                    })}
-                    className="bg-indigo-50/90 border border-indigo-200 p-2 sm:p-2.5 rounded-xl sm:rounded-2xl text-slate-800 flex flex-col justify-between shadow-2xs cursor-pointer hover:bg-indigo-100/90 transition active:scale-98 min-h-[56px] sm:min-h-[68px]"
-                  >
-                    <div className="flex justify-between items-center text-[9px] sm:text-[11px] font-bold text-indigo-900">
-                      <span className="truncate">6. ক্যাশ ও ব্যাংক</span>
-                      <CreditCard className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-indigo-700 shrink-0" />
-                    </div>
-                    <div className="text-xs sm:text-lg font-black text-indigo-950 tracking-tighter sm:tracking-tight font-mono">
-                      ৳ {valCashAndBankBalance.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}
-                    </div>
-                  </div>
-
-                  {/* Row 2, Box 7: Income */}
-                  <div 
-                    onClick={() => setDrillDownModalData({
-                      title: '7. কোম্পানির আয় ও অর্জিত লাভ (Income & Profit Ledger)',
-                      amount: valIncome,
-                      type: 'income_fund',
-                      history: transactions.filter(t => (t.status === 'success' || t.status === 'approved' || (t as any).isApproved) && (
-                        Number((t as any).adminProfit || (t as any).companyProfit || (t as any).profitAmount || 0) > 0 ||
-                        Number(t.charge || t.fee || 0) > 0 ||
-                        t.type === 'deposit' || (t.type as any) === 'add_money' || (t.type as any) === 'fee' || (t.type as any) === 'fee_payment'
-                      )).map((t, idx) => {
-                        const profit = Number((t as any).adminProfit || (t as any).companyProfit || (t as any).profitAmount || 0);
-                        const fee = Number(t.charge || t.fee || (t.type === 'fee' || (t.type as any) === 'fee_payment' ? t.amount : 0) || 0);
-                        const effectiveAmt = profit > 0 ? profit : fee;
-                        return {
-                          name: (t as any).profitNote || t.userName || t.description || 'সার্ভিস ফি / ট্রানজেকশন লাভ',
-                          phone: t.userPhone || (t as any).phone || 'সিস্টেম আয়',
-                          memberId: t.trxId || (t as any).transactionId || t.type?.toUpperCase() || 'PROFIT',
-                          date: t.date || (t.createdAt ? new Date(t.createdAt).toLocaleDateString('bn-BD') : 'আজ'),
-                          amount: effectiveAmt,
-                          status: profit > 0 ? 'অর্জিত লাভ (Admin Profit)' : 'সার্ভিস ফি / আয়',
-                          type: t.typeLabel || t.type || 'Income'
-                        };
-                      }).filter(item => item.amount > 0).sort((a, b) => b.amount - a.amount)
-                    })}
-                    className="bg-emerald-100/80 border border-emerald-300 p-2 sm:p-2.5 rounded-xl sm:rounded-2xl text-slate-800 flex flex-col justify-between shadow-2xs cursor-pointer hover:bg-emerald-200/80 transition active:scale-98 min-h-[56px] sm:min-h-[68px]"
-                  >
-                    <div className="flex justify-between items-center text-[9px] sm:text-[11px] font-bold text-emerald-950">
-                      <span className="truncate">7. আয় (Income)</span>
-                      <span className="text-[11px] sm:text-sm shrink-0">💰</span>
-                    </div>
-                    <div className="text-xs sm:text-lg font-black text-emerald-950 tracking-tighter sm:tracking-tight font-mono">
-                      ৳ {valIncome.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}
-                    </div>
-                  </div>
-
-                  {/* Row 2, Box 8: Expense */}
-                  <div 
-                    onClick={() => setDrillDownModalData({
-                      title: '8. কোম্পানির ব্যয় (Expense Ledger)',
-                      amount: valExpense,
-                      type: 'expense_fund',
-                      history: transactions.filter(t => t.type === 'expense' as any || t.type === 'withdraw' || t.type === 'payout' as any).map((t, idx) => ({
-                        name: t.description || t.userName || 'অফিস স্যালারি ও পরিচালনা ব্যয়',
-                        phone: t.userPhone || 'সিস্টেম ব্যয়',
-                        memberId: 'EXPENSE',
-                        date: t.date || (t.createdAt ? new Date(t.createdAt).toLocaleDateString('bn-BD') : 'আজ'),
-                        amount: t.amount || 0,
-                        status: 'পরিশোধিত ব্যয়',
-                        type: 'Expense'
-                      })).sort((a, b) => b.amount - a.amount)
-                    })}
-                    className="bg-rose-50/90 border border-rose-200 p-2 sm:p-2.5 rounded-xl sm:rounded-2xl text-slate-800 flex flex-col justify-between shadow-2xs cursor-pointer hover:bg-rose-100/90 transition active:scale-98 min-h-[56px] sm:min-h-[68px]"
-                  >
-                    <div className="flex justify-between items-center text-[9px] sm:text-[11px] font-bold text-rose-900">
-                      <span className="truncate">8. ব্যয় (Expense)</span>
-                      <span className="text-[11px] sm:text-sm shrink-0">📉</span>
-                    </div>
-                    <div className="text-xs sm:text-lg font-black text-rose-950 tracking-tighter sm:tracking-tight font-mono">
-                      ৳ {valExpense.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}
-                    </div>
-                  </div>
-
-                  {/* Row 3, Box 9: Fine & Penalty Fund */}
-                  <div 
-                    onClick={() => setDrillDownModalData({
-                      title: '9. জরিমানা ও পেনাল্টি ফান্ড খতিয়ান (কার থেকে কেন কত টাকা কাটা হলো)',
-                      amount: valFineFund,
-                      type: 'fine_fund',
-                      history: fineHistoryItems
-                    })}
-                    className="bg-rose-50/90 border border-rose-200 p-2 sm:p-2.5 rounded-xl sm:rounded-2xl text-slate-800 flex flex-col justify-between shadow-2xs cursor-pointer hover:bg-rose-100/90 transition active:scale-98 min-h-[56px] sm:min-h-[68px]"
-                  >
-                    <div className="flex justify-between items-center text-[9px] sm:text-[11px] font-bold text-rose-900">
-                      <span className="truncate">9. জরিমানা ফান্ড</span>
-                      <ShieldAlert className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-rose-700 shrink-0" />
-                    </div>
-                    <div className="text-xs sm:text-lg font-black text-rose-950 tracking-tighter sm:tracking-tight font-mono">
-                      ৳ {valFineFund.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}
-                    </div>
-                  </div>
-
-                  {/* Row 3, Box 10: Net Asset / Surplus */}
-                  <div 
-                    onClick={() => setDrillDownModalData({
-                      title: '10. নেট উদ্বৃত্ত / মূলধন (Net Asset Calculation)',
-                      amount: valNetAsset,
-                      type: 'net_asset_fund',
-                      history: [
-                        { name: '1. মাস্টার ফান্ড মোট গচ্ছিত অর্থ', phone: 'কোম্পানি ফান্ড', memberId: 'ASSET-1', amount: valMasterFund, type: 'Credit Asset', status: 'Asset' },
-                        { name: '2. বিয়োগ: সকল মেম্বার ওয়ালেট ব্যালেন্স পাওনা', phone: 'সদস্যদের মেইন ব্যালেন্স', memberId: 'LIAB-1', amount: -totalMemberBalance, type: 'Debit Liability', status: 'Liability' },
-                        { name: '3. বিয়োগ: মেম্বার সঞ্চয় ও ডিপিএস আমানত', phone: 'সমিতি আমানত', memberId: 'LIAB-2', amount: -valSamityFund, type: 'Debit Liability', status: 'Liability' },
-                        { name: '4. বিয়োগ: কোম্পানির মোট ব্যয় ও বোনাস', phone: 'পরিচালনা খরচ', memberId: 'LIAB-3', amount: -totalExpenses, type: 'Debit Liability', status: 'Liability' },
-                      ]
-                    })}
-                    className="bg-slate-900 text-white p-2 sm:p-2.5 rounded-xl sm:rounded-2xl shadow-2xs flex flex-col justify-between cursor-pointer hover:bg-slate-800 transition active:scale-98 min-h-[56px] sm:min-h-[68px]"
-                  >
-                    <div className="flex justify-between items-center text-[9px] sm:text-[11px] font-bold text-emerald-400">
-                      <span className="truncate">10. নেট মূলধন</span>
-                      <PieChart className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-emerald-400 shrink-0" />
-                    </div>
-                    <div className="text-xs sm:text-lg font-black text-emerald-400 tracking-tighter sm:tracking-tight font-mono">
-                      ৳ {valNetAsset.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}
-                    </div>
-                  </div>
-
-                  {/* Row 3, Box 11: Liabilities & Receivables */}
-                  <div 
-                    onClick={() => setDrillDownModalData({
-                      title: '11. দায় ও পাওনা (সদস্য ও কোম্পানি দেনা-পাওনা)',
-                      amount: valLiabilities,
-                      type: 'liabilities_fund',
-                      history: [
-                        { name: '1. সদস্য মেইন ওয়ালেট ব্যালেন্স পাওনা', phone: `মোট ${users.length} জন সদস্য`, memberId: 'WALLET-LIAB', amount: totalMemberBalance, type: 'সদস্য পাওনা', status: 'নির্ধারিত দায়' },
-                        { name: '2. সদস্য সঞ্চয় ও DPS আমানত পাওনা', phone: 'সমবায় আমানত', memberId: 'SAVINGS-LIAB', amount: valSamityFund, type: 'সদস্য পাওনা', status: 'নির্ধারিত দায়' },
-                        { name: '3. ক্যাশব্যাক ও পরিচালনা খরচ দায়', phone: 'বোনাস ফান্ড', memberId: 'EXP-LIAB', amount: totalExpenses, type: 'কোম্পানি দায়', status: 'নির্ধারিত দায়' }
-                      ]
-                    })}
-                    className="bg-amber-100/90 border border-amber-300 p-2 sm:p-2.5 rounded-xl sm:rounded-2xl text-slate-800 flex flex-col justify-between shadow-2xs cursor-pointer hover:bg-amber-200/90 transition active:scale-98 min-h-[56px] sm:min-h-[68px]"
-                  >
-                    <div className="flex justify-between items-center text-[9px] sm:text-[11px] font-bold text-amber-950">
-                      <span className="truncate">11. দায় ও পাওনা</span>
-                      <Scale className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-amber-800 shrink-0" />
-                    </div>
-                    <div className="text-xs sm:text-lg font-black text-amber-950 tracking-tighter sm:tracking-tight font-mono">
-                      ৳ {valLiabilities.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}
-                    </div>
-                  </div>
-
-                  {/* Row 3, Box 12: Reports, Audit & Business Modules */}
-                  <div 
-                    onClick={() => setShowSection12ReportModal(true)}
-                    className="bg-gradient-to-br from-teal-700 via-emerald-800 to-slate-900 text-white p-2 sm:p-2.5 rounded-xl sm:rounded-2xl shadow-md flex flex-col justify-between cursor-pointer hover:brightness-110 transition active:scale-98 border sm:border-2 border-amber-400 min-h-[56px] sm:min-h-[68px]"
-                  >
-                    <div className="flex justify-between items-center text-[9px] sm:text-[11px] font-extrabold text-amber-300">
-                      <span className="truncate">12. রিপোর্ট/লেজার</span>
-                      <FileText className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-amber-300 shrink-0 animate-bounce" />
-                    </div>
-                    <div className="text-[11px] sm:text-lg font-black text-white tracking-tighter sm:tracking-tight truncate font-mono">
-                      12টি লেজার
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              {/* ✨ ALTERNATIVE 3 x 4 = 12 SECTION AUDIT & SEPARATE EXPENSE CONTROL MATRIX (Matching Green Box Style!) */}
-              <AdminDashboardSectionAuditMatrix
-                sectionAuditEngine={props.sectionAuditEngine}
-                openSectionAuditModal={props.openSectionAuditModal}
-                setAdminTab={setAdminTab}
-                setViewingGrid={setViewingGrid}
-              />
+                );
+              })()}
 
               {/* 4. Grid Header (Green Circle Bottom) */}
               <div className="flex justify-between items-center pr-1 mt-1 text-left">
@@ -1634,22 +1302,22 @@ export function AdminDashboardOverview(props: any) {
                     >
                       📊 অডিট
                     </button>
-                    <div className="w-11 h-11 sm:w-12 sm:h-12 bg-gradient-to-br from-indigo-500 to-violet-600 rounded-2xl flex items-center justify-center text-white shadow-md shadow-indigo-100 group-hover:scale-105 transition-transform shrink-0 relative overflow-hidden">
+                    <div className="w-11 h-11 sm:w-12 sm:h-12 bg-gradient-to-br from-emerald-500 to-teal-600 rounded-2xl flex items-center justify-center text-white shadow-md shadow-emerald-100 group-hover:scale-105 transition-transform shrink-0 relative overflow-hidden">
                       {appConfig?.sectionIcons?.about ? (
-                        <img src={appConfig.sectionIcons.about} alt="About" className="w-full h-full object-cover rounded-2xl" referrerPolicy="no-referrer" />
+                        <img src={appConfig.sectionIcons.about} alt="Notices" className="w-full h-full object-cover rounded-2xl" referrerPolicy="no-referrer" />
                       ) : (
-                        <BookOpen className="w-5 h-5 sm:w-6 sm:h-6 text-white" />
+                        <Bell className="w-5 h-5 sm:w-6 sm:h-6 text-white" />
                       )}
                     </div>
                     <div className="space-y-1 w-full text-center mt-2 font-sans">
-                      <span className="text-[8px] sm:text-[9.5px] font-black text-indigo-700 bg-indigo-50 border border-indigo-100 px-1.5 py-0.5 rounded-md inline-block leading-none truncate max-w-full">
-                        পরিচিতি ও গাইড
+                      <span className="text-[8px] sm:text-[9.5px] font-black text-emerald-700 bg-emerald-50 border border-emerald-100 px-1.5 py-0.5 rounded-md inline-block leading-none truncate max-w-full">
+                        কোম্পানি লক্ষ্য
                       </span>
                       <h4 className="text-xs sm:text-sm font-black text-slate-800 leading-tight block tracking-tight text-center truncate">
-                        {appConfig?.globalTexts?.cardAboutTitle || 'BNB আমাদের লক্ষ্য'}
+                        BNB লক্ষ্যমাত্রা
                       </h4>
                       <p className="text-[8px] sm:text-[9.5px] text-slate-400 font-extrabold leading-none truncate">
-                        কোম্পানি প্রোফাইল এডিট
+                        কোম্পানি গাইড ও লক্ষ্য
                       </p>
                     </div>
                   </div>
@@ -2100,7 +1768,7 @@ export function AdminDashboardOverview(props: any) {
                   { key: 'auto_recharge', titleKey: 'cardAutoRechargeTitle', labelBng: 'BNB অটো রিচার্জ', labelEng: 'BNB Auto Recharge' },
                   { key: 'bill_pay', titleKey: 'cardBillPayTitle', labelBng: 'BNB বিল পে', labelEng: 'BNB Bill Pay' },
                   { key: 'agent', titleKey: 'cardAgentTitle', labelBng: 'BNB এজেন্ট', labelEng: 'BNB Agent' },
-                  { key: 'about', titleKey: 'cardAboutTitle', labelBng: 'BNB আমাদের লক্ষ্য', labelEng: 'BNB Target & Mission' },
+                  { key: 'about', titleKey: 'cardAboutTitle', labelBng: 'BNB লক্ষ্যমাত্রা', labelEng: 'BNB Target & Mission' },
                 ].map((sect) => {
                   const customIcon = appConfig?.sectionIcons?.[sect.key];
                   const currentTitle = appConfig?.globalTexts?.[sect.titleKey] || sect.labelBng;

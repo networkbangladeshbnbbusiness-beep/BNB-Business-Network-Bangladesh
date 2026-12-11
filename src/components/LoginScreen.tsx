@@ -3,14 +3,23 @@ import { db } from '../lib/firebase';
 import { doc, getDoc, setDoc, updateDoc, getDocs, collection, query, where, addDoc, limit } from 'firebase/firestore';
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import { User, AppConfig, getEffectiveBalance } from '../types';
-import { ShieldCheck, UserPlus, LogIn, Mail, KeyRound, Globe, Lock, ArrowRight, AlertTriangle, CheckCircle2, User as UserIcon, Sparkles, Moon, Sun, ArrowLeft, Eye, EyeOff } from 'lucide-react';
+import { ShieldCheck, UserPlus, LogIn, Mail, KeyRound, Globe, Lock, ArrowRight, AlertTriangle, CheckCircle2, User as UserIcon, Sparkles, Moon, Sun, ArrowLeft, Eye, EyeOff, MapPin } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { BNBLogo } from './BNBLogo';
 import { normalizeMemberId, normalizePhoneNumber, saveUserToLocalBackup, convertBengaliToEnglishDigits, getNextSequentialMemberId, getClientDeviceId, getDeviceFingerprint, findUserInFirestoreByPhone, hashPinClientAsync } from '../lib/memberUtils';
 import ForgotPasswordModal from './ForgotPasswordModal';
 import { sendEmailOtpDirect, verifyEmailOtpUniversal } from '../lib/emailOtpService';
 import { apiUrl } from '../config/api';
-import { isStandaloneAdminRoute } from '../lib/adminRoute';
+import { captureMandatoryLoginGps, MandatoryGpsError } from '../lib/deviceSecurity';
+import { getStoredLanguage, setStoredLanguage } from '../lib/i18n';
+import {
+  isOfficialAdminEmail,
+  isOfficialAdminUser,
+  setStoredAdminToken,
+  clearStoredAdminToken,
+  registerServerAdminSession,
+  setupServerAdminPin
+} from '../lib/adminAccessControl';
 
 interface LoginScreenProps {
   authUid?: string;
@@ -21,6 +30,7 @@ interface LoginScreenProps {
   onLanguageChange?: (lang: 'bn' | 'en') => void;
   darkMode?: boolean;
   onThemeToggle?: () => void;
+  sessionInvalidatedNotice?: string;
 }
 
 export default function LoginScreen({
@@ -31,14 +41,33 @@ export default function LoginScreen({
   appLanguage = 'bn',
   onLanguageChange,
   darkMode = false,
-  onThemeToggle
+  onThemeToggle,
+  sessionInvalidatedNotice = ''
 }: LoginScreenProps) {
   const [isRegistering, setIsRegistering] = useState(initialRegistering);
-  const [step, setStep] = useState<'info' | 'verify-otp' | 'register-details'>('info');
+  const [step, setStep] = useState<'info' | 'verify-otp' | 'member-pin' | 'member-two-step' | 'admin-pin' | 'register-details'>('info');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [successMessage, setSuccessMessage] = useState('');
   const [existingAccountConflict, setExistingAccountConflict] = useState<'email' | 'phone' | null>(null);
+
+  // Member 2-Factor (Gmail OTP -> 4-digit PIN -> Mandatory GPS -> Optional 6-digit Two-Step) states
+  const [memberPendingUser, setMemberPendingUser] = useState<User | null>(null);
+  const [memberOtpToken, setMemberOtpToken] = useState('');
+  const [memberPinInput, setMemberPinInput] = useState('');
+  const [showMemberPin, setShowMemberPin] = useState(false);
+  const [twoStepInput, setTwoStepInput] = useState('');
+  const [showTwoStepCode, setShowTwoStepCode] = useState(false);
+  const pendingMemberTwoStepRef = useRef<{ pin: string; telemetry: Awaited<ReturnType<typeof captureMandatoryLoginGps>> } | null>(null);
+  const [regVerifiedOtpToken, setRegVerifiedOtpToken] = useState('');
+
+  // Main Admin 2-Factor (Gmail OTP -> 4-digit PIN) transient in-memory states
+  const [adminPendingUser, setAdminPendingUser] = useState<User | null>(null);
+  const [adminOtpToken, setAdminOtpToken] = useState('');
+  const [adminHasPinSet, setAdminHasPinSet] = useState(true);
+  const [adminPinInput, setAdminPinInput] = useState('');
+  const [adminPinConfirmInput, setAdminPinConfirmInput] = useState('');
+  const [showAdminPin, setShowAdminPin] = useState(false);
 
   // Form states
   const [email, setEmail] = useState(() => {
@@ -83,11 +112,7 @@ export default function LoginScreen({
   // Synchronized Language & Theme states (works both controlled via props and standalone)
   const [currentLang, setCurrentLang] = useState<'bn' | 'en'>(() => {
     if (appLanguage === 'en' || appLanguage === 'bn') return appLanguage;
-    if (typeof window !== 'undefined') {
-      const saved = localStorage.getItem('amb_lang');
-      if (saved === 'en' || saved === 'bn') return saved;
-    }
-    return 'bn';
+    return getStoredLanguage();
   });
 
   const [isDark, setIsDark] = useState<boolean>(() => {
@@ -162,11 +187,7 @@ export default function LoginScreen({
     setCurrentLang(nextLang);
     setError('');
     setExistingAccountConflict(null);
-    if (typeof window !== 'undefined') {
-      try {
-        localStorage.setItem('amb_lang', nextLang);
-      } catch (e) {}
-    }
+    setStoredLanguage(nextLang);
     if (onLanguageChange) {
       onLanguageChange(nextLang);
     }
@@ -522,28 +543,45 @@ export default function LoginScreen({
     }
   };
 
-  // Execute actual login with unique activeSessionToken for single-device session control (Instant 0ms UI switch)
-  const executeLogin = (userToLogin: User) => {
-    const newSessionToken = 'sess_' + Date.now() + '_' + Math.random().toString(36).substring(2, 9);
+  // Execute actual login with authoritative Single Active Session Token
+  const executeLogin = (userToLogin: User, serverSessionToken?: string, skipRecordLogin: boolean = false) => {
+    const newSessionToken =
+      serverSessionToken ||
+      userToLogin.activeSessionToken ||
+      ('sess_' + Date.now() + '_' + Math.random().toString(36).substring(2, 9));
     const deviceId = getClientDeviceId();
     
+    const isOfficialAdmin = isOfficialAdminUser(userToLogin);
+    const normalizedRole = isOfficialAdmin
+      ? 'admin'
+      : (userToLogin.role === 'agent' ? 'agent' : 'user');
+
     const userWithToken: User = {
       ...userToLogin,
+      role: normalizedRole,
       activeSessionToken: newSessionToken,
-      activeSessionDeviceId: deviceId
+      activeSessionDeviceId: deviceId,
+      activeSessionCount: 1,
+      isLoggedIn: true
     };
 
     // 1. Synchronously persist session keys to guarantee 100% immediate state persistence
     if (typeof window !== 'undefined') {
       try {
+        if (!isOfficialAdmin) {
+          clearStoredAdminToken();
+          localStorage.removeItem('amb_admin_mode');
+          localStorage.removeItem('amb_standalone_admin_user');
+          sessionStorage.removeItem('amb_admin_active_view');
+        }
         localStorage.setItem('amb_user_uid', userWithToken.uid);
         localStorage.setItem('amb_user_phone', userWithToken.phone || '');
         localStorage.setItem('amb_user_name', userWithToken.name || 'সদস্য');
-        localStorage.setItem('amb_user_role', isStandaloneAdminRoute() ? (userWithToken.role || 'user') : 'user');
+        localStorage.setItem('amb_user_role', normalizedRole);
         localStorage.setItem('bnb_user_member_id', userWithToken.memberId || 'BNB00000000');
         localStorage.setItem('amb_active_session_token', newSessionToken);
         localStorage.setItem('amb_last_user', JSON.stringify(userWithToken));
-        sessionStorage.removeItem('amb_session_unlocked');
+        sessionStorage.setItem('amb_session_unlocked', 'true');
 
         // Clear transient OTP storage
         sessionStorage.removeItem('bnb_pending_otp_code');
@@ -559,28 +597,34 @@ export default function LoginScreen({
 
     // 2. Set explicit success feedback
     setSuccessMessage(
-      isBn
-        ? '✅ ওটিপি যাচাই সফল হয়েছে! অনুগ্রহ করে আপনার 4 ডিজিট পিন দিন...'
-        : '✅ OTP verification successful! Please enter your 4-digit PIN...'
+      isOfficialAdmin
+        ? (isBn
+            ? '✅ অফিসিয়াল এডমিন লগইন ও GPS যাচাই সফল! এডমিন প্যানেল খোলা হচ্ছে...'
+            : '✅ Official Admin login & GPS verified! Opening Admin Panel...')
+        : (isBn
+            ? '✅ ওটিপি, ৪ সংখ্যার পিন ও GPS যাচাই সফল! আপনার অ্যাকাউন্ট খোলা হচ্ছে...'
+            : '✅ OTP, 4-digit PIN & GPS verified! Opening your account...')
     );
     setError('');
     setExistingAccountConflict(null);
 
-    // 3. Immediately invoke onLoginSuccess to switch screen to user dashboard (NEVER blocked by network)
+    // 3. Immediately invoke onLoginSuccess to switch screen to user dashboard or official admin panel
     onLoginSuccess(userWithToken);
 
-    // 4. Background non-blocking session recording via Admin SDK server route
-    try {
-      fetch(apiUrl('/api/auth/record-login'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          uid: userWithToken.uid,
-          activeSessionToken: newSessionToken,
-          deviceId: deviceId
-        })
-      }).catch(() => {});
-    } catch (e) {}
+    // 4. Fallback background recording ONLY when not already recorded by complete-member-login / register / admin session
+    if (!serverSessionToken && !skipRecordLogin) {
+      try {
+        fetch(apiUrl('/api/auth/record-login'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            uid: userWithToken.uid,
+            activeSessionToken: newSessionToken,
+            deviceId: deviceId
+          })
+        }).catch(() => {});
+      } catch (e) {}
+    }
   };
 
   // Verify OTP strictly via Server (/api/verify-otp) for both Login and Signup
@@ -625,35 +669,47 @@ export default function LoginScreen({
         return;
       }
 
-      // Authoritative OTP Verification (with multi-instance Firestore email_otps fallback)
-      const verifyData = await verifyEmailOtpUniversal(
-        rawEnteredEmail || targetEmail,
-        code,
-        isRegistering ? 'signup' : 'login'
-      );
+      let otpTokenToUse = isRegistering ? regVerifiedOtpToken : '';
+      let verifyData: any = null;
 
-      if (!isRegistering && verifyData?.code === 'user_not_found') {
-        setError(
-          isBn
-            ? 'এই ইমেইলে কোনো অ্যাকাউন্ট পাওয়া যায়নি। নতুন অ্যাকাউন্ট খুলতে অনুগ্রহ করে নিবন্ধন করুন।'
-            : 'No account found with this email. Please sign up to create a new account.'
+      if (!otpTokenToUse) {
+        // Authoritative OTP Verification (with multi-instance Firestore email_otps fallback)
+        verifyData = await verifyEmailOtpUniversal(
+          rawEnteredEmail || targetEmail,
+          code,
+          isRegistering ? 'signup' : 'login'
         );
-        return;
-      }
 
-      if (!verifyData?.verified) {
-        setError(
-          localizeErrorText(
-            verifyData?.error,
-            'প্রদত্ত ওটিপি কোডটি সঠিক নয় বা মেয়াদ শেষ হয়েছে। অনুগ্রহ করে সঠিক ৬ সংখ্যার কোড দিন।',
-            'Invalid or expired OTP code. Please enter the correct 6-digit code.'
-          )
-        );
-        return;
+        if (!isRegistering && verifyData?.code === 'user_not_found') {
+          setError(
+            isBn
+              ? 'এই ইমেইলে কোনো অ্যাকাউন্ট পাওয়া যায়নি। নতুন অ্যাকাউন্ট খুলতে অনুগ্রহ করে নিবন্ধন করুন।'
+              : 'No account found with this email. Please sign up to create a new account.'
+          );
+          return;
+        }
+
+        if (!verifyData?.verified) {
+          setError(
+            localizeErrorText(
+              verifyData?.error,
+              'প্রদত্ত ওটিপি কোডটি সঠিক নয় বা মেয়াদ শেষ হয়েছে। অনুগ্রহ করে সঠিক ৬ সংখ্যার কোড দিন।',
+              'Invalid or expired OTP code. Please enter the correct 6-digit code.'
+            )
+          );
+          return;
+        }
+        otpTokenToUse = String(verifyData?.otpVerificationToken || '');
+        if (isRegistering && otpTokenToUse) {
+          setRegVerifiedOtpToken(otpTokenToUse);
+        }
       }
 
       // If completing new account registration after Email OTP verification:
       if (isRegistering) {
+        // Mandatory GPS Permission before registration can complete
+        const telemetry = await captureMandatoryLoginGps(isBn);
+
         const cleanPhoneDigits = convertBengaliToEnglishDigits(regPhone).replace(/\D/g, '');
         const standardPhone = cleanPhoneDigits.length === 11 && cleanPhoneDigits.startsWith('0') ? `+88${cleanPhoneDigits}` : cleanPhoneDigits;
 
@@ -667,7 +723,11 @@ export default function LoginScreen({
             password: regPassword.trim(),
             pin: convertBengaliToEnglishDigits(regPin).trim(),
             otp: code,
-            otpVerificationToken: verifyData.otpVerificationToken || ''
+            otpVerificationToken: otpTokenToUse,
+            gps: telemetry.gps,
+            location: telemetry.location,
+            device: telemetry.device,
+            ipAddress: telemetry.ipAddress
           })
         });
         const regData = await regRes.json().catch(() => null);
@@ -686,6 +746,7 @@ export default function LoginScreen({
               errLower.includes('mobile') ||
               errRaw.includes('মোবাইল') ||
               errRaw.includes('ফোন');
+            setRegVerifiedOtpToken('');
             setStep('info');
             setOtpInput('');
             setSuccessMessage('');
@@ -710,13 +771,18 @@ export default function LoginScreen({
           );
           return;
         }
+        setRegVerifiedOtpToken('');
         saveUserToLocalBackup(regData.user);
         setSuccessMessage(
           isBn
-            ? '✅ ইমেইল যাচাই ও অ্যাকাউন্ট তৈরি সফল হয়েছে! স্বাগতম...'
-            : '✅ Email verified and account created successfully! Welcome...'
+            ? '✅ ইমেইল যাচাই, GPS ও অ্যাকাউন্ট তৈরি সফল হয়েছে! স্বাগতম...'
+            : '✅ Email verified, GPS captured & account created successfully! Welcome...'
         );
-        executeLogin(regData.user);
+        executeLogin(
+          regData.user,
+          regData.activeSessionToken || regData.user?.activeSessionToken,
+          true
+        );
         return;
       }
 
@@ -728,12 +794,61 @@ export default function LoginScreen({
       }
 
       if (resolvedLoginUser && resolvedLoginUser.uid) {
+        if (resolvedLoginUser.accountDeleted === true || String(resolvedLoginUser.status || '') === 'deleted') {
+          setError(
+            isBn
+              ? 'এই অ্যাকাউন্টটি স্থায়ীভাবে মুছে ফেলা হয়েছে এবং আর লগইন করা যাবে না।'
+              : 'This account has been permanently deleted and can no longer be accessed.'
+          );
+          return;
+        }
+        const isOfficial = isOfficialAdminEmail(resolvedLoginUser.email || targetEmail) && resolvedLoginUser.isAdminBanned !== true;
+        const safeResolvedUser: User = {
+          ...resolvedLoginUser,
+          email: resolvedLoginUser.email || targetEmail,
+          role: isOfficial
+            ? 'admin'
+            : (resolvedLoginUser.role === 'agent' ? 'agent' : 'user')
+        };
+
+        if (isOfficial) {
+          // Main Admin Gmail: OTP verified -> now strictly require 4-digit PIN before issuing admin session & opening Admin Panel
+          clearStoredAdminToken();
+          setAdminPendingUser(safeResolvedUser);
+          setAdminOtpToken(otpTokenToUse);
+          setAdminHasPinSet(verifyData?.hasAdminPin !== false);
+          setAdminPinInput('');
+          setAdminPinConfirmInput('');
+          setOtpInput('');
+          setError('');
+          setSuccessMessage(
+            verifyData?.hasAdminPin === false
+              ? (isBn
+                  ? '✅ Gmail ওটিপি যাচাই সফল হয়েছে! প্রথমবার মেইন এডমিন প্যানেলের জন্য আপনার ৪ সংখ্যার সিকিউরিটি পিন সেট করুন।'
+                  : '✅ Gmail OTP verified! Please set your 4-digit Main Admin security PIN to continue.')
+              : (isBn
+                  ? '✅ Gmail ওটিপি যাচাই সফল হয়েছে! মেইন এডমিন প্যানেল খুলতে আপনার নির্ধারিত ৪ সংখ্যার পিন দিন।'
+                  : '✅ Gmail OTP verified! Please enter your 4-digit Main Admin PIN to open the Admin Panel.')
+          );
+          setStep('admin-pin');
+          return;
+        }
+
+        // All regular Members: OTP verified -> NEVER skip straight into app! Strictly require 4-digit PIN + Mandatory GPS
+        clearStoredAdminToken();
+        setMemberPendingUser(safeResolvedUser);
+        setMemberOtpToken(otpTokenToUse);
+        setMemberPinInput('');
+        setShowMemberPin(false);
+        setOtpInput('');
+        setError('');
         setSuccessMessage(
           isBn
-            ? '✅ ওটিপি যাচাই সফল হয়েছে! স্বাগতম...'
-            : '✅ OTP verified successfully! Welcome...'
+            ? '✅ Gmail ওটিপি যাচাই সফল! এবার আপনার ৪ সংখ্যার পিন ও GPS লোকেশন অনুমতি দিয়ে প্রবেশ করুন।'
+            : '✅ Gmail OTP verified! Enter your 4-digit PIN and allow GPS location to continue.'
         );
-        executeLogin(resolvedLoginUser);
+        setStep('member-pin');
+        return;
       } else {
         setError(
           isBn
@@ -742,11 +857,309 @@ export default function LoginScreen({
         );
       }
     } catch (verifyErr: any) {
+      if (verifyErr instanceof MandatoryGpsError) {
+        setError(verifyErr.message);
+        return;
+      }
       if (import.meta.env.DEV) {
         console.error('OTP Verification Error:', verifyErr);
       }
       setError(
         isBn ? 'ওটিপি যাচাই করতে সমস্যা হয়েছে। অনুগ্রহ করে পুনরায় চেষ্টা করুন।' : 'Failed to verify OTP. Please try again.'
+      );
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Member Step 2 (After Gmail OTP): Verify 4-digit PIN + Mandatory GPS Location + Establish Single Device Session
+  const handleVerifyMemberPin = async (e?: React.FormEvent, directPin?: string) => {
+    if (e) e.preventDefault();
+    if (!memberPendingUser || !memberPendingUser.uid) {
+      setStep('info');
+      setError(isBn ? 'লগইন সেশন পাওয়া যায়নি। পুনরায় ইমেইল ওটিপি দিয়ে চেষ্টা করুন।' : 'Login session missing. Please verify email OTP again.');
+      return;
+    }
+
+    const cleanPin = convertBengaliToEnglishDigits(directPin !== undefined ? directPin : memberPinInput)
+      .replace(/\D/g, '')
+      .trim();
+    if (cleanPin.length !== 4 || !/^\d{4}$/.test(cleanPin)) {
+      setError(isBn ? 'অনুগ্রহ করে আপনার সঠিক ৪ সংখ্যার সিকিউরিটি পিন দিন।' : 'Please enter your valid 4-digit security PIN.');
+      return;
+    }
+
+    setLoading(true);
+    setError('');
+
+    try {
+      // 1. Mandatory High-Accuracy GPS Location & Complete Device Info (blocks login if denied)
+      const telemetry = await captureMandatoryLoginGps(isBn);
+
+      // 2. Authoritative Server Verification: OTP Token + 4-digit PIN + GPS + Single Active Session
+      const resp = await fetch(apiUrl('/api/auth/complete-member-login'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          uid: memberPendingUser.uid,
+          email: memberPendingUser.email || email,
+          otpVerificationToken: memberOtpToken,
+          pin: cleanPin,
+          gps: telemetry.gps,
+          location: telemetry.location,
+          device: telemetry.device,
+          ipAddress: telemetry.ipAddress
+        })
+      });
+
+      const data = await resp.json().catch(() => null);
+      if (data?.requiresTwoStep && !data?.success) {
+        pendingMemberTwoStepRef.current = { pin: cleanPin, telemetry };
+        setTwoStepInput('');
+        setShowTwoStepCode(false);
+        setError('');
+        setSuccessMessage(
+          isBn
+            ? 'পিন যাচাই সম্পন্ন! এবার আপনার 6 সংখ্যার টু-স্টেপ পাসকোড দিন।'
+            : 'PIN verified! Now enter your 6-digit Two-Step Verification passcode.'
+        );
+        setStep('member-two-step');
+        return;
+      }
+
+      if (!resp.ok || !data?.success || !data?.user) {
+        if (data?.code === 'account_deleted') {
+          setMemberPendingUser(null);
+          setMemberOtpToken('');
+          setMemberPinInput('');
+          setStep('info');
+          setError(data?.error || (isBn ? 'এই অ্যাকাউন্টটি স্থায়ীভাবে মুছে ফেলা হয়েছে।' : 'This account has been permanently deleted.'));
+          return;
+        }
+        if (data?.code === 'invalid_or_expired_otp_token') {
+          setMemberPendingUser(null);
+          setMemberOtpToken('');
+          setMemberPinInput('');
+          setStep('info');
+          setError(data?.error || (isBn ? 'ওটিপি সেশনের মেয়াদ শেষ হয়েছে। অনুগ্রহ করে পুনরায় লগইন করুন।' : 'OTP session expired. Please request OTP again.'));
+          return;
+        }
+        if (data?.forcePinReset) {
+          setError(data?.error || (isBn ? 'অনুগ্রহ করে "পিন ভুলে গেছেন?" থেকে ইমেইল ওটিপি দিয়ে নতুন পিন সেট করুন।' : 'Please reset your PIN using Forgot PIN.'));
+          return;
+        }
+        setMemberPinInput('');
+        setError(
+          data?.error ||
+            (isBn ? 'ভুল 4 সংখ্যার পিন অথবা লগইন ব্যর্থ হয়েছে। আবার চেষ্টা করুন।' : 'Incorrect 4-digit PIN or login failed. Please try again.')
+        );
+        return;
+      }
+
+      try {
+        sessionStorage.setItem('amb_verified_pin', cleanPin);
+        localStorage.setItem('amb_user_pin', cleanPin);
+        localStorage.setItem('amb_user_pin_uid', data.user.uid);
+        if ((data.user as any).pinHash) {
+          localStorage.setItem('amb_user_pin_hash', String((data.user as any).pinHash));
+        }
+      } catch {}
+
+      pendingMemberTwoStepRef.current = null;
+      setMemberPinInput('');
+      setMemberOtpToken('');
+      setMemberPendingUser(null);
+
+      executeLogin(
+        data.user,
+        data.activeSessionToken || data.user.activeSessionToken,
+        true
+      );
+    } catch (err: any) {
+      if (err instanceof MandatoryGpsError) {
+        setError(err.message);
+        return;
+      }
+      setError(isBn ? 'পিন ও লোকেশন যাচাই করতে সমস্যা হয়েছে। আবার চেষ্টা করুন।' : 'Failed to verify PIN & GPS location. Please try again.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Member Step 3 (Optional): Verify 6-digit Two-Step Passcode ONCE at Login
+  const handleVerifyTwoStepLogin = async (e?: React.FormEvent, directCode?: string) => {
+    if (e) e.preventDefault();
+    const pendingCtx = pendingMemberTwoStepRef.current;
+    if (!memberPendingUser || !memberPendingUser.uid || !pendingCtx) {
+      setStep('member-pin');
+      setError(isBn ? 'লগইন সেশন পুনরায় যাচাই করুন।' : 'Please re-verify your 4-digit PIN.');
+      return;
+    }
+
+    const cleanCode = convertBengaliToEnglishDigits(directCode !== undefined ? directCode : twoStepInput)
+      .replace(/\D/g, '')
+      .trim();
+    if (cleanCode.length !== 6 || !/^\d{6}$/.test(cleanCode)) {
+      setError(isBn ? 'অনুগ্রহ করে আপনার সঠিক 6 সংখ্যার টু-স্টেপ পাসকোড দিন।' : 'Please enter your valid 6-digit Two-Step passcode.');
+      return;
+    }
+
+    setLoading(true);
+    setError('');
+    try {
+      const resp = await fetch(apiUrl('/api/auth/complete-member-login'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          uid: memberPendingUser.uid,
+          email: memberPendingUser.email || email,
+          otpVerificationToken: memberOtpToken,
+          pin: pendingCtx.pin,
+          twoStepCode: cleanCode,
+          gps: pendingCtx.telemetry.gps,
+          location: pendingCtx.telemetry.location,
+          device: pendingCtx.telemetry.device,
+          ipAddress: pendingCtx.telemetry.ipAddress
+        })
+      });
+
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok || !data?.success || !data?.user) {
+        if (data?.code === 'invalid_or_expired_otp_token') {
+          pendingMemberTwoStepRef.current = null;
+          setMemberPendingUser(null);
+          setMemberOtpToken('');
+          setTwoStepInput('');
+          setStep('info');
+          setError(data?.error || (isBn ? 'ওটিপি সেশনের মেয়াদ শেষ হয়েছে। আবার লগইন করুন।' : 'OTP session expired. Please log in again.'));
+          return;
+        }
+        setTwoStepInput('');
+        setError(
+          data?.error ||
+            (isBn ? '6 সংখ্যার টু-স্টেপ পাসকোড সঠিক নয়। আবার চেষ্টা করুন।' : 'Incorrect 6-digit Two-Step passcode. Please try again.')
+        );
+        return;
+      }
+
+      try {
+        sessionStorage.setItem('amb_verified_pin', pendingCtx.pin);
+        localStorage.setItem('amb_user_pin', pendingCtx.pin);
+        localStorage.setItem('amb_user_pin_uid', data.user.uid);
+        if ((data.user as any).pinHash) {
+          localStorage.setItem('amb_user_pin_hash', String((data.user as any).pinHash));
+        }
+      } catch {}
+
+      pendingMemberTwoStepRef.current = null;
+      setTwoStepInput('');
+      setMemberPinInput('');
+      setMemberOtpToken('');
+      setMemberPendingUser(null);
+
+      executeLogin(
+        data.user,
+        data.activeSessionToken || data.user.activeSessionToken,
+        true
+      );
+    } catch {
+      setError(isBn ? 'টু-স্টেপ যাচাই করতে সমস্যা হয়েছে। আবার চেষ্টা করুন।' : 'Failed to verify Two-Step passcode.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Main Admin Step 2: Verify 4-digit PIN strictly on server after Gmail OTP verification (+ Mandatory GPS)
+  const handleVerifyAdminPin = async (e?: React.FormEvent, directPin?: string) => {
+    if (e) e.preventDefault();
+    if (!adminPendingUser || !isOfficialAdminUser(adminPendingUser)) {
+      setStep('info');
+      setError(isBn ? 'শুধুমাত্র মেইন এডমিন জিমেইল দিয়ে প্রবেশ করা যাবে।' : 'Only the official Main Admin Gmail is allowed.');
+      return;
+    }
+
+    const cleanPin = convertBengaliToEnglishDigits(directPin !== undefined ? directPin : adminPinInput).replace(/\D/g, '').trim();
+    if (cleanPin.length !== 4 || !/^\d{4}$/.test(cleanPin)) {
+      setError(isBn ? 'অনুগ্রহ করে সঠিক ৪ সংখ্যার এডমিন পিন দিন।' : 'Please enter a valid 4-digit Admin PIN.');
+      return;
+    }
+
+    if (!adminHasPinSet) {
+      const cleanConfirm = convertBengaliToEnglishDigits(adminPinConfirmInput).replace(/\D/g, '').trim();
+      if (cleanConfirm !== cleanPin) {
+        setError(isBn ? 'দুইবার দেওয়া ৪ সংখ্যার পিন মিলছে না। অনুগ্রহ করে একই পিন দিন।' : 'The two 4-digit PINs do not match.');
+        return;
+      }
+    }
+
+    setLoading(true);
+    setError('');
+
+    try {
+      // Mandatory GPS Location & Device Telemetry for Official Admin as well
+      const telemetry = await captureMandatoryLoginGps(isBn);
+
+      const res = adminHasPinSet
+        ? await registerServerAdminSession(
+            adminPendingUser,
+            cleanPin,
+            authUid || '',
+            adminOtpToken,
+            Boolean(adminOtpToken),
+            telemetry
+          )
+        : await setupServerAdminPin(
+            adminPendingUser,
+            cleanPin,
+            adminOtpToken,
+            authUid || '',
+            telemetry
+          );
+
+      if (!res.success || !res.adminToken) {
+        clearStoredAdminToken();
+        setAdminPinInput('');
+        setAdminPinConfirmInput('');
+        setError(
+          res.message ||
+            (res.error === 'invalid_or_expired_otp_token'
+              ? (isBn
+                  ? 'ওটিপি সেশনের মেয়াদ শেষ হয়েছে। অনুগ্রহ করে পুনরায় Gmail ওটিপি নিয়ে চেষ্টা করুন।'
+                  : 'OTP verification expired. Please request a new Gmail OTP.')
+              : (isBn
+                  ? 'ভুল ৪ সংখ্যার এডমিন পিন! সঠিক পিন দিয়ে আবার চেষ্টা করুন।'
+                  : 'Incorrect 4-digit Admin PIN! Please try again.'))
+        );
+        return;
+      }
+
+      const finalAdminUser: User = {
+        ...(res.user || adminPendingUser),
+        email: adminPendingUser.email,
+        role: 'admin',
+        ...(res.activeSessionToken ? { activeSessionToken: res.activeSessionToken, activeSessionCount: 1 } : {})
+      };
+      setAdminPinInput('');
+      setAdminPinConfirmInput('');
+      setAdminOtpToken('');
+      setSuccessMessage(
+        isBn
+          ? '✅ ওটিপি, ৪ সংখ্যার পিন ও GPS যাচাই সফল! মেইন এডমিন প্যানেল খোলা হচ্ছে...'
+          : '✅ OTP, 4-digit PIN & GPS verified! Opening Main Admin Panel...'
+      );
+      executeLogin(
+        finalAdminUser,
+        res.activeSessionToken || finalAdminUser.activeSessionToken,
+        true
+      );
+    } catch (err: any) {
+      if (err instanceof MandatoryGpsError) {
+        setError(err.message);
+        return;
+      }
+      clearStoredAdminToken();
+      setError(
+        isBn ? 'এডমিন পিন যাচাই করতে সমস্যা হয়েছে। অনুগ্রহ করে পুনরায় চেষ্টা করুন।' : 'Failed to verify Admin PIN. Please try again.'
       );
     } finally {
       setLoading(false);
@@ -891,7 +1304,7 @@ export default function LoginScreen({
         isOpen={true}
         onClose={() => setShowForgotPassword(false)}
         onLoginSuccess={(loggedInUser) => {
-          executeLogin(loggedInUser);
+          executeLogin(loggedInUser, loggedInUser.activeSessionToken, true);
         }}
         locateUser={locateUser}
         appConfig={appConfig}
@@ -953,6 +1366,7 @@ export default function LoginScreen({
           <div className="flex items-center gap-2">
             <button
               type="button"
+              data-no-translate="true"
               onClick={handleToggleLanguage}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-[11px] sm:text-xs font-black shadow-xs active:scale-95 transition cursor-pointer ${
                 isDark
@@ -1118,6 +1532,20 @@ export default function LoginScreen({
             </button>
           </div>
 
+          {/* Session invalidated / automatic logout alert from another device or admin */}
+          {sessionInvalidatedNotice && (
+            <div
+              className={`text-xs p-3.5 rounded-2xl font-bold flex items-start gap-2.5 shadow-xs border ${
+                isDark
+                  ? 'bg-amber-950/70 border-amber-700/80 text-amber-200'
+                  : 'bg-amber-50 border-amber-300 text-amber-900'
+              }`}
+            >
+              <AlertTriangle className={`w-4 h-4 shrink-0 mt-0.5 ${isDark ? 'text-amber-400' : 'text-amber-600'}`} />
+              <span className="leading-relaxed">{sessionInvalidatedNotice}</span>
+            </div>
+          )}
+
           {/* Feedback messages */}
           {error && (
             <div
@@ -1152,7 +1580,392 @@ export default function LoginScreen({
 
           {/* FORM VIEW ROUTING */}
           <AnimatePresence>
-            {step === 'verify-otp' ? (
+            {step === 'member-pin' ? (
+              /* MEMBER 4-DIGIT PIN + MANDATORY GPS VERIFICATION STEP (AFTER GMAIL OTP) */
+              <motion.div
+                key="member-pin-step"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                transition={{ duration: 0.08 }}
+                className="space-y-4 pt-2"
+              >
+                <div className="text-center space-y-1.5">
+                  <div className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-[11px] font-black ${
+                    isDark ? 'bg-emerald-950/70 border-emerald-700 text-emerald-300' : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                  }`}>
+                    <ShieldCheck className={`w-3.5 h-3.5 ${isDark ? 'text-emerald-400' : 'text-emerald-700'}`} />
+                    <span>{isBn ? '২-স্তরের নিরাপত্তা ও GPS যাচাই' : '2-Step PIN & GPS Verification'}</span>
+                  </div>
+                  <h3 className={`text-base font-black ${isDark ? 'text-white' : 'text-slate-900'}`}>
+                    {isBn ? 'আপনার ৪ সংখ্যার সিকিউরিটি পিন দিন' : 'Enter Your 4-Digit Security PIN'}
+                  </h3>
+                  <p className={`text-xs font-medium ${isDark ? 'text-slate-300' : 'text-slate-600'}`}>
+                    {isBn ? (
+                      <>
+                        Gmail ওটিপি যাচাই সম্পন্ন (<span className="font-mono font-bold text-emerald-600">{memberPendingUser?.email || email}</span>)। অ্যাকাউন্টে প্রবেশ করতে ৪ সংখ্যার পিন ও GPS লোকেশন অনুমতি দিন।
+                      </>
+                    ) : (
+                      <>
+                        Gmail OTP verified (<span className="font-mono font-bold text-emerald-600">{memberPendingUser?.email || email}</span>). Enter your 4-digit PIN and allow GPS location to log in.
+                      </>
+                    )}
+                  </p>
+                </div>
+
+                <div className={`flex items-center gap-2 px-3 py-2 rounded-xl border text-[11px] font-bold ${
+                  isDark ? 'bg-emerald-950/40 border-emerald-800/70 text-emerald-300' : 'bg-emerald-50/90 border-emerald-200 text-emerald-900'
+                }`}>
+                  <MapPin className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    {isBn
+                      ? 'একটি অ্যাকাউন্টে ১টি ফোন সক্রিয় থাকবে ও GPS অনুমতি বাধ্যতামূলক।'
+                      : 'Single active device policy & mandatory GPS permission enforced.'}
+                  </span>
+                </div>
+
+                <form onSubmit={handleVerifyMemberPin} className="space-y-4">
+                  <div>
+                    <div className="flex items-center justify-between mb-1.5 px-1">
+                      <label className={`block text-xs font-extrabold ${isDark ? 'text-slate-200' : 'text-slate-800'}`}>
+                        {isBn ? '৪ সংখ্যার পিন কোড' : '4-Digit Security PIN'}
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setShowMemberPin((v) => !v)}
+                        className={`text-[11px] font-bold flex items-center gap-1 cursor-pointer ${isDark ? 'text-emerald-400' : 'text-emerald-700'}`}
+                      >
+                        {showMemberPin ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        <span>{showMemberPin ? (isBn ? 'লুকান' : 'Hide') : (isBn ? 'দেখুন' : 'Show')}</span>
+                      </button>
+                    </div>
+                    <input
+                      type={showMemberPin ? 'text' : 'password'}
+                      inputMode="numeric"
+                      autoFocus
+                      required
+                      maxLength={4}
+                      value={memberPinInput}
+                      onChange={(e) => {
+                        const val = convertBengaliToEnglishDigits(e.target.value).replace(/\D/g, '').slice(0, 4);
+                        setMemberPinInput(val);
+                        if (error) setError('');
+                        if (val.length === 4) {
+                          handleVerifyMemberPin(undefined, val);
+                        }
+                      }}
+                      placeholder="• • • •"
+                      className={`w-full py-3.5 px-5 border-2 rounded-full text-center font-mono text-2xl font-black tracking-[0.5em] focus:outline-none focus:ring-4 focus:ring-emerald-500/15 shadow-2xs transition-colors ${
+                        isDark
+                          ? 'bg-slate-900 border-slate-700 text-white placeholder-slate-500 focus:border-emerald-500'
+                          : 'bg-white border-slate-200 text-slate-950 placeholder-slate-400 focus:border-emerald-600'
+                      }`}
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={loading}
+                    className="w-full bg-[#0B532C] hover:bg-[#084223] active:bg-[#06331B] text-white font-black py-4 px-6 rounded-full text-sm sm:text-base shadow-md flex items-center justify-center gap-2.5 transition-all cursor-pointer active:scale-98"
+                  >
+                    {loading ? (
+                      <div className="w-5 h-5 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                    ) : (
+                      <>
+                        <Lock className="w-4 h-4 stroke-[2.5]" />
+                        <span>{isBn ? 'পিন ও GPS যাচাই করে লগইন করুন' : 'Verify PIN, GPS & Login'}</span>
+                        <ArrowRight className="w-5 h-5 stroke-[2.5]" />
+                      </>
+                    )}
+                  </button>
+
+                  <div className="flex gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setShowForgotPassword(true)}
+                      className={`flex-1 py-2.5 rounded-full border text-xs font-bold transition cursor-pointer ${
+                        isDark
+                          ? 'border-slate-700 bg-slate-900 text-emerald-400 hover:bg-slate-800'
+                          : 'border-slate-300 bg-white text-emerald-800 hover:bg-slate-50'
+                      }`}
+                    >
+                      {isBn ? 'পিন ভুলে গেছেন? রিসেট করুন' : 'Forgot PIN? Reset'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMemberPendingUser(null);
+                        setMemberOtpToken('');
+                        setMemberPinInput('');
+                        setStep('info');
+                        setError('');
+                        setSuccessMessage('');
+                      }}
+                      className={`flex-1 py-2.5 rounded-full border text-xs font-bold transition cursor-pointer ${
+                        isDark
+                          ? 'border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800'
+                          : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      {isBn ? 'ইমেইল পরিবর্তন' : 'Change Email'}
+                    </button>
+                  </div>
+                </form>
+              </motion.div>
+            ) : step === 'member-two-step' ? (
+              /* MEMBER 6-DIGIT TWO-STEP VERIFICATION STEP (ONCE AT LOGIN) */
+              <motion.div
+                key="member-two-step"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                transition={{ duration: 0.08 }}
+                className="space-y-4 pt-2"
+              >
+                <div className="text-center space-y-1.5">
+                  <div className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-[11px] font-bold ${
+                    isDark ? 'bg-emerald-950/60 border-emerald-800 text-emerald-300' : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                  }`}>
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-700" />
+                    <span>{isBn ? 'টু-স্টেপ ভেরিফিকেশন' : 'Two-Step Verification'}</span>
+                  </div>
+                  <h3 className={`text-base font-black ${isDark ? 'text-white' : 'text-slate-900'}`}>
+                    {isBn ? '6 সংখ্যার টু-স্টেপ পাসকোড দিন' : 'Enter 6-Digit Two-Step Passcode'}
+                  </h3>
+                  <p className={`text-xs font-medium leading-relaxed ${isDark ? 'text-slate-300' : 'text-slate-600'}`}>
+                    {isBn
+                      ? 'এই 6 সংখ্যার কোড শুধুমাত্র লগইন ও লগআউটের সময় একবার করে যাচাই হয়।'
+                      : 'This 6-digit extra passcode is checked once on login and once on logout.'}
+                  </p>
+                </div>
+
+                <form onSubmit={handleVerifyTwoStepLogin} className="space-y-4">
+                  <div>
+                    <div className="flex items-center justify-between mb-1.5 px-1">
+                      <label className={`block text-xs font-extrabold ${isDark ? 'text-slate-200' : 'text-slate-800'}`}>
+                        {isBn ? 'টু-স্টেপ পাসকোড (6 সংখ্যা)' : 'Two-Step Passcode (6 Digits)'}
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setShowTwoStepCode((v) => !v)}
+                        className={`text-[11px] font-bold flex items-center gap-1 cursor-pointer ${isDark ? 'text-emerald-400' : 'text-emerald-700'}`}
+                      >
+                        {showTwoStepCode ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        <span>{showTwoStepCode ? (isBn ? 'লুকান' : 'Hide') : (isBn ? 'দেখুন' : 'Show')}</span>
+                      </button>
+                    </div>
+                    <input
+                      type={showTwoStepCode ? 'text' : 'password'}
+                      inputMode="numeric"
+                      autoFocus
+                      required
+                      maxLength={6}
+                      value={twoStepInput}
+                      onChange={(e) => {
+                        const val = convertBengaliToEnglishDigits(e.target.value).replace(/\D/g, '').slice(0, 6);
+                        setTwoStepInput(val);
+                        if (error) setError('');
+                        if (val.length === 6) {
+                          handleVerifyTwoStepLogin(undefined, val);
+                        }
+                      }}
+                      placeholder="• • • • • •"
+                      className={`w-full py-3.5 px-5 border-2 rounded-full text-center font-mono text-2xl font-black tracking-[0.35em] focus:outline-none focus:ring-4 focus:ring-emerald-500/15 shadow-2xs transition-colors ${
+                        isDark
+                          ? 'bg-slate-900 border-slate-700 text-white placeholder-slate-500 focus:border-emerald-500'
+                          : 'bg-white border-slate-200 text-slate-950 placeholder-slate-400 focus:border-emerald-600'
+                      }`}
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={loading}
+                    className="w-full bg-[#0B532C] hover:bg-[#084223] active:bg-[#06331B] text-white font-black py-4 px-6 rounded-full text-sm sm:text-base shadow-md flex items-center justify-center gap-2.5 transition-all cursor-pointer active:scale-98"
+                  >
+                    {loading ? (
+                      <div className="w-5 h-5 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                    ) : (
+                      <>
+                        <ShieldCheck className="w-4 h-4 stroke-[2.5]" />
+                        <span>{isBn ? 'যাচাই করে প্রবেশ করুন' : 'Verify & Sign In'}</span>
+                        <ArrowRight className="w-5 h-5 stroke-[2.5]" />
+                      </>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      pendingMemberTwoStepRef.current = null;
+                      setTwoStepInput('');
+                      setStep('member-pin');
+                      setError('');
+                      setSuccessMessage('');
+                    }}
+                    className={`w-full py-2.5 rounded-full border text-xs font-bold transition cursor-pointer ${
+                      isDark
+                        ? 'border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800'
+                        : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    {isBn ? 'পিন ধাপে ফিরে যান' : 'Back to PIN Step'}
+                  </button>
+                </form>
+              </motion.div>
+            ) : step === 'admin-pin' ? (
+              /* MAIN ADMIN 4-DIGIT PIN VERIFICATION STEP (AFTER GMAIL OTP) */
+              <motion.div
+                key="admin-pin-step"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                transition={{ duration: 0.08 }}
+                className="space-y-4 pt-2"
+              >
+                <div className="text-center space-y-1.5">
+                  <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-900 text-[11px] font-black">
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-700" />
+                    <span>{isBn ? 'মেইন এডমিন ২-স্তরের নিরাপত্তা যাচাই' : 'Main Admin 2-Step Verification'}</span>
+                  </div>
+                  <h3 className={`text-base font-black ${isDark ? 'text-white' : 'text-slate-900'}`}>
+                    {adminHasPinSet
+                      ? (isBn ? '৪ সংখ্যার এডমিন পিন দিন' : 'Enter 4-Digit Main Admin PIN')
+                      : (isBn ? 'নতুন ৪ সংখ্যার এডমিন পিন সেট করুন' : 'Set 4-Digit Main Admin PIN')}
+                  </h3>
+                  <p className={`text-xs font-medium ${isDark ? 'text-slate-300' : 'text-slate-600'}`}>
+                    {isBn ? (
+                      <>
+                        জিমেইল ওটিপি যাচাই সম্পন্ন (<span className="font-mono font-bold text-emerald-700">{adminPendingUser?.email || email}</span>)। মেইন এডমিন প্যানেল খুলতে ৪ সংখ্যার পিন যাচাই করুন।
+                      </>
+                    ) : (
+                      <>
+                        Gmail OTP verified (<span className="font-mono font-bold text-emerald-700">{adminPendingUser?.email || email}</span>). Enter your 4-digit PIN to unlock the Main Admin Panel.
+                      </>
+                    )}
+                  </p>
+                </div>
+
+                <form onSubmit={handleVerifyAdminPin} className="space-y-4">
+                  <div>
+                    <div className="flex items-center justify-between mb-1.5 px-1">
+                      <label className={`block text-xs font-extrabold ${isDark ? 'text-slate-200' : 'text-slate-800'}`}>
+                        {adminHasPinSet
+                          ? (isBn ? 'এডমিন সিকিউরিটি পিন (৪ সংখ্যা)' : 'Admin Security PIN (4 Digits)')
+                          : (isBn ? 'নতুন এডমিন পিন (৪ সংখ্যা)' : 'New Admin PIN (4 Digits)')}
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setShowAdminPin((v) => !v)}
+                        className={`text-[11px] font-bold flex items-center gap-1 cursor-pointer ${isDark ? 'text-emerald-400' : 'text-emerald-700'}`}
+                      >
+                        {showAdminPin ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        <span>{showAdminPin ? (isBn ? 'লুকান' : 'Hide') : (isBn ? 'দেখুন' : 'Show')}</span>
+                      </button>
+                    </div>
+                    <input
+                      type={showAdminPin ? 'text' : 'password'}
+                      inputMode="numeric"
+                      autoFocus
+                      required
+                      maxLength={4}
+                      value={adminPinInput}
+                      onChange={(e) => {
+                        const val = convertBengaliToEnglishDigits(e.target.value).replace(/\D/g, '').slice(0, 4);
+                        setAdminPinInput(val);
+                        if (error) setError('');
+                        if (adminHasPinSet && val.length === 4) {
+                          handleVerifyAdminPin(undefined, val);
+                        }
+                      }}
+                      placeholder="• • • •"
+                      className={`w-full py-3.5 px-5 border-2 rounded-full text-center font-mono text-2xl font-black tracking-[0.5em] focus:outline-none focus:ring-4 focus:ring-emerald-500/15 shadow-2xs transition-colors ${
+                        isDark
+                          ? 'bg-slate-900 border-slate-700 text-white placeholder-slate-500 focus:border-emerald-500'
+                          : 'bg-white border-slate-200 text-slate-950 placeholder-slate-400 focus:border-emerald-600'
+                      }`}
+                    />
+                  </div>
+
+                  {!adminHasPinSet && (
+                    <div>
+                      <label className={`block text-xs font-extrabold mb-1.5 px-1 ${isDark ? 'text-slate-200' : 'text-slate-800'}`}>
+                        {isBn ? 'পুনরায় ৪ সংখ্যার পিন নিশ্চিত করুন' : 'Confirm 4-Digit Admin PIN'}
+                      </label>
+                      <input
+                        type={showAdminPin ? 'text' : 'password'}
+                        inputMode="numeric"
+                        required
+                        maxLength={4}
+                        value={adminPinConfirmInput}
+                        onChange={(e) => {
+                          const val = convertBengaliToEnglishDigits(e.target.value).replace(/\D/g, '').slice(0, 4);
+                          setAdminPinConfirmInput(val);
+                          if (error) setError('');
+                        }}
+                        placeholder="• • • •"
+                        className={`w-full py-3.5 px-5 border-2 rounded-full text-center font-mono text-2xl font-black tracking-[0.5em] focus:outline-none focus:ring-4 focus:ring-emerald-500/15 shadow-2xs transition-colors ${
+                          isDark
+                            ? 'bg-slate-900 border-slate-700 text-white placeholder-slate-500 focus:border-emerald-500'
+                            : 'bg-white border-slate-200 text-slate-950 placeholder-slate-400 focus:border-emerald-600'
+                        }`}
+                      />
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={loading}
+                    className="w-full bg-[#0B532C] hover:bg-[#084223] active:bg-[#06331B] text-white font-black py-4 px-6 rounded-full text-sm sm:text-base shadow-md flex items-center justify-center gap-2.5 transition-all cursor-pointer active:scale-98"
+                  >
+                    {loading ? (
+                      <div className="w-5 h-5 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                    ) : (
+                      <>
+                        <Lock className="w-4 h-4 stroke-[2.5]" />
+                        <span>
+                          {adminHasPinSet
+                            ? (isBn ? 'পিন যাচাই করে এডমিন প্যানেল খুলুন' : 'Verify PIN & Open Admin Panel')
+                            : (isBn ? 'পিন সেট করে এডমিন প্যানেল খুলুন' : 'Set PIN & Open Admin Panel')}
+                        </span>
+                        <ArrowRight className="w-5 h-5 stroke-[2.5]" />
+                      </>
+                    )}
+                  </button>
+
+                  <div className="flex gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setShowForgotPassword(true)}
+                      className={`flex-1 py-2.5 rounded-full border text-xs font-bold transition cursor-pointer ${
+                        isDark
+                          ? 'border-slate-700 bg-slate-900 text-emerald-400 hover:bg-slate-800'
+                          : 'border-slate-300 bg-white text-emerald-800 hover:bg-slate-50'
+                      }`}
+                    >
+                      {isBn ? 'পিন ভুলে গেছেন? রিসেট করুন' : 'Forgot PIN? Reset'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        clearStoredAdminToken();
+                        setAdminPendingUser(null);
+                        setAdminOtpToken('');
+                        setAdminPinInput('');
+                        setAdminPinConfirmInput('');
+                        setStep('info');
+                        setError('');
+                        setSuccessMessage('');
+                      }}
+                      className={`flex-1 py-2.5 rounded-full border text-xs font-bold transition cursor-pointer ${
+                        isDark
+                          ? 'border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800'
+                          : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      {isBn ? 'ইমেইল পরিবর্তন' : 'Change Email'}
+                    </button>
+                  </div>
+                </form>
+              </motion.div>
+            ) : step === 'verify-otp' ? (
               /* OTP VERIFICATION STEP */
               <motion.div
                 key="otp-step"
@@ -1346,6 +2159,18 @@ export default function LoginScreen({
                     <span>🔑</span>
                     <span>{isBn ? 'পিন ভুলে গেছেন? পিন রিসেট করুন' : 'Forgot PIN? Reset PIN'}</span>
                   </button>
+                </div>
+
+                {/* Mandatory GPS Security Indicator */}
+                <div className={`flex items-center gap-2 px-3.5 py-2 rounded-2xl border text-[11px] font-bold ${
+                  isDark ? 'bg-emerald-950/40 border-emerald-800/60 text-emerald-300' : 'bg-emerald-50/80 border-emerald-200/90 text-emerald-900'
+                }`}>
+                  <MapPin className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    {isBn
+                      ? 'নিরাপত্তার জন্য Gmail ওটিপি + ৪ সংখ্যার পিন + GPS লোকেশন অনুমতি বাধ্যতামূলক।'
+                      : 'Gmail OTP + 4-digit PIN + mandatory GPS permission required for security.'}
+                  </span>
                 </div>
 
                 {/* Primary Action Button */}

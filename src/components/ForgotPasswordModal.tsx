@@ -5,6 +5,8 @@ import { doc, updateDoc, collection, addDoc } from 'firebase/firestore';
 import { sendEmailOtpDirect, verifyEmailOtpUniversal } from '../lib/emailOtpService';
 import { apiUrl } from '../config/api';
 import { convertBengaliToEnglishDigits, hashPinClientAsync } from '../lib/memberUtils';
+import { captureMandatoryLoginGps, MandatoryGpsError } from '../lib/deviceSecurity';
+import { isOfficialAdminEmail, registerServerAdminSession } from '../lib/adminAccessControl';
 import { BNBLogo } from './BNBLogo';
 import { 
   ArrowLeft, 
@@ -20,7 +22,8 @@ import {
   ShieldCheck,
   ClipboardPaste,
   Shield,
-  HelpCircle
+  HelpCircle,
+  MapPin
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 
@@ -332,7 +335,7 @@ export default function ForgotPasswordModal({
     }
   };
 
-  // Step 3: Save New Security PIN on the Server (/api/auth/confirm-pin-reset-otp) & Auto Login
+  // Step 3: Save New Security PIN on the Server (/api/auth/confirm-pin-reset-otp) & Establish Single Device Session (with Mandatory GPS)
   const handleSavePinAndLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
@@ -358,8 +361,12 @@ export default function ForgotPasswordModal({
     setLoading(true);
 
     try {
+      // Mandatory GPS permission before resetting & logging in
+      const telemetry = await captureMandatoryLoginGps(isBn);
+
       const cleanOtp = convertBengaliToEnglishDigits(otpCode).trim();
       let updatedUser: User | null = null;
+      let pinResetSessionToken = '';
       let serverErr = '';
 
       try {
@@ -385,6 +392,7 @@ export default function ForgotPasswordModal({
             ...targetUser!,
             pinSet: true
           };
+          pinResetSessionToken = String(resetData.pinResetSessionToken || '');
         } else if (!isRouteNotFound && resetRes.status < 500) {
           serverErr = resetData?.error || '';
         }
@@ -392,29 +400,28 @@ export default function ForgotPasswordModal({
 
       if (!updatedUser && !serverErr && targetUser?.uid) {
         const pinHash = await hashPinClientAsync(cleanPin);
+        const nowIso = new Date().toISOString();
         await updateDoc(doc(db, 'users', targetUser.uid), {
           pinHash,
           pin: cleanPin,
           appLockCode: cleanPin,
+          walletPin: '',
+          securityPin: '',
           pinSet: true,
           pinFailedAttempts: 0,
           pinLockedUntil: 0,
           forcePinResetOnNextLogin: false,
-          updatedAt: new Date().toISOString()
+          pinUpdatedAt: nowIso,
+          updatedAt: nowIso
         });
         updatedUser = {
           ...targetUser,
           pin: cleanPin,
+          appLockCode: cleanPin,
+          pinHash,
           pinSet: true,
           forcePinResetOnNextLogin: false
         } as User;
-      }
-
-      if (updatedUser) {
-        try {
-          sessionStorage.setItem('amb_verified_pin', cleanPin);
-          localStorage.setItem('amb_user_pin', cleanPin);
-        } catch (e) {}
       }
 
       if (!updatedUser) {
@@ -428,6 +435,62 @@ export default function ForgotPasswordModal({
         return;
       }
 
+      // Establish authoritative Single-Device Session (invalidates any previous phone & stores GPS/device info)
+      let activeSessionToken = '';
+      if (isOfficialAdminEmail(resolvedEmail)) {
+        const adminRes = await registerServerAdminSession(
+          updatedUser,
+          cleanPin,
+          undefined,
+          pinResetSessionToken || otpVerificationToken,
+          false,
+          telemetry
+        );
+        if (adminRes.success && adminRes.user) {
+          updatedUser = { ...adminRes.user, role: 'admin' };
+          activeSessionToken = adminRes.activeSessionToken || adminRes.user.activeSessionToken || '';
+        }
+      } else {
+        const loginRes = await fetch(apiUrl('/api/auth/complete-member-login'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            uid: updatedUser.uid,
+            email: resolvedEmail,
+            otpVerificationToken: pinResetSessionToken || otpVerificationToken,
+            pin: cleanPin,
+            gps: telemetry.gps,
+            location: telemetry.location,
+            device: telemetry.device,
+            ipAddress: telemetry.ipAddress
+          })
+        });
+        const loginData = await loginRes.json().catch(() => null);
+        if (loginRes.ok && loginData?.success && loginData?.user) {
+          updatedUser = loginData.user;
+          activeSessionToken = String(loginData.activeSessionToken || loginData.user.activeSessionToken || '');
+        } else if (loginData?.error) {
+          setError(loginData.error);
+          return;
+        }
+      }
+
+      if (activeSessionToken) {
+        updatedUser = { ...updatedUser, activeSessionToken, activeSessionCount: 1 };
+      }
+
+      try {
+        sessionStorage.setItem('amb_verified_pin', cleanPin);
+        localStorage.setItem('amb_user_pin', cleanPin);
+        if (updatedUser.uid) localStorage.setItem('amb_user_pin_uid', updatedUser.uid);
+        if (activeSessionToken) localStorage.setItem('amb_active_session_token', activeSessionToken);
+        if ((updatedUser as any).pinHash) {
+          localStorage.setItem('amb_user_pin_hash', String((updatedUser as any).pinHash));
+        } else {
+          localStorage.removeItem('amb_user_pin_hash');
+        }
+      } catch (e) {}
+
       setStep(4);
       setSuccessMsg(
         isBn
@@ -437,19 +500,24 @@ export default function ForgotPasswordModal({
 
       setTimeout(() => {
         try {
-          localStorage.setItem('amb_user_phone', updatedUser.phone || '');
-          localStorage.setItem('amb_user_uid', updatedUser.uid);
-          localStorage.setItem('amb_user_name', updatedUser.name || '');
-          localStorage.setItem('amb_user_member_id', updatedUser.memberId || '');
-          localStorage.setItem('amb_user_role', updatedUser.role || 'user');
+          localStorage.setItem('amb_user_phone', updatedUser!.phone || '');
+          localStorage.setItem('amb_user_uid', updatedUser!.uid);
+          localStorage.setItem('amb_user_name', updatedUser!.name || '');
+          localStorage.setItem('amb_user_member_id', updatedUser!.memberId || '');
+          localStorage.setItem('amb_user_role', updatedUser!.role || 'user');
+          if (activeSessionToken) localStorage.setItem('amb_active_session_token', activeSessionToken);
           localStorage.setItem('amb_last_user', JSON.stringify(updatedUser));
           sessionStorage.setItem('amb_session_unlocked', 'true');
         } catch (e) {}
 
-        onLoginSuccess(updatedUser);
+        onLoginSuccess(updatedUser!);
         onClose();
-      }, 1000);
+      }, 900);
     } catch (err: any) {
+      if (err instanceof MandatoryGpsError) {
+        setError(err.message);
+        return;
+      }
       if (import.meta.env.DEV) {
         console.error('[Save PIN Error]:', err);
       }
@@ -928,6 +996,15 @@ export default function ForgotPasswordModal({
                           : '✗ PINs do not match'}
                       </p>
                     )}
+                  </div>
+
+                  <div className={`flex items-center gap-2 px-3 py-2 rounded-xl border text-[11px] font-bold ${isDark ? 'bg-emerald-950/40 border-emerald-800/60 text-emerald-300' : 'bg-emerald-50 border-emerald-200 text-emerald-800'}`}>
+                    <MapPin className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      {isBn
+                        ? 'নিরাপত্তার স্বার্থে পিন সেট ও লগইন করতে GPS লোকেশন অনুমতি বাধ্যতামূলক।'
+                        : 'GPS location permission is mandatory to complete PIN reset & login.'}
+                    </span>
                   </div>
 
                   <button

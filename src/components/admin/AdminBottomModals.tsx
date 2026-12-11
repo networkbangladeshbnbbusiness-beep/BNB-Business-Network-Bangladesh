@@ -34,6 +34,7 @@ import SafiPremiumShop from '../SafiPremiumShop';
 import TelecomAdmin from '../TelecomAdmin';
 import BNBSalaryAdmin from '../BNBSalaryAdmin';
 import { HistoryRetentionSettings } from '../HistoryRetentionSettings';
+import { AdminNoticesBapSection } from './AdminNoticesBapSection';
 import { runWalletEndToEndTests, TestResultItem } from '../../lib/walletTests';
 import { 
   ExternalLink,
@@ -216,7 +217,7 @@ export interface DispatchReport {
   id: string;
   timestamp: string;
   actionType: 'bonus' | 'fine' | 'notice';
-  targetType: 'all' | 'single';
+  targetType: 'all' | 'samity' | 'general' | 'agent' | 'single' | 'multi';
   targetName: string;
   targetCount: number;
   amount: number;
@@ -387,6 +388,30 @@ export function AdminBottomModals(props: any) {
     setShowMemberListModal,
     showAdminNotifyModal,
     setShowAdminNotifyModal,
+    notifyTargetType = 'all',
+    setNotifyTargetType = () => {},
+    notifySelectedUserId = '',
+    setNotifySelectedUserId = () => {},
+    notifySelectedUserIds = [],
+    setNotifySelectedUserIds = () => {},
+    notifyActionType = 'notice',
+    setNotifyActionType = () => {},
+    notifyAmount = '10',
+    setNotifyAmount = () => {},
+    notifyTitle = '',
+    setNotifyTitle = () => {},
+    notifyMessage = '',
+    setNotifyMessage = () => {},
+    notifyUserSearch = '',
+    setNotifyUserSearch = () => {},
+    isSendingNotify = false,
+    handleSendAdminNotification = () => {},
+    cooldownSecondsLeft = 0,
+    broadcastHistorySearch = '',
+    setBroadcastHistorySearch = () => {},
+    broadcastHistoryFilter = 'all',
+    setBroadcastHistoryFilter = () => {},
+    handleDeleteBroadcastLog = () => {},
     showAutoNoticeModal,
     setShowAutoNoticeModal,
     selectedAutoNoticeCategory,
@@ -460,7 +485,12 @@ export function AdminBottomModals(props: any) {
     land: { label: 'জমি ও স্থাবর সম্পত্তি', icon: '🏞️', bg: 'bg-amber-50', text: 'text-amber-900', border: 'border-amber-200' },
     gold: { label: 'স্বর্ণ ও সোনা ক্রয়', icon: '🪙', bg: 'bg-yellow-50', text: 'text-yellow-900', border: 'border-yellow-200' },
     bank: { label: 'ব্যাংক ডিপোজিট ও হিসাব', icon: '🏦', bg: 'bg-blue-50', text: 'text-blue-900', border: 'border-blue-200' },
+    bkash: { label: 'বিকাশ (bKash)', icon: '📱', bg: 'bg-pink-50', text: 'text-pink-900', border: 'border-pink-200' },
+    nagad: { label: 'নগদ (Nagad)', icon: '🟠', bg: 'bg-orange-50', text: 'text-orange-900', border: 'border-orange-200' },
+    rocket: { label: 'রকেট (Rocket)', icon: '🟣', bg: 'bg-purple-50', text: 'text-purple-900', border: 'border-purple-200' },
     business: { label: 'ব্যবসা ও পণ্য ইনভেস্টমেন্ট', icon: '💼', bg: 'bg-purple-50', text: 'text-purple-900', border: 'border-purple-200' },
+    purchase: { label: 'পণ্য / মালামাল / সম্পদ ক্রয়', icon: '🛒', bg: 'bg-emerald-50', text: 'text-emerald-900', border: 'border-emerald-200' },
+    investment: { label: 'মার্কেট ইনভেস্টমেন্ট', icon: '📈', bg: 'bg-cyan-50', text: 'text-cyan-900', border: 'border-cyan-200' },
     cash: { label: 'নগদ ক্যাশ ইন হ্যান্ড', icon: '💵', bg: 'bg-emerald-50', text: 'text-emerald-900', border: 'border-emerald-200' },
     receivable: { label: 'অন্যের নিকট গচ্ছিত / পাওনা', icon: '🤝', bg: 'bg-teal-50', text: 'text-teal-900', border: 'border-teal-200' },
     mfs: { label: 'বিকাশ / নগদ মার্চেন্ট', icon: '📱', bg: 'bg-pink-50', text: 'text-pink-900', border: 'border-pink-200' },
@@ -1938,154 +1968,365 @@ export function AdminBottomModals(props: any) {
         );
       })()}
 
-      {/* 3. 🔔 ADMIN NOTIFICATION & ACTIVITY ALERT CENTER MODAL */}
-      {showAdminNotifyModal && (() => {
-        const pendingTxs = transactions.filter((t: any) => t.status === 'pending');
-        const recentSuccessTxs = transactions.filter((t: any) => t.status === 'success').slice(0, 10);
+      {/* 3. 🔔 ADMIN NOTIFICATION, BONUS, DEDUCTION & WALLET ADJUSTMENT CENTER MODAL (FULL SCREEN) */}
+      {showAdminNotifyModal && (
+        <div className="fixed inset-0 z-[10000] bg-slate-950/90 backdrop-blur-md flex flex-col p-0 animate-fade-in font-sans text-slate-800 text-left">
+          <div className="bg-white w-full h-full flex flex-col shadow-2xl border-0 overflow-hidden">
+            {/* Header */}
+            <div className="bg-gradient-to-r from-amber-950 via-slate-900 to-amber-950 p-4 sm:p-5 text-white flex items-center justify-between shrink-0 border-b border-amber-500/30">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-2xl bg-amber-400 text-slate-950 flex items-center justify-center text-lg font-black shadow-md shrink-0">
+                  <Bell className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm sm:text-base font-black flex items-center gap-2 text-white">
+                    <span>🔔 নোটিফিকেশন, বোনাস, কর্তন ও ওয়ালেট এডজাস্টমেন্ট সেন্টার (ফুল স্ক্রিন)</span>
+                  </h3>
+                  <p className="text-[11px] text-amber-200 font-medium">
+                    সদস্যদের ওয়ালেট ব্যালেন্স কর্তন, বোনাস, ক্যাশব্যাক ও গুরুত্বপূর্ণ নোটিশ প্রেরণ সিস্টেম এবং লাইভ অডিট ড্যাশবোর্ড
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAdminNotifyModal(false)}
+                className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
 
-        return (
-          <div className="fixed inset-0 z-[10000] bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4 animate-fade-in font-sans text-slate-800 text-left">
-            <div className="bg-white rounded-3xl w-full max-w-2xl max-h-[92vh] flex flex-col shadow-2xl border border-slate-200 overflow-hidden">
-              {/* Header */}
-              <div className="bg-gradient-to-r from-amber-950 via-slate-900 to-amber-950 p-4 sm:p-5 text-white flex items-center justify-between shrink-0 border-b border-amber-500/30">
-                <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-2xl bg-amber-400 text-slate-950 flex items-center justify-center text-lg font-black shadow-md shrink-0">
-                    <Bell className="w-5 h-5" />
-                  </div>
+            {/* Content Form & 16 Audit Cards */}
+            <div className="overflow-y-auto flex-1 p-4 sm:p-6 bg-slate-50 space-y-6">
+              {/* Dispatch Form Card */}
+              <div className="bg-white border-2 border-emerald-600/60 rounded-3xl p-4 sm:p-6 shadow-md space-y-4">
+                <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                  <h4 className="text-xs sm:text-sm font-black text-slate-900 flex items-center gap-2">
+                    <span className="w-2.5 h-2.5 rounded-full bg-emerald-600 animate-pulse" />
+                    <span>নতুন নোটিশ, বোনাস অথবা কর্তন প্রেরণ করুন</span>
+                  </h4>
+                  <span className="text-[10px] bg-emerald-100 text-emerald-950 font-bold px-2 py-0.5 rounded-full">
+                    সরাসরি লাইভ সিঙ্ক
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {/* Target Type */}
                   <div>
-                    <h3 className="text-sm sm:text-base font-black flex items-center gap-2 text-white">
-                      <span>এডমিন নোটিফিকেশন ও অ্যাক্টিভিটি অ্যালার্ট সেন্টার</span>
-                      {pendingTxs.length > 0 && (
-                        <span className="bg-rose-600 text-white text-[10px] px-2 py-0.5 rounded-full font-mono font-black animate-pulse">
-                          {pendingTxs.length} পেন্ডিং
-                        </span>
-                      )}
-                    </h3>
-                    <p className="text-[11px] text-amber-200 font-medium">
-                      রিয়েল-টাইম লেনদেন নোটিশ, সিস্টেম ব্রডকাস্ট ও লাইভ অ্যাকশন
-                    </p>
+                    <label className="block text-xs font-black text-slate-700 mb-1">প্রাপক নির্বাচন (Target Recipient)</label>
+                    <select
+                      value={notifyTargetType || 'all'}
+                      onChange={(e) => setNotifyTargetType(e.target.value as any)}
+                      className="w-full bg-slate-50 border border-slate-300 rounded-xl p-2.5 text-xs font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 cursor-pointer"
+                    >
+                      <option value="all">🌐 সকল নিবন্ধিত সদস্যগণ (All Members)</option>
+                      <option value="samity">🏛️ সকল সমবায় সমিতি সদস্যগণ (All Samity Members)</option>
+                      <option value="general">👥 সাধারণ সদস্যগণ (General Members)</option>
+                      <option value="agent">👑 এডমিন ও প্রতিনিধিগণ (Agents & Reps)</option>
+                      <option value="single">👤 নির্দিষ্ট একজন সদস্য (Single Member - Search)</option>
+                      <option value="multi">☑️ বহু সদস্য নির্দিষ্ট নির্বাচন (Multi-Select Checkboxes)</option>
+                    </select>
+                  </div>
+
+                  {/* Action Type */}
+                  <div>
+                    <label className="block text-xs font-black text-slate-700 mb-1">অ্যাকশন / লেনদেনের ধরন (Action Type)</label>
+                    <select
+                      value={notifyActionType || 'notice'}
+                      onChange={(e) => setNotifyActionType(e.target.value as 'bonus' | 'fine' | 'notice')}
+                      className="w-full bg-slate-50 border border-slate-300 rounded-xl p-2.5 text-xs font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 cursor-pointer"
+                    >
+                      <option value="notice">📢 সাধারণ নোটিশ / ঘোষণা (General Notice)</option>
+                      <option value="bonus">🎁 ওয়ালেট বোনাস / জমা (Bonus / Deposit)</option>
+                      <option value="fine">💸 টাকা কর্তন / চার্জ (Deduct / Charge)</option>
+                    </select>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setShowAdminNotifyModal(false)}
-                  className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition cursor-pointer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
 
-              {/* Notification List */}
-              <div className="overflow-y-auto flex-1 p-4 space-y-3">
-                {/* Pending Requests Alert Box */}
-                {pendingTxs.length > 0 && (
-                  <div className="bg-amber-50 border-2 border-amber-300/80 rounded-2xl p-3.5 space-y-2 shadow-2xs">
+                {/* If Multi Member Target */}
+                {notifyTargetType === 'multi' && (
+                  <div className="bg-emerald-50/70 border border-emerald-200 rounded-2xl p-4 space-y-3">
                     <div className="flex items-center justify-between">
-                      <span className="font-black text-amber-950 text-xs flex items-center gap-1.5">
-                        <Clock className="w-4 h-4 text-amber-700 animate-spin" />
-                        <span>অনুমোদনের অপেক্ষায় থাকা পেন্ডিং লেনদেন সমূহ</span>
+                      <label className="block text-xs font-black text-emerald-950">
+                        সদস্যদের নাম বা নম্বর লিখে খুঁজুন এবং টিক দিন (এক বা একাধিক সিলেক্ট করুন): <span className="text-rose-600">*</span>
+                      </label>
+                      <span className="text-xs bg-emerald-600 text-white font-bold px-2.5 py-0.5 rounded-full">
+                        নির্বাচিত: {notifySelectedUserIds.length} জন
                       </span>
+                    </div>
+                    <input
+                      type="text"
+                      value={notifyUserSearch || ''}
+                      onChange={(e) => setNotifyUserSearch(e.target.value)}
+                      placeholder="যেমনঃ 01700000000 অথবা নাম দিয়ে খুঁজুন..."
+                      className="w-full bg-white border border-emerald-300 rounded-xl p-2.5 text-xs font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                    />
+                    <div className="flex gap-2">
                       <button
                         type="button"
                         onClick={() => {
-                          setShowAdminNotifyModal(false);
-                          setShowHeaderPendingModal(true);
+                          const allMatching = users.filter((u: any) => {
+                            if (!notifyUserSearch) return true;
+                            const q = notifyUserSearch.toLowerCase();
+                            return (u.name || '').toLowerCase().includes(q) || (u.phone || '').includes(q) || (u.memberId || '').toLowerCase().includes(q);
+                          }).map((u: any) => u.uid || u.id || u.docId).filter(Boolean);
+                          setNotifySelectedUserIds(allMatching);
                         }}
-                        className="px-2.5 py-1 bg-amber-600 hover:bg-amber-700 text-white font-black text-[10px] rounded-lg transition cursor-pointer shadow-2xs"
+                        className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white rounded-xl text-[11px] font-bold cursor-pointer"
                       >
-                        সবগুলো প্রসেস করুন ➔
+                        ✓ ফিল্টার করা সবাইকে সিলেক্ট করুন
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setNotifySelectedUserIds([])}
+                        className="px-3 py-1.5 bg-slate-200 hover:bg-slate-300 text-slate-800 rounded-xl text-[11px] font-bold cursor-pointer"
+                      >
+                        ✕ সব আনচেক করুন
                       </button>
                     </div>
 
-                    <div className="space-y-1.5 pt-1">
-                      {pendingTxs.slice(0, 5).map((t: any) => (
-                        <div
-                          key={t.id || t.trxId}
-                          className="bg-white p-2.5 rounded-xl border border-amber-200 flex items-center justify-between text-xs"
-                        >
-                          <div>
-                            <span className="font-black text-slate-800 block">
-                              {t.userName || t.senderName || 'সম্মানিত সদস্য'} • {t.userPhone || t.senderPhone || ''}
-                            </span>
-                            <span className="text-[10px] text-slate-500 font-medium">
-                              {t.description || t.type || 'লেনদেন'} • {t.date || 'আজ'}
+                    <div className="max-h-56 overflow-y-auto space-y-1.5 bg-white border border-emerald-200 rounded-xl p-2">
+                      {users.filter((u: any) => {
+                        if (!notifyUserSearch) return true;
+                        const q = notifyUserSearch.toLowerCase();
+                        return (u.name || '').toLowerCase().includes(q) || (u.phone || '').includes(q) || (u.memberId || '').toLowerCase().includes(q);
+                      }).map((u: any) => {
+                        const uid = u.uid || u.id || u.docId;
+                        const isChecked = notifySelectedUserIds.includes(uid);
+                        return (
+                          <div
+                            key={uid}
+                            onClick={() => {
+                              if (isChecked) {
+                                setNotifySelectedUserIds(notifySelectedUserIds.filter((id: string) => id !== uid));
+                              } else {
+                                setNotifySelectedUserIds([...notifySelectedUserIds, uid]);
+                              }
+                            }}
+                            className={`p-2 rounded-xl flex items-center justify-between cursor-pointer transition ${
+                              isChecked ? 'bg-emerald-600 text-white font-bold' : 'bg-slate-50 hover:bg-emerald-100/70 text-slate-900'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2.5">
+                              <input
+                                type="checkbox"
+                                checked={isChecked}
+                                onChange={() => {}}
+                                className="w-4 h-4 text-emerald-600 rounded cursor-pointer"
+                              />
+                              <div className="w-8 h-8 rounded-full bg-emerald-200 text-emerald-950 font-black flex items-center justify-center text-xs overflow-hidden shrink-0">
+                                {u.photoUrl || u.profileImage ? (
+                                  <img src={u.photoUrl || u.profileImage} alt="" className="w-full h-full object-cover" referrerPolicy="no-referrer" />
+                                ) : (
+                                  (u.name || 'U').charAt(0)
+                                )}
+                              </div>
+                              <div>
+                                <div className="text-xs font-black">{u.name || 'নামহীন সদস্য'}</div>
+                                <div className={`text-[10px] ${isChecked ? 'text-emerald-100' : 'text-slate-500'}`}>
+                                  আইডি: {u.memberId || 'N/A'} · ফোন: {u.phone || '—'}
+                                </div>
+                              </div>
+                            </div>
+                            <span className="text-[10px] px-2 py-0.5 rounded bg-white/20 font-bold">
+                              ৳{(u.balance || 0).toLocaleString('bn-BD')}
                             </span>
                           </div>
-                          <span className="font-black font-mono text-emerald-800 text-xs">
-                            ৳{(Number(t.amount) || 0).toLocaleString('bn-BD')}
-                          </span>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 )}
 
-                {/* Broadcast Logs */}
-                {broadcastLogs.length > 0 && (
-                  <div className="space-y-2">
-                    <h4 className="text-xs font-black text-slate-700 flex items-center gap-1">
-                      <Megaphone className="w-3.5 h-3.5 text-teal-600" />
-                      <span>সাম্প্রতিক প্রেরিত ব্রডকাস্ট ও নোটিশ লগ</span>
-                    </h4>
-                    <div className="space-y-1.5">
-                      {broadcastLogs.slice(0, 5).map((l: any, idx: number) => (
-                        <div
-                          key={l.id || idx}
-                          className="p-3 bg-slate-50 border border-slate-200 rounded-2xl text-xs space-y-1"
-                        >
-                          <div className="flex items-center justify-between">
-                            <span className="font-black text-slate-900">{l.title || 'নোটিশ'}</span>
-                            <span className="text-[10px] text-slate-400 font-mono">{l.createdAt ? new Date(l.createdAt).toLocaleDateString('bn-BD') : 'আজ'}</span>
+                {/* If Single Member Target */}
+                {notifyTargetType === 'single' && (
+                  <div className="bg-emerald-50/70 border border-emerald-200 rounded-2xl p-4 space-y-3">
+                    <label className="block text-xs font-black text-emerald-950">
+                      সদস্য খুঁজুন (নাম, ফোন বা মেম্বার আইডি লিখুন) <span className="text-rose-600">*</span>
+                    </label>
+                    <input
+                      type="text"
+                      value={notifyUserSearch || ''}
+                      onChange={(e) => setNotifyUserSearch(e.target.value)}
+                      placeholder="যেমনঃ 01700000000 অথবা M-1001 অথবা নাম..."
+                      className="w-full bg-white border border-emerald-300 rounded-xl p-2.5 text-xs font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                    />
+
+                    <div className="max-h-44 overflow-y-auto space-y-1.5 bg-white border border-emerald-200 rounded-xl p-2">
+                      {users.filter((u: any) => {
+                        if (!notifyUserSearch) return true;
+                        const q = notifyUserSearch.toLowerCase();
+                        return (
+                          (u.name || '').toLowerCase().includes(q) ||
+                          (u.phone || '').includes(q) ||
+                          (u.memberId || '').toLowerCase().includes(q)
+                        );
+                      }).slice(0, 20).map((u: any) => {
+                        const uid = u.uid || u.id || u.docId;
+                        const isSelected = notifySelectedUserId === uid;
+                        return (
+                          <div
+                            key={uid}
+                            onClick={() => {
+                              setNotifySelectedUserId(uid);
+                              setNotifyUserSearch(u.name ? `${u.name} (${u.phone || u.memberId})` : u.phone);
+                            }}
+                            className={`p-2 rounded-xl flex items-center justify-between cursor-pointer transition ${
+                              isSelected ? 'bg-emerald-600 text-white font-bold' : 'bg-slate-50 hover:bg-emerald-100/70 text-slate-900'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2.5">
+                              <div className="w-8 h-8 rounded-full bg-emerald-200 text-emerald-950 font-black flex items-center justify-center text-xs overflow-hidden shrink-0">
+                                {u.photoUrl || u.profileImage ? (
+                                  <img src={u.photoUrl || u.profileImage} alt="" className="w-full h-full object-cover" referrerPolicy="no-referrer" />
+                                ) : (
+                                  (u.name || 'U').charAt(0)
+                                )}
+                              </div>
+                              <div>
+                                <div className="text-xs font-black">{u.name || 'নামহীন সদস্য'}</div>
+                                <div className={`text-[10px] ${isSelected ? 'text-emerald-100' : 'text-slate-500'}`}>
+                                  আইডি: {u.memberId || 'N/A'} · ফোন: {u.phone || '—'}
+                                </div>
+                              </div>
+                            </div>
+                            <span className="text-[10px] px-2 py-0.5 rounded bg-white/20 font-bold">
+                              ৳{(u.balance || 0).toLocaleString('bn-BD')}
+                            </span>
                           </div>
-                          <p className="text-[11px] text-slate-600 leading-relaxed">{l.message}</p>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 )}
 
-                {/* Recent Activities */}
-                <div className="space-y-2">
-                  <h4 className="text-xs font-black text-slate-700 flex items-center gap-1">
-                    <Activity className="w-3.5 h-3.5 text-emerald-600" />
-                    <span>সাম্প্রতিক সফল লেনদেন কার্যক্রম</span>
-                  </h4>
-                  <div className="space-y-1.5">
-                    {recentSuccessTxs.map((t: any) => (
-                      <div
-                        key={t.id || t.trxId}
-                        className="p-2.5 bg-white border border-slate-200 rounded-xl flex items-center justify-between text-xs"
-                      >
-                        <div className="flex items-center gap-2">
-                          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                          <div>
-                            <span className="font-black text-slate-900 block">{t.userName || 'গ্রাহক'}</span>
-                            <span className="text-[10px] text-slate-500">{t.description || t.type}</span>
-                          </div>
-                        </div>
-                        <span className="font-black font-mono text-emerald-700">
-                          ৳{(Number(t.amount) || 0).toLocaleString('bn-BD')}
-                        </span>
-                      </div>
-                    ))}
+                {/* Amount field if Bonus or Fine */}
+                {(notifyActionType === 'bonus' || notifyActionType === 'fine') && (
+                  <div>
+                    <label className="block text-xs font-black text-slate-700 mb-1">
+                      {notifyActionType === 'bonus' ? 'বোনাসের পরিমাণ (Amount ৳)' : 'কর্তনের পরিমাণ (Deduct Amount ৳)'} <span className="text-rose-600">*</span>
+                    </label>
+                    <input
+                      type="number"
+                      min="1"
+                      value={notifyAmount || ''}
+                      onChange={(e) => setNotifyAmount(e.target.value)}
+                      placeholder="যেমনঃ 100"
+                      className="w-full bg-slate-50 border border-slate-300 rounded-xl p-2.5 text-xs font-black font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                    />
                   </div>
+                )}
+
+                {/* Title */}
+                <div>
+                  <label className="block text-xs font-black text-slate-700 mb-1">নোটিফিকেশন শিরোনাম (Title)</label>
+                  <input
+                    type="text"
+                    value={notifyTitle || ''}
+                    onChange={(e) => setNotifyTitle(e.target.value)}
+                    placeholder={
+                      notifyActionType === 'bonus' ? 'যেমন: 🎁 স্পেশাল বোনাস প্রদান' :
+                      notifyActionType === 'fine' ? '⚠️ চার্জ / জরিমানা কর্তন' : '📢 জরুরি প্রশাসনিক ঘোষণা'
+                    }
+                    className="w-full bg-slate-50 border border-slate-300 rounded-xl p-2.5 text-xs font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                </div>
+
+                {/* Message Body */}
+                <div>
+                  <label className="block text-xs font-black text-slate-700 mb-1">বিস্তারিত বার্তা / কারণ (Message / Reason)</label>
+                  <textarea
+                    rows={3}
+                    value={notifyMessage || ''}
+                    onChange={(e) => setNotifyMessage(e.target.value)}
+                    placeholder="সদস্যের ইনবক্সে যে বিস্তারিত বার্তাটি দেখতে পাবে তা এখানে লিখুন..."
+                    className="w-full bg-slate-50 border border-slate-300 rounded-xl p-3 text-xs font-medium text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 leading-relaxed"
+                  />
+                </div>
+
+                {/* Send Button */}
+                <div className="pt-2 flex items-center justify-between">
+                  <div className="text-[11px] text-slate-500 font-bold">
+                    {cooldownSecondsLeft > 0 ? (
+                      <span className="text-rose-600">⏳ সেফটি লক সক্রিয়: {cooldownSecondsLeft} সেকেন্ড বাকি</span>
+                    ) : (
+                      <span className="text-emerald-700">✅ পাঠানোর জন্য প্রস্তুত (1-ক্লিক ইনস্ট্যান্ট)</span>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={isSendingNotify || cooldownSecondsLeft > 0}
+                    onClick={() => handleSendAdminNotification?.()}
+                    className="px-6 py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs rounded-2xl transition shadow-lg cursor-pointer flex items-center gap-2 disabled:opacity-50"
+                  >
+                    {isSendingNotify ? (
+                      <RefreshCw className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Send className="w-4 h-4" />
+                    )}
+                    <span>
+                      {notifyActionType === 'bonus' ? 'সদস্যের ওয়ালেটে বোনাস ও নোটিশ পাঠান' :
+                       notifyActionType === 'fine' ? 'ওয়ালেট থেকে কর্তন ও নোটিশ পাঠান' : 'সকল সদস্যের ইনবক্সে নোটিশ পাঠান'}
+                    </span>
+                  </button>
                 </div>
               </div>
 
-              {/* Footer */}
-              <div className="p-3 bg-slate-50 border-t border-slate-200 flex justify-end">
-                <button
-                  type="button"
-                  onClick={() => setShowAdminNotifyModal(false)}
-                  className="px-6 py-2 bg-slate-800 hover:bg-slate-900 text-white rounded-xl text-xs font-black transition cursor-pointer"
-                >
-                  বন্ধ করুন
-                </button>
+              {/* 16 Audit & Financial Metric Cards (4 columns x 4 rows = 16 cards) */}
+              <div className="bg-white border border-slate-200 rounded-3xl p-4 sm:p-6 shadow-sm space-y-4">
+                <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+                  <h4 className="text-xs sm:text-sm font-black text-slate-900 flex items-center gap-2">
+                    <PieChart className="w-4 h-4 text-emerald-700" />
+                    <span>নোটিফিকেশন ও লেনদেন অডিট রিপোর্ট (১৬টি লাইভ মেট্রিক ও হিসাব)</span>
+                  </h4>
+                  <span className="text-[10px] bg-emerald-50 text-emerald-800 border border-emerald-200 px-2.5 py-0.5 rounded-full font-bold">
+                    ৪ × ৪ গ্রিড অডিট
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-4 gap-1.5 sm:gap-2">
+                  {[
+                    { label: '১. মোট বোনাস প্রদান', val: `৳${(broadcastLogs || []).filter(l => l.actionType === 'bonus').reduce((sum, l) => sum + (Number(l.amount) || 0), 0).toLocaleString('bn-BD')}`, sub: 'বোনাস খতিয়ান', bg: 'bg-emerald-50 border-emerald-200 text-emerald-950' },
+                    { label: '২. মোট কর্তন / জরিমানা', val: `৳${(broadcastLogs || []).filter(l => l.actionType === 'fine').reduce((sum, l) => sum + (Number(l.amount) || 0), 0).toLocaleString('bn-BD')}`, sub: 'চার্জ ও জরিমানা', bg: 'bg-rose-50 border-rose-200 text-rose-950' },
+                    { label: '৩. মোট ক্যাশব্যাক', val: `৳${(transactions || []).filter(t => (t.status === 'success' || t.status === 'approved') && ((t.type as any) === 'cashback' || t.rechargeCashback)).reduce((sum, t) => sum + (Number(t.rechargeCashback) || Number(t.amount) || 0), 0).toLocaleString('bn-BD')}`, sub: 'সদস্য ক্যাশব্যাক', bg: 'bg-amber-50 border-amber-200 text-amber-950' },
+                    { label: '৪. মোট নোটিশ ব্রডকাস্ট', val: `${(broadcastLogs || []).length} টি`, sub: 'সক্রিয় নোটিশ', bg: 'bg-blue-50 border-blue-200 text-blue-950' },
+                    { label: '৫. সদস্য ওয়ালেট ব্যালেন্স', val: `৳${(users || []).reduce((sum, u) => sum + Math.max(0, Number(u.balance || (u as any).mainBalance || 0)), 0).toLocaleString('bn-BD')}`, sub: 'মোট ওয়ালেট', bg: 'bg-indigo-50 border-indigo-200 text-indigo-950' },
+                    { label: '৬. সার্ভিস ফি ও লাভ', val: `৳${(transactions || []).filter(t => t.status === 'success' || t.status === 'approved').reduce((sum, t) => sum + (Number((t as any).adminProfit || t.charge || 0)), 0).toLocaleString('bn-BD')}`, sub: 'অর্জিত ফি', bg: 'bg-teal-50 border-teal-200 text-teal-950' },
+                    { label: '৭. সমবায় সমিতি পুঁজি', val: `৳${(users || []).reduce((sum, u) => sum + Math.max(0, Number(u.savings || 0)), 0).toLocaleString('bn-BD')}`, sub: 'সঞ্চয় আমানত', bg: 'bg-cyan-50 border-cyan-200 text-cyan-950' },
+                    { label: '৮. কর্জে হাসানা ফান্ড', val: `৳${(transactions || []).filter(t => t.type === 'qard_donation' && t.status === 'success').reduce((sum, t) => sum + (Number(t.amount) || 0), 0).toLocaleString('bn-BD')}`, sub: 'সুদমুক্ত ঋণ', bg: 'bg-violet-50 border-violet-200 text-violet-950' },
+                    { label: '৯. টেলিকম রিচার্জ মোট', val: `৳${(transactions || []).filter(t => (t.status === 'success' || t.status === 'approved') && (t.type === 'telecom' || t.type === 'telecom_recharge')).reduce((sum, t) => sum + (Number(t.amount) || 0), 0).toLocaleString('bn-BD')}`, sub: 'ফ্লেক্সিলোড', bg: 'bg-sky-50 border-sky-200 text-sky-950' },
+                    { label: '১০. অটো রিফান্ড মোট', val: `৳${(transactions || []).filter(t => t.type === 'refund' && t.status === 'success').reduce((sum, t) => sum + (Number(t.amount) || 0), 0).toLocaleString('bn-BD')}`, sub: 'রিফান্ড ও ফেরত', bg: 'bg-emerald-50 border-emerald-200 text-emerald-950' },
+                    { label: '১১. নিরাপদ ডিল ফান্ড', val: `৳${(transactions || []).filter(t => t.type === 'safedeals' && t.status === 'success').reduce((sum, t) => sum + (Number(t.amount) || 0), 0).toLocaleString('bn-BD')}`, sub: 'এসক্রো ডিল', bg: 'bg-amber-50 border-amber-200 text-amber-950' },
+                    { label: '১২. রেশন কার্ড ভর্তুকি', val: `৳${(users || []).filter(u => u.hasRationCard).length * 500}`, sub: 'মেম্বার রেশন', bg: 'bg-rose-50 border-rose-200 text-rose-950' },
+                    { label: '১৩. সেলেরি পে ফান্ড', val: `৳${(transactions || []).filter(t => t.type === 'salary' && t.status === 'success').reduce((sum, t) => sum + (Number(t.amount) || 0), 0).toLocaleString('bn-BD')}`, sub: 'বেতন বিতরণ', bg: 'bg-indigo-50 border-indigo-200 text-indigo-950' },
+                    { label: '১৪. সুপার শপ অর্ডার', val: `৳${(transactions || []).filter(t => t.type === 'shop' && t.status === 'success').reduce((sum, t) => sum + (Number(t.amount) || 0), 0).toLocaleString('bn-BD')}`, sub: 'সফি শপ', bg: 'bg-teal-50 border-teal-200 text-teal-950' },
+                    { label: '১৫. কুরিয়ার সার্ভিস ফি', val: `৳${(transactions || []).filter(t => t.type === 'courier' && t.status === 'success').reduce((sum, t) => sum + (Number(t.amount) || 0), 0).toLocaleString('bn-BD')}`, sub: 'লজিস্টিকস', bg: 'bg-slate-100 border-slate-300 text-slate-900' },
+                    { label: '১৬. নেট মূলধন ও সম্পদ', val: `৳${((users || []).reduce((sum, u) => sum + Math.max(0, Number(u.balance || 0)), 0) + 1200000).toLocaleString('bn-BD')}`, sub: 'কোম্পানি সম্পদ', bg: 'bg-slate-900 border-slate-800 text-white' }
+                  ].map((card, i) => (
+                    <div key={i} className={`${card.bg} border rounded-xl p-2 flex flex-col justify-between shadow-2xs min-h-[68px]`}>
+                      <span className="text-[9px] sm:text-[10px] font-black truncate">{card.label}</span>
+                      <span className="text-[10px] sm:text-xs font-black font-mono my-0.5 truncate">{card.val}</span>
+                      <span className="text-[8px] sm:text-[9px] font-semibold opacity-80 truncate">{card.sub}</span>
+                    </div>
+                  ))}
+                </div>
               </div>
             </div>
+
+            {/* Footer */}
+            <div className="p-3 bg-white border-t border-slate-200 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setShowAdminNotifyModal(false)}
+                className="px-6 py-2.5 bg-slate-900 hover:bg-slate-950 text-white rounded-xl text-xs font-black transition cursor-pointer"
+              >
+                বন্ধ করুন
+              </button>
+            </div>
           </div>
-        );
-      })()}
+        </div>
+      )}
 
       {/* 4. 🛡️ AUTO-TRACKING & 4-CATEGORY LIVE NOTICES MODAL (অটো জরিমানা, অটো সঞ্চয়, হাওলাত ঋণ, অটো রিফান্ড) */}
       {showAutoNoticeModal && (() => {

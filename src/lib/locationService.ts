@@ -34,10 +34,10 @@ export interface AgentLocationRecord {
   country?: string;
 }
 
-// Convert English numbers to Bangla digits
+// Enforces clean English 0-9 digits across all location readouts
 export const toBanglaDigits = (numStr: string | number): string => {
-  const banglaDigits = ['০', '১', '২', '৩', '৪', '৫', '৬', '৭', '৮', '৯'];
-  return numStr.toString().replace(/[0-9]/g, (digit) => banglaDigits[parseInt(digit, 10)]);
+  const map: Record<string, string> = { '০': '0', '১': '1', '২': '2', '৩': '3', '৪': '4', '৫': '5', '৬': '6', '৭': '7', '৮': '8', '৯': '9' };
+  return numStr.toString().replace(/[০-৯]/g, (d) => map[d] ?? d);
 };
 
 // Precise Haversine Distance calculation in Kilometers
@@ -339,37 +339,34 @@ export const stopSharingAgentLocation = async (userId: string): Promise<boolean>
   }
 };
 
-// Fetch High-Precision GPS Position once
-export const getHighPrecisionPosition = (): Promise<HighPrecisionLocation> => {
-  return new Promise((resolve, reject) => {
-    if (!('geolocation' in navigator)) {
-      reject(new Error('Browser geolocation not supported'));
-      return;
-    }
-
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        resolve({
-          lat: pos.coords.latitude,
-          lng: pos.coords.longitude,
-          accuracy: pos.coords.accuracy,
-          altitude: pos.coords.altitude,
-          heading: pos.coords.heading,
-          speed: pos.coords.speed,
-          timestamp: pos.timestamp || Date.now(),
-          isRealGPS: true
-        });
-      },
-      (err) => {
-        reject(err);
-      },
-      {
-        enableHighAccuracy: true,
-        timeout: 15000,
-        maximumAge: 0
-      }
-    );
-  });
+// Fetch High-Precision GPS Position once (Native Android Fused Location / Web Geolocation + Server Network API fallback)
+export const getHighPrecisionPosition = async (): Promise<HighPrecisionLocation> => {
+  const { getRealDeviceCoordinates, resolveNetworkGeolocationFallback } = await import('./nativeLocation');
+  try {
+    const pos = await getRealDeviceCoordinates();
+    return {
+      lat: pos.latitude,
+      lng: pos.longitude,
+      accuracy: pos.accuracy,
+      altitude: pos.altitude,
+      heading: null,
+      speed: pos.speed,
+      timestamp: pos.timestamp,
+      isRealGPS: true
+    };
+  } catch {
+    const netLoc = await resolveNetworkGeolocationFallback();
+    return {
+      lat: netLoc.latitude,
+      lng: netLoc.longitude,
+      accuracy: netLoc.accuracy,
+      altitude: null,
+      heading: null,
+      speed: null,
+      timestamp: Date.now(),
+      isRealGPS: false
+    };
+  }
 };
 
 // Continuous background/foreground location watch with displacement filtering

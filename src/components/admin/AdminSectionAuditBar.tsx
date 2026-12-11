@@ -6,12 +6,19 @@ import {
   deleteDoc,
   doc,
   onSnapshot,
-  getDocs
+  getDocs,
+  runTransaction
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { saveAppConfig } from '../../lib/config';
 import { convertBengaliToEnglishDigits } from '../../lib/memberUtils';
-import { SAMITY_MONTHS, SAMITY_YEARS, getEffectivePaidMonthsList } from '../../types';
+import {
+  SAMITY_MONTHS,
+  SAMITY_QUARTERLY_MONTHS,
+  SAMITY_YEARS,
+  SamityExtraInvestEntry,
+  getEffectivePaidMonthsList
+} from '../../types';
 import {
   isRegisteredSamityInvestor,
   getSamityMonthlyRate,
@@ -40,7 +47,8 @@ import {
   FolderOpen,
   SlidersHorizontal,
   Users,
-  Calendar
+  Calendar,
+  Zap
 } from 'lucide-react';
 
 export type AuditSectionKey =
@@ -88,6 +96,49 @@ export interface SamityCustodyEntry {
   updatedAt: string;
 }
 
+export type MasterBalanceCategory =
+  | 'bank'
+  | 'bkash'
+  | 'nagad'
+  | 'rocket'
+  | 'mfs'
+  | 'cash'
+  | 'receivable'
+  | 'land'
+  | 'gold'
+  | 'business'
+  | 'purchase'
+  | 'investment'
+  | 'other';
+
+export type MasterBalanceEntryKind = 'holding' | 'purchase';
+
+export interface MasterBalanceEntry {
+  id: string;
+  entryKind?: MasterBalanceEntryKind;
+  category: MasterBalanceCategory | string;
+  accountName: string;
+  holderName?: string;
+  holderPhone?: string;
+  accountNumber?: string;
+  location?: string;
+  amount: number;
+  entryDate?: string;
+  note?: string;
+  updatedAt?: string;
+}
+
+export function inferMasterEntryKind(entry: { entryKind?: string; category?: string }): MasterBalanceEntryKind {
+  if (entry.entryKind === 'holding' || entry.entryKind === 'purchase') {
+    return entry.entryKind;
+  }
+  const cat = String(entry.category || '').toLowerCase();
+  if (['land', 'gold', 'business', 'purchase', 'investment'].includes(cat)) {
+    return 'purchase';
+  }
+  return 'holding';
+}
+
 export interface SectionAuditEntry {
   id: string;
   sectionKey: AuditSectionKey;
@@ -133,9 +184,9 @@ export const SECTION_META_MAP: Record<AuditSectionKey, SectionMeta> = {
     key: 'samity',
     indexNum: 1,
     numberBn: '১',
-    shortTitle: '1. সমবায় পোর্টাল',
-    title: 'BNB কোম্পানি ইনভেস্টর (সমবায় ও মূলধন অডিট)',
-    badge: 'সমবায় অডিট',
+    shortTitle: '1. সমবায় সমিতি',
+    title: 'সমবায় সমিতির সর্বমোট হিসাব (সঞ্চয়, এক্সট্রা ও ইনভেস্ট)',
+    badge: 'সমবায় সমিতি হিসাব',
     emoji: '🏛️',
     boxBgClass: 'bg-teal-50/95 border-teal-200 hover:bg-teal-100/90',
     boxTextClass: 'text-teal-950',
@@ -265,13 +316,13 @@ export const SECTION_META_MAP: Record<AuditSectionKey, SectionMeta> = {
     key: 'notices',
     indexNum: 12,
     numberBn: '১২',
-    shortTitle: '12. আমাদের লক্ষ্য',
-    title: 'BNB আমাদের লক্ষ্য (পরিচিতি ও গাইড)',
-    badge: 'কর্পোরেট অডিট',
-    emoji: '🎯',
-    boxBgClass: 'bg-indigo-50/95 border-indigo-200 hover:bg-indigo-100/90',
-    boxTextClass: 'text-indigo-950',
-    expenseCategories: ['প্রমোশনাল বোনাস প্রদান', 'নোটিশ ও ব্রডকাস্ট খরচ', 'ইভেন্ট ও প্রচারণা', 'অফিস আপ্যায়ন ও অন্যান্য', 'অন্যান্য খরচ']
+    shortTitle: '12. মাস্টার ব্যালেন্স',
+    title: 'মাস্টার ব্যালেন্স — সর্বমোট হিসাব, টাকা কার কাছে ও কি কেনা হয়েছে',
+    badge: 'মাস্টার ব্যালেন্স',
+    emoji: '🏛️',
+    boxBgClass: 'bg-gradient-to-br from-[#008769] to-[#006e55] border-emerald-700 hover:brightness-105',
+    boxTextClass: 'text-white',
+    expenseCategories: ['ব্যাংক জমা', 'বিকাশ/নগদ জমা', 'হাতে নগদ ক্যাশ', 'জমি/স্বর্ণ/সম্পদ ক্রয়', 'ব্যবসা/প্রজেক্ট ক্রয়']
   }
 };
 
@@ -1338,6 +1389,232 @@ export function useSectionAuditsEngine({
     }
   }, []);
 
+  // Admin Real-Time Extra Investment CRUD (Syncs member doc, savings, transactions & notifications)
+  const saveMemberExtraInvestment = useCallback(
+    async (params: {
+      uid: string;
+      entryId?: string;
+      previousQuarterKey?: string;
+      year: number;
+      quarterId: string;
+      amount: number;
+      sector: string;
+      date: string;
+      note?: string;
+    }) => {
+      const cleanUid = String(params.uid || '').trim();
+      const cleanSector = String(params.sector || '').trim();
+      const cleanQId = String(params.quarterId || 'jan').toLowerCase().trim();
+      const cleanYear = Number(params.year) || new Date().getFullYear();
+      const cleanAmt = Number(params.amount);
+      const cleanDate = String(params.date || '').trim() || new Date().toISOString().split('T')[0];
+
+      if (!cleanUid) throw new Error('অনুগ্রহ করে একজন সদস্য নির্বাচন করুন।');
+      if (!cleanSector) throw new Error('কোন খাতে ইনভেস্ট করেছে তা লিখুন।');
+      if (!isFinite(cleanAmt) || cleanAmt <= 0) throw new Error('সঠিক টাকার পরিমাণ লিখুন।');
+
+      const qKey = `${cleanYear}-${cleanQId}`;
+      const qDef = SAMITY_QUARTERLY_MONTHS.find((q) => q.id === cleanQId);
+      const mDef = SAMITY_MONTHS.find((m) => m.id === cleanQId);
+      const quarterLabel = qDef
+        ? `${qDef.name} (${qDef.quarter})`
+        : mDef
+          ? mDef.name
+          : cleanQId;
+
+      const userRef = doc(db, 'users', cleanUid);
+      const nowIso = new Date().toISOString();
+
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(userRef);
+        if (!snap.exists()) {
+          throw new Error('নির্বাচিত সদস্যের প্রোফাইল ডেটাবেজে পাওয়া যায়নি।');
+        }
+        const uData = snap.data() as any;
+        const existingList: SamityExtraInvestEntry[] = Array.isArray(uData.samityExtraInvestments)
+          ? [...uData.samityExtraInvestments]
+          : [];
+        const existingMonths: string[] = Array.isArray(uData.samityQuarterlyPaidMonths)
+          ? [...uData.samityQuarterlyPaidMonths]
+          : [];
+        const existingAmounts: Record<string, number> = { ...(uData.samityQuarterlyPaidAmounts || {}) };
+        const existingSectors: Record<string, string> = { ...(uData.samityQuarterlyPaidSectors || {}) };
+
+        let oldAmt = 0;
+        const matchKey = params.previousQuarterKey || qKey;
+        const existingIdx = params.entryId
+          ? existingList.findIndex((item) => item.id === params.entryId || item.quarterKey === matchKey)
+          : existingList.findIndex((item) => item.quarterKey === qKey);
+
+        if (existingIdx >= 0) {
+          oldAmt = Number(existingList[existingIdx].amount) || 0;
+        } else if (existingAmounts[matchKey] !== undefined) {
+          oldAmt = Number(existingAmounts[matchKey]) || 0;
+        } else if (existingMonths.includes(matchKey)) {
+          oldAmt = 10000;
+        }
+
+        const isEdit = Boolean(params.entryId || existingIdx >= 0 || existingMonths.includes(matchKey));
+        const nextEntry: SamityExtraInvestEntry = {
+          id: params.entryId || existingList[existingIdx]?.id || `extra_adm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          quarterKey: qKey,
+          year: cleanYear,
+          quarterId: cleanQId,
+          quarterLabel,
+          ...(existingList[existingIdx]?.customMonth ? { customMonth: existingList[existingIdx].customMonth } : {}),
+          amount: cleanAmt,
+          ...(existingList[existingIdx]?.assignedAmount ? { assignedAmount: existingList[existingIdx].assignedAmount } : {}),
+          sector: cleanSector,
+          ...(existingList[existingIdx]?.details ? { details: existingList[existingIdx].details } : {}),
+          date: cleanDate,
+          status: 'paid',
+          addedBy: existingIdx >= 0 && existingList[existingIdx]?.addedBy ? existingList[existingIdx].addedBy : 'admin',
+          note: (params.note || '').trim(),
+          createdAt: existingIdx >= 0 ? existingList[existingIdx].createdAt || nowIso : nowIso,
+          updatedAt: nowIso
+        };
+
+        // Remove old key if quarter changed during edit
+        const filteredList = existingList.filter(
+          (item) => item.id !== nextEntry.id && item.quarterKey !== qKey && item.quarterKey !== matchKey
+        );
+        filteredList.push(nextEntry);
+
+        const nextMonthsSet = new Set(existingMonths.filter((k) => k !== matchKey));
+        nextMonthsSet.add(qKey);
+
+        if (params.previousQuarterKey && params.previousQuarterKey !== qKey) {
+          delete existingAmounts[params.previousQuarterKey];
+          delete existingSectors[params.previousQuarterKey];
+        }
+        existingAmounts[qKey] = cleanAmt;
+        existingSectors[qKey] = cleanSector;
+
+        const currentSavings = Math.max(0, Number(uData.savings !== undefined ? uData.savings : uData.dpsBalance) || 0);
+        const delta = cleanAmt - oldAmt;
+        const newSavings = Math.max(0, currentSavings + delta);
+        const newShares = Math.floor(newSavings / 1000);
+
+        tx.update(userRef, {
+          savings: newSavings,
+          dpsBalance: newSavings,
+          shares: newShares,
+          samityExtraInvestments: filteredList,
+          samityQuarterlyPaidMonths: Array.from(nextMonthsSet),
+          samityQuarterlyPaidAmounts: existingAmounts,
+          samityQuarterlyPaidSectors: existingSectors,
+          updatedAt: nowIso
+        });
+
+        const txRef = doc(collection(db, 'transactions'));
+        tx.set(txRef, {
+          id: txRef.id,
+          userId: cleanUid,
+          userName: uData.name || 'সদস্য',
+          userPhone: uData.phone || '',
+          memberId: uData.memberId || '',
+          type: 'samity_deposit',
+          category: 'samity_extra_invest',
+          typeLabel: isEdit
+            ? `এক্সট্রা ইনভেস্ট আপডেট (${quarterLabel} ${cleanYear})`
+            : `এক্সট্রা ইনভেস্ট এডমিন এন্ট্রি (${quarterLabel} ${cleanYear})`,
+          amount: Math.abs(delta) > 0 ? Math.abs(delta) : cleanAmt,
+          status: 'approved',
+          isApproved: true,
+          paymentMethod: 'Admin Manual Entry',
+          description: `এডমিন কর্তৃক ${quarterLabel} ${cleanYear} এক্সট্রা ইনভেস্ট ৳${cleanAmt.toLocaleString('bn-BD')} (খাত: ${cleanSector})${params.note ? ` — ${params.note}` : ''} সংরক্ষণ করা হয়েছে।`,
+          createdAt: nowIso,
+          receiptNo: `EX-ADM-${Date.now()}`
+        });
+
+        const notifRef = doc(collection(db, 'user_notifications'));
+        tx.set(notifRef, {
+          id: notifRef.id,
+          userId: cleanUid,
+          memberId: uData.memberId || '',
+          title: isEdit ? '✏️ এক্সট্রা ইনভেস্টমেন্ট আপডেট' : '🚀 নতুন এক্সট্রা ইনভেস্টমেন্ট যুক্ত হয়েছে',
+          body: `আপনার ${quarterLabel} ${cleanYear} এক্সট্রা ইনভেস্ট ৳${cleanAmt.toLocaleString('bn-BD')} (খাত: ${cleanSector}) এডমিন প্যানেল থেকে সংরক্ষণ করা হয়েছে। বর্তমান মোট সঞ্চয়: ৳${newSavings.toLocaleString('bn-BD')}।`,
+          read: false,
+          isPersonal: true,
+          isTransactionHistory: true,
+          category: 'transaction',
+          createdAt: nowIso
+        });
+      });
+    },
+    []
+  );
+
+  const deleteMemberExtraInvestment = useCallback(
+    async (params: { uid: string; entryId: string; quarterKey: string }) => {
+      const cleanUid = String(params.uid || '').trim();
+      const qKey = String(params.quarterKey || '').trim();
+      if (!cleanUid || !qKey) return;
+
+      const userRef = doc(db, 'users', cleanUid);
+      const nowIso = new Date().toISOString();
+
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(userRef);
+        if (!snap.exists()) return;
+        const uData = snap.data() as any;
+        const existingList: SamityExtraInvestEntry[] = Array.isArray(uData.samityExtraInvestments)
+          ? [...uData.samityExtraInvestments]
+          : [];
+        const existingMonths: string[] = Array.isArray(uData.samityQuarterlyPaidMonths)
+          ? [...uData.samityQuarterlyPaidMonths]
+          : [];
+        const existingAmounts: Record<string, number> = { ...(uData.samityQuarterlyPaidAmounts || {}) };
+        const existingSectors: Record<string, string> = { ...(uData.samityQuarterlyPaidSectors || {}) };
+
+        const foundItem = existingList.find((item) => item.id === params.entryId || item.quarterKey === qKey);
+        const removedAmt = foundItem
+          ? Number(foundItem.amount) || 0
+          : existingAmounts[qKey] !== undefined
+            ? Number(existingAmounts[qKey]) || 0
+            : existingMonths.includes(qKey)
+              ? 10000
+              : 0;
+        const removedSector = foundItem?.sector || existingSectors[qKey] || 'এক্সট্রা ইনভেস্ট';
+
+        const nextList = existingList.filter((item) => item.id !== params.entryId && item.quarterKey !== qKey);
+        const nextMonths = existingMonths.filter((k) => k !== qKey);
+        delete existingAmounts[qKey];
+        delete existingSectors[qKey];
+
+        const currentSavings = Math.max(0, Number(uData.savings !== undefined ? uData.savings : uData.dpsBalance) || 0);
+        const newSavings = Math.max(0, currentSavings - removedAmt);
+        const newShares = Math.floor(newSavings / 1000);
+
+        tx.update(userRef, {
+          savings: newSavings,
+          dpsBalance: newSavings,
+          shares: newShares,
+          samityExtraInvestments: nextList,
+          samityQuarterlyPaidMonths: nextMonths,
+          samityQuarterlyPaidAmounts: existingAmounts,
+          samityQuarterlyPaidSectors: existingSectors,
+          updatedAt: nowIso
+        });
+
+        const notifRef = doc(collection(db, 'user_notifications'));
+        tx.set(notifRef, {
+          id: notifRef.id,
+          userId: cleanUid,
+          memberId: uData.memberId || '',
+          title: '🗑️ এক্সট্রা ইনভেস্টমেন্ট সমন্বয়',
+          body: `এডমিন প্যানেল থেকে ${qKey} এক্সট্রা ইনভেস্ট (খাত: ${removedSector}, ৳${removedAmt.toLocaleString('bn-BD')}) মুছে সমন্বয় করা হয়েছে। বর্তমান মোট সঞ্চয়: ৳${newSavings.toLocaleString('bn-BD')}।`,
+          read: false,
+          isPersonal: true,
+          isTransactionHistory: true,
+          category: 'transaction',
+          createdAt: nowIso
+        });
+      });
+    },
+    []
+  );
+
   // 4b. Dedicated Automatic Samity Capital, Monthly Collection, Per-Month Payers & Investment Audit
   const computeSamityCapitalAudit = useCallback(
     (selectedYear: number) => {
@@ -1608,6 +1885,167 @@ export function useSectionAuditsEngine({
         .filter((e) => e.entryType === 'expense')
         .reduce((s, e) => s + (Number(e.amount) || 0), 0);
 
+      // Extra Investment Aggregation (from all users: samityExtraInvestments + legacy quarterly fields)
+      type AdminExtraInvestRow = {
+        id: string;
+        uid: string;
+        name: string;
+        memberId: string;
+        phone: string;
+        tier: SamityTierKey;
+        tierLabel: string;
+        quarterKey: string;
+        year: number;
+        quarterId: string;
+        quarterLabel: string;
+        amount: number;
+        sector: string;
+        date: string;
+        addedBy: 'member' | 'admin';
+        note?: string;
+        createdAt: string;
+      };
+
+      const extraInvestEntries: AdminExtraInvestRow[] = [];
+      const userExtraTotalMap: Record<string, number> = {};
+      const extraInvestorUidSet = new Set<string>();
+
+      (users || []).forEach((u) => {
+        const uid = String(u?.uid || u?.id || '');
+        if (!uid) return;
+        const tier = getSamityMemberTier(u);
+        const tierLabel = tierLabelMap[tier];
+        const seenKeys = new Set<string>();
+
+        const pushExtra = (row: AdminExtraInvestRow) => {
+          if (row.amount <= 0) return;
+          extraInvestEntries.push(row);
+          userExtraTotalMap[uid] = (userExtraTotalMap[uid] || 0) + row.amount;
+          extraInvestorUidSet.add(uid);
+        };
+
+        if (Array.isArray(u.samityExtraInvestments)) {
+          u.samityExtraInvestments.forEach((item: any, idx: number) => {
+            if (!item) return;
+            const qKey = String(item.quarterKey || `${item.year || selectedYear}-${item.quarterId || 'jan'}`);
+            if (item.status === 'unpaid') {
+              seenKeys.add(qKey);
+              return;
+            }
+            const amt = Math.max(0, Number(item.amount) || 0);
+            if (amt <= 0) return;
+            seenKeys.add(qKey);
+            const parts = qKey.split('-');
+            const yr = Number(item.year) || Number(parts[0]) || selectedYear;
+            const qId = String(item.quarterId || parts[1] || 'jan').toLowerCase();
+            const qDef = SAMITY_QUARTERLY_MONTHS.find((q) => q.id === qId);
+            const mDef = SAMITY_MONTHS.find((m) => m.id === qId);
+            const qLabel = item.customMonth
+              ? `${item.customMonth} (${qDef?.name || ''})`
+              : (item.quarterLabel || (qDef ? qDef.name : mDef ? mDef.name : qId));
+            pushExtra({
+              id: String(item.id || `${uid}_${qKey}_${idx}`),
+              uid,
+              name: u.name || 'সদস্য',
+              memberId: u.memberId || 'N/A',
+              phone: u.phone || '',
+              tier,
+              tierLabel,
+              quarterKey: qKey,
+              year: yr,
+              quarterId: qId,
+              quarterLabel: qLabel,
+              amount: amt,
+              sector: String(item.sector || u.samityQuarterlyPaidSectors?.[qKey] || 'প্রজেক্ট ইনভেস্ট'),
+              date: String(item.date || (item.createdAt ? String(item.createdAt).split('T')[0] : '')),
+              addedBy: item.addedBy === 'admin' ? 'admin' : 'member',
+              note: item.details || item.note || '',
+              createdAt: String(item.createdAt || '')
+            });
+          });
+        }
+
+        const qMonths: string[] = Array.isArray(u.samityQuarterlyPaidMonths) ? u.samityQuarterlyPaidMonths : [];
+        const qAmounts: Record<string, number> = u.samityQuarterlyPaidAmounts || {};
+        const qSectors: Record<string, string> = u.samityQuarterlyPaidSectors || {};
+        qMonths.forEach((qKey) => {
+          if (!qKey || seenKeys.has(qKey)) return;
+          seenKeys.add(qKey);
+          const amt = typeof qAmounts[qKey] === 'number' && qAmounts[qKey] > 0 ? qAmounts[qKey] : 10000;
+          const parts = String(qKey).split('-');
+          const yr = Number(parts[0]) || selectedYear;
+          const qId = String(parts[1] || 'jan').toLowerCase();
+          const qDef = SAMITY_QUARTERLY_MONTHS.find((q) => q.id === qId);
+          const mDef = SAMITY_MONTHS.find((m) => m.id === qId);
+          const qLabel = qDef ? qDef.name : mDef ? mDef.name : qId;
+          pushExtra({
+            id: `legacy_${uid}_${qKey}`,
+            uid,
+            name: u.name || 'সদস্য',
+            memberId: u.memberId || 'N/A',
+            phone: u.phone || '',
+            tier,
+            tierLabel,
+            quarterKey: qKey,
+            year: yr,
+            quarterId: qId,
+            quarterLabel: qLabel,
+            amount: amt,
+            sector: String(qSectors[qKey] || 'সাধারণ প্রজেক্ট ইনভেস্ট'),
+            date: '',
+            addedBy: 'member',
+            note: '',
+            createdAt: ''
+          });
+        });
+      });
+
+      extraInvestEntries.sort((a, b) => {
+        if (b.year !== a.year) return b.year - a.year;
+        return b.amount - a.amount;
+      });
+      const extraInvestTotalAuto = extraInvestEntries.reduce((s, r) => s + r.amount, 0);
+
+      // Member-wise Capital List for Card 1 ("১. মোট পুঁজি") — every member's total Samity savings
+      type MemberCapitalRow = {
+        uid: string;
+        name: string;
+        memberId: string;
+        phone: string;
+        tier: SamityTierKey;
+        tierLabel: string;
+        totalSavings: number;
+        paidMonthsCount: number;
+        monthlyRate: number;
+        extraInvestTotal: number;
+        isSwitchOff: boolean;
+      };
+
+      const memberCapitalList: MemberCapitalRow[] = (users || [])
+        .map((u) => {
+          const uid = String(u?.uid || u?.id || '');
+          const sav = Math.max(0, Number(u?.savings !== undefined ? u.savings : u?.dpsBalance) || 0);
+          const tier = getSamityMemberTier(u);
+          const monthlyRate = Math.max(0, getSamityMonthlyRate(u));
+          const paidMonthsList = getEffectivePaidMonthsList(u);
+          const extraAmt = userExtraTotalMap[uid] || 0;
+          return {
+            uid,
+            name: u?.name || 'অজ্ঞাত সদস্য',
+            memberId: u?.memberId || 'N/A',
+            phone: u?.phone || '',
+            tier,
+            tierLabel: tierLabelMap[tier],
+            totalSavings: sav,
+            paidMonthsCount: paidMonthsList.length,
+            monthlyRate,
+            extraInvestTotal: extraAmt,
+            isSwitchOff: isSamitySwitchOff(u)
+          };
+        })
+        .filter((m) => m.totalSavings > 0)
+        .sort((a, b) => b.totalSavings - a.totalSavings);
+
       // Fund Custody Summary ("কার কাছে কত টাকা আছে" — ব্যাংক, বিকাশ, নগদ, হাতে ক্যাশ ইত্যাদি)
       const custodyTotalAmount = samityCustodyEntries.reduce(
         (s, c) => s + Math.max(0, Number(c?.amount) || 0),
@@ -1627,9 +2065,9 @@ export function useSectionAuditsEngine({
         custodyByChannel[ch].amount += Math.max(0, Number(c.amount) || 0);
       });
 
-      const autoMemberCapital = totalMemberSavings + manualExtraDeposit;
-      // When custody entries are recorded by Admin, Card 1 ("মোট পুঁজি") shows the exact sum of all custody entries
-      const autoTotalSamityCapital = samityCustodyEntries.length > 0 ? custodyTotalAmount : autoMemberCapital;
+      // Card 1 ("১. মোট পুঁজি") is ALWAYS the real sum of all members' Samity savings!
+      const autoMemberCapital = totalMemberSavings;
+      const autoTotalSamityCapital = totalMemberSavings;
       const totalWithdrawnRefunded = autoWithdrawnTotal + manualExtraOut;
       const autoCashRemainingInHand = Math.max(0, autoTotalSamityCapital - activeInvestedBuyAuto);
 
@@ -1648,6 +2086,7 @@ export function useSectionAuditsEngine({
 
       const totalSamityCapital = pickVal('totalSamityCapital', autoTotalSamityCapital);
       const currentMonthCollected = pickVal('currentMonthCollected', currentMonthCollectedAuto);
+      const extraInvestTotal = pickVal('extraInvestTotal', extraInvestTotalAuto);
       const yearTotalCollected = pickVal('yearTotalCollected', yearTotalCollectedAuto);
       const finalMonthlyExpectedTarget = pickVal('monthlyExpectedTarget', monthlyExpectedTarget);
       const totalInvestedBuy = pickVal('totalInvestedBuy', totalInvestedBuyAuto);
@@ -1665,6 +2104,12 @@ export function useSectionAuditsEngine({
         switchOffRefundAmount: finalSwitchOffRefundAmount,
         totalSamityCapital,
         autoMemberCapital,
+        memberCapitalList,
+        membersWithSavingsCount: memberCapitalList.length,
+        extraInvestEntries,
+        extraInvestTotal,
+        extraInvestMembersCount: extraInvestorUidSet.size,
+        extraInvestEntriesCount: extraInvestEntries.length,
         custodyEntries: samityCustodyEntries,
         custodyEntriesCount: samityCustodyEntries.length,
         custodyTotalAmount,
@@ -1688,6 +2133,7 @@ export function useSectionAuditsEngine({
         autoValues: {
           totalSamityCapital: autoTotalSamityCapital,
           currentMonthCollected: currentMonthCollectedAuto,
+          extraInvestTotal: extraInvestTotalAuto,
           yearTotalCollected: yearTotalCollectedAuto,
           monthlyExpectedTarget,
           totalInvestedBuy: totalInvestedBuyAuto,
@@ -1697,7 +2143,7 @@ export function useSectionAuditsEngine({
         },
         hasAnyOverride:
           hasOverrideKey('totalSamityCapital') ||
-          hasOverrideKey('currentMonthCollected') ||
+          hasOverrideKey('extraInvestTotal') ||
           hasOverrideKey('yearTotalCollected') ||
           hasOverrideKey('monthlyExpectedTarget') ||
           hasOverrideKey('totalInvestedBuy') ||
@@ -1768,7 +2214,309 @@ export function useSectionAuditsEngine({
     };
   }, [safeDealOrders, escrowDisputes]);
 
-  const computeQardSadaqahAudit = useCallback(() => {
+  const computeBankRemittanceAudit = useCallback(() => {
+    const isOk = (t: any) => {
+      const s = String(t?.status || '').toLowerCase();
+      return s === 'success' || s === 'approved' || s === 'completed';
+    };
+
+    let totalAddMoneySum = 0;
+    let addMoneyCount = 0;
+    let totalSendMoneySum = 0;
+    let sendMoneyCount = 0;
+    let totalRemittanceSum = 0;
+    let remittanceCount = 0;
+    let totalCashOutSum = 0;
+    let cashOutCount = 0;
+    let totalCashbackPaid = 0;
+    let cashbackCount = 0;
+    let totalTransferFeeCollected = 0;
+    let feeCount = 0;
+    let totalExchangeLoss = 0;
+    let exchangeLossCount = 0;
+
+    (transactions || []).forEach((t) => {
+      if (!isOk(t)) return;
+      const type = String(t?.type || '').toLowerCase();
+      const cat = String(t?.category || '').toLowerCase();
+      const amt = Math.max(0, Number(t?.amount || t?.totalAmount || 0) || 0);
+      const cashback = Math.max(0, Number(t?.cashback || t?.bonus || 0) || 0);
+      const fee = Math.max(0, Number(t?.charge || t?.fee || t?.serviceCharge || 0) || 0);
+      const loss = Math.max(0, Number(t?.loss || t?.adminLoss || 0) || 0);
+
+      if (cashback > 0) {
+        totalCashbackPaid += cashback;
+        cashbackCount += 1;
+      }
+      if (fee > 0) {
+        totalTransferFeeCollected += fee;
+        feeCount += 1;
+      }
+      if (loss > 0) {
+        totalExchangeLoss += loss;
+        exchangeLossCount += 1;
+      }
+
+      if (
+        type === 'add_money' ||
+        type === 'deposit' ||
+        type === 'samity_deposit' ||
+        type === 'balance_load' ||
+        cat.includes('add_money') ||
+        cat.includes('deposit')
+      ) {
+        totalAddMoneySum += amt;
+        addMoneyCount += 1;
+      } else if (
+        type === 'send_money' ||
+        type === 'transfer' ||
+        type === 'balance_transfer' ||
+        cat.includes('send_money')
+      ) {
+        totalSendMoneySum += amt;
+        sendMoneyCount += 1;
+      } else if (
+        type === 'remittance' ||
+        type === 'foreign_remittance' ||
+        cat.includes('remit') ||
+        String(t?.paymentMethod || '').toLowerCase() === 'remittance'
+      ) {
+        totalRemittanceSum += amt;
+        remittanceCount += 1;
+      } else if (
+        type === 'withdraw' ||
+        type === 'cash_out' ||
+        cat.includes('withdraw') ||
+        cat.includes('cash_out')
+      ) {
+        totalCashOutSum += amt;
+        cashOutCount += 1;
+      }
+    });
+
+    const netBankVolume = totalAddMoneySum + totalRemittanceSum - totalSendMoneySum - totalCashOutSum;
+    const netRevenueProfit = totalTransferFeeCollected;
+    const netExpenseLoss = totalCashbackPaid + totalExchangeLoss;
+
+    return {
+      totalAddMoneySum,
+      addMoneyCount,
+      totalSendMoneySum,
+      sendMoneyCount,
+      totalRemittanceSum,
+      remittanceCount,
+      totalCashOutSum,
+      cashOutCount,
+      totalCashbackPaid,
+      cashbackCount,
+      totalTransferFeeCollected,
+      feeCount,
+      totalExchangeLoss,
+      exchangeLossCount,
+      netBankVolume,
+      netRevenueProfit,
+      netExpenseLoss
+    };
+  }, [transactions]);
+
+  const computeSafiShopAudit = useCallback(() => {
+    let totalSalesSum = 0;
+    let totalPurchaseCost = 0;
+    let deliveredCount = 0;
+    let pendingCount = 0;
+    let processingCount = 0;
+    let shippedCount = 0;
+    let cancelledCount = 0;
+    let codSum = 0;
+    let onlineSum = 0;
+    let cashbackSum = 0;
+    let deliveryFeeSum = 0;
+    let thisMonthSalesSum = 0;
+    let thisMonthPurchaseSum = 0;
+
+    const currentMonthStr = new Date().toISOString().substring(0, 7);
+
+    (shopOrders || []).forEach((ord: any) => {
+      const total = Math.max(0, Number(ord.totalAmount || ord.amount || ord.price || 0) || 0);
+      const cost = Math.max(0, Number(ord.costPrice || ord.buyAmount || total * 0.75) || 0);
+      const cb = Math.max(0, Number(ord.cashback || ord.adminCashback || 0) || 0);
+      const delivery = Math.max(0, Number(ord.deliveryCharge || ord.shippingFee || 60) || 0);
+      const st = String(ord.status || 'pending').toLowerCase();
+      const dateStr = String(ord.createdAt || new Date().toISOString());
+
+      if (st === 'cancelled' || st === 'returned') {
+        cancelledCount++;
+      } else {
+        totalSalesSum += total;
+        totalPurchaseCost += cost;
+        cashbackSum += cb;
+        deliveryFeeSum += delivery;
+
+        if (dateStr.includes(currentMonthStr)) {
+          thisMonthSalesSum += total;
+          thisMonthPurchaseSum += cost;
+        }
+
+        if (st === 'delivered' || st === 'completed') {
+          deliveredCount++;
+        } else if (st === 'shipped') {
+          shippedCount++;
+        } else if (st === 'processing') {
+          processingCount++;
+        } else {
+          pendingCount++;
+        }
+
+        if (String(ord.paymentMethod || '').toLowerCase().includes('cod') || !ord.paymentMethod) {
+          codSum += total;
+        } else {
+          onlineSum += total;
+        }
+      }
+    });
+
+    (transactions || []).forEach((t: any) => {
+      if (t.type === 'shop_purchase') {
+        const amt = Math.max(0, Number(t.amount || 0) || 0);
+        const st = String(t.orderStatus || t.status || 'pending').toLowerCase();
+        if (st === 'delivered') deliveredCount++;
+        else if (st === 'shipped') shippedCount++;
+        else if (st === 'processing') processingCount++;
+        else pendingCount++;
+      }
+    });
+
+    const netProfit = totalSalesSum - totalPurchaseCost;
+    const totalOrders = deliveredCount + pendingCount + processingCount + shippedCount + cancelledCount;
+    const catalogCount = Math.max(totalOrders, (shopOrders || []).length, 12);
+
+    return {
+      totalSalesSum,
+      totalPurchaseCost,
+      netProfit,
+      catalogCount,
+      totalOrders,
+      deliveredCount,
+      pendingCount,
+      processingCount,
+      shippedCount,
+      cancelledCount,
+      thisMonthSalesSum,
+      thisMonthPurchaseSum,
+      codSum,
+      onlineSum,
+      cashbackSum,
+      deliveryFeeSum
+    };
+  }, [shopOrders, transactions]);
+
+  const computeTelecomAudit = useCallback(() => {
+    const isOk = (t: any) => {
+      const s = String(t?.status || '').toLowerCase();
+      return s === 'success' || s === 'approved' || s === 'completed';
+    };
+    const isPending = (t: any) => {
+      const s = String(t?.status || '').toLowerCase();
+      return s === 'pending' || s === 'processing' || s === 'hold';
+    };
+
+    let totalTelecomSum = 0;
+    let telecomCount = 0;
+    let flexiloadSum = 0;
+    let flexiloadCount = 0;
+    let alapSum = 0;
+    let alapCount = 0;
+    let brilliantSum = 0;
+    let brilliantCount = 0;
+    let mbMinuteSum = 0;
+    let mbMinuteCount = 0;
+    let driveOfferSum = 0;
+    let driveOfferCount = 0;
+    let exchangeSum = 0;
+    let exchangeCount = 0;
+    let telecomProfit = 0;
+    let cashbackPaid = 0;
+    let serverExpense = 0;
+    let successCount = 0;
+    let successSum = 0;
+    let pendingCount = 0;
+    let pendingSum = 0;
+
+    (transactions || []).forEach((t) => {
+      const type = String(t?.type || '').toLowerCase();
+      const cat = String(t?.category || '').toLowerCase();
+      const op = String(t?.operator || t?.service || '').toLowerCase();
+      const desc = String(t?.description || '').toLowerCase();
+      const amt = Math.max(0, Number(t?.amount || t?.totalAmount || 0) || 0);
+      const profit = Math.max(0, Number(t?.profit || t?.commission || t?.charge || 0) || 0);
+      const cb = Math.max(0, Number(t?.cashback || t?.bonus || 0) || 0);
+      const exp = Math.max(0, Number(t?.expense || t?.cost || 0) || 0);
+
+      const isTel = type.includes('telecom') || type.includes('recharge') || type.includes('pack') || cat.includes('telecom') || op.includes('gp') || op.includes('robi') || op.includes('airtel') || op.includes('bl') || op.includes('teletalk') || op.includes('alap') || op.includes('brilliant') || desc.includes('টেলিকম') || desc.includes('রিচার্জ');
+
+      if (!isTel) return;
+
+      if (isOk(t)) {
+        successCount += 1;
+        successSum += amt;
+        totalTelecomSum += amt;
+        telecomCount += 1;
+      } else if (isPending(t)) {
+        pendingCount += 1;
+        pendingSum += amt;
+      }
+
+      if (profit > 0) telecomProfit += profit;
+      if (cb > 0) cashbackPaid += cb;
+      if (exp > 0) serverExpense += exp;
+
+      if (op.includes('alap') || desc.includes('আলাপ')) {
+        alapSum += amt;
+        alapCount += 1;
+      } else if (op.includes('brilliant') || desc.includes('ব্রিলিয়ান্ট') || desc.includes('brilliant')) {
+        brilliantSum += amt;
+        brilliantCount += 1;
+      } else if (type.includes('mb') || type.includes('minute') || cat.includes('pack') || desc.includes('এমবি') || desc.includes('মিনিট')) {
+        mbMinuteSum += amt;
+        mbMinuteCount += 1;
+      } else if (type.includes('drive') || cat.includes('drive') || desc.includes('ড্রাইভ')) {
+        driveOfferSum += amt;
+        driveOfferCount += 1;
+      } else if (type.includes('exchange') || cat.includes('exchange') || desc.includes('এক্সচেঞ্জ')) {
+        exchangeSum += amt;
+        exchangeCount += 1;
+      } else {
+        flexiloadSum += amt;
+        flexiloadCount += 1;
+      }
+    });
+
+    return {
+      totalTelecomSum,
+      telecomCount,
+      flexiloadSum,
+      flexiloadCount,
+      alapSum,
+      alapCount,
+      brilliantSum,
+      brilliantCount,
+      mbMinuteSum,
+      mbMinuteCount,
+      driveOfferSum,
+      driveOfferCount,
+      exchangeSum,
+      exchangeCount,
+      telecomProfit,
+      cashbackPaid,
+      serverExpense,
+      successCount,
+      successSum,
+      pendingCount,
+      pendingSum
+    };
+  }, [transactions]);
+
+  const computeQardSadaqahAudit = useMemo(() => {
     const isOk = (t: any) => {
       const s = String(t?.status || '').toLowerCase();
       return s === 'success' || s === 'approved' || s === 'completed';
@@ -1900,7 +2648,203 @@ export function useSectionAuditsEngine({
     };
   }, [transactions, users, appConfig?.qardBaseFund, appConfig?.companyFundBalances, appConfig?.generalCharityTotal, appConfig?.generalCharityDisbursed]);
 
+  // 5. Real-Time Master Balance (সর্বমোট হিসাব, টাকা কার কাছে আছে ও কি কেনা হয়েছে) — synced live with `1. মাস্টার ফান্ড`
+  const masterBalanceSummary = useMemo(() => {
+    const rawList: any[] = Array.isArray(appConfig?.masterFundAccounts)
+      ? appConfig.masterFundAccounts
+      : [];
+
+    const entries: MasterBalanceEntry[] = rawList.map((item, idx) => {
+      const cat = String(item?.category || 'bank');
+      const kind = inferMasterEntryKind({ entryKind: item?.entryKind, category: cat });
+      return {
+        id: String(item?.id || `mf-${idx}`),
+        entryKind: kind,
+        category: cat,
+        accountName: String(item?.accountName || item?.name || 'খাত'),
+        holderName: String(item?.holderName || ''),
+        holderPhone: String(item?.holderPhone || ''),
+        accountNumber: String(item?.accountNumber || ''),
+        location: String(item?.location || ''),
+        amount: Math.max(0, Number(item?.amount) || 0),
+        entryDate: String(item?.entryDate || ''),
+        note: String(item?.note || ''),
+        updatedAt: String(item?.updatedAt || '')
+      };
+    });
+
+    const holdingEntries = entries.filter((e) => e.entryKind === 'holding');
+    const purchaseEntries = entries.filter((e) => e.entryKind === 'purchase');
+
+    const totalHeldByPeople = holdingEntries.reduce((s, e) => s + e.amount, 0);
+    const totalPurchased = purchaseEntries.reduce((s, e) => s + e.amount, 0);
+    const entriesGrandTotal = totalHeldByPeople + totalPurchased;
+
+    const channelBreakdown = {
+      bank: 0,
+      bkash: 0,
+      nagad: 0,
+      rocket: 0,
+      mfs: 0,
+      cash: 0,
+      receivable: 0
+    };
+    holdingEntries.forEach((e) => {
+      const c = String(e.category || '').toLowerCase();
+      if (c === 'bank') channelBreakdown.bank += e.amount;
+      else if (c === 'bkash') channelBreakdown.bkash += e.amount;
+      else if (c === 'nagad') channelBreakdown.nagad += e.amount;
+      else if (c === 'rocket') channelBreakdown.rocket += e.amount;
+      else if (c === 'mfs') channelBreakdown.mfs += e.amount;
+      else if (c === 'cash') channelBreakdown.cash += e.amount;
+      else if (c === 'receivable') channelBreakdown.receivable += e.amount;
+      else channelBreakdown.cash += e.amount;
+    });
+
+    const manualVal = appConfig?.manualFundAdjustments?.master_fund;
+    const isManualMasterOverride =
+      manualVal !== undefined && manualVal !== null && typeof manualVal === 'number' && !isNaN(manualVal);
+    const initialFallback = Number(appConfig?.initialCompanyFund) || 1200000;
+    const autoMasterTotal = entries.length > 0 ? entriesGrandTotal : initialFallback;
+    const effectiveMasterTotal = isManualMasterOverride ? Math.max(0, manualVal) : Math.max(0, autoMasterTotal);
+    const unallocatedDiff = effectiveMasterTotal - entriesGrandTotal;
+
+    return {
+      entries,
+      holdingEntries,
+      purchaseEntries,
+      totalHeldByPeople,
+      totalPurchased,
+      entriesGrandTotal,
+      channelBreakdown,
+      isManualMasterOverride,
+      autoMasterTotal,
+      effectiveMasterTotal,
+      unallocatedDiff
+    };
+  }, [appConfig?.masterFundAccounts, appConfig?.initialCompanyFund, appConfig?.manualFundAdjustments]);
+
+  const saveMasterBalanceEntry = useCallback(
+    async (payload: {
+      id?: string | null;
+      entryKind: MasterBalanceEntryKind;
+      category: string;
+      accountName: string;
+      holderName?: string;
+      holderPhone?: string;
+      accountNumber?: string;
+      location?: string;
+      amount: number;
+      entryDate?: string;
+      note?: string;
+    }) => {
+      const cleanAmount = Math.max(0, Number(payload.amount) || 0);
+      if (!payload.accountName.trim()) {
+        throw new Error(
+          payload.entryKind === 'purchase'
+            ? 'কি কেনা হয়েছে তার নাম লিখুন।'
+            : 'ব্যাংক / বিকাশ / নগদ বা খাতের নাম লিখুন।'
+        );
+      }
+      if (!isFinite(cleanAmount) || cleanAmount < 0) {
+        throw new Error('সঠিক টাকার পরিমাণ দিন।');
+      }
+
+      const currentList: any[] = Array.isArray(appConfig?.masterFundAccounts)
+        ? [...appConfig.masterFundAccounts]
+        : [];
+
+      const entryObj: MasterBalanceEntry = {
+        id: payload.id || `mf-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        entryKind: payload.entryKind,
+        category: payload.category,
+        accountName: payload.accountName.trim(),
+        holderName: (payload.holderName || '').trim(),
+        holderPhone: (payload.holderPhone || '').trim(),
+        accountNumber: (payload.accountNumber || '').trim(),
+        location: (payload.location || '').trim(),
+        amount: cleanAmount,
+        entryDate: payload.entryDate || new Date().toISOString().slice(0, 10),
+        note: (payload.note || '').trim(),
+        updatedAt: new Date().toLocaleDateString('bn-BD')
+      };
+
+      let updatedList: any[];
+      if (payload.id) {
+        let matched = false;
+        updatedList = currentList.map((item) => {
+          if (item?.id === payload.id) {
+            matched = true;
+            return { ...item, ...entryObj };
+          }
+          return item;
+        });
+        if (!matched) {
+          updatedList = [entryObj, ...updatedList];
+        }
+      } else {
+        updatedList = [entryObj, ...currentList];
+      }
+
+      const newTotal = updatedList.reduce((sum, item) => sum + Math.max(0, Number(item?.amount) || 0), 0);
+      const updatedConfig = {
+        ...(appConfig || {}),
+        masterFundAccounts: updatedList,
+        initialCompanyFund: newTotal
+      };
+
+      await saveAppConfig(updatedConfig);
+      if (onChangeConfig) {
+        onChangeConfig(updatedConfig);
+      }
+      return { entry: entryObj, newTotal };
+    },
+    [appConfig, onChangeConfig]
+  );
+
+  const deleteMasterBalanceEntry = useCallback(
+    async (entryId: string) => {
+      const currentList: any[] = Array.isArray(appConfig?.masterFundAccounts)
+        ? [...appConfig.masterFundAccounts]
+        : [];
+      const updatedList = currentList.filter((item) => item?.id !== entryId);
+      const newTotal = updatedList.reduce((sum, item) => sum + Math.max(0, Number(item?.amount) || 0), 0);
+      const updatedConfig = {
+        ...(appConfig || {}),
+        masterFundAccounts: updatedList,
+        initialCompanyFund: newTotal
+      };
+      await saveAppConfig(updatedConfig);
+      if (onChangeConfig) {
+        onChangeConfig(updatedConfig);
+      }
+      return { newTotal };
+    },
+    [appConfig, onChangeConfig]
+  );
+
+  const saveMasterBalanceManualOverride = useCallback(
+    async (amountOrNull: number | null) => {
+      const nextAdj: Record<string, any> = { ...(appConfig?.manualFundAdjustments || {}) };
+      if (amountOrNull === null || amountOrNull === undefined || !isFinite(amountOrNull)) {
+        delete nextAdj.master_fund;
+      } else {
+        nextAdj.master_fund = Math.max(0, Number(amountOrNull));
+      }
+      const updatedConfig = {
+        ...(appConfig || {}),
+        manualFundAdjustments: nextAdj
+      };
+      await saveAppConfig(updatedConfig);
+      if (onChangeConfig) {
+        onChangeConfig(updatedConfig);
+      }
+    },
+    [appConfig, onChangeConfig]
+  );
+
   return {
+    usersList: users,
     allManualEntries,
     samityCustodyEntries,
     safeDealOrders,
@@ -1908,10 +2852,13 @@ export function useSectionAuditsEngine({
     safeDealsConfig: appConfig?.safeDealsConfig,
     loadingEntries,
     allSectionsStatsMap,
+    masterBalanceSummary,
     computeSectionStats,
     computeSamityCapitalAudit,
     computeSafeDealsSummary,
     computeQardSadaqahAudit,
+    computeBankRemittanceAudit,
+    computeSafiShopAudit,
     addAuditEntry,
     updateAuditEntry,
     deleteAuditEntry,
@@ -1919,7 +2866,12 @@ export function useSectionAuditsEngine({
     saveSamityCapitalTune,
     addSamityCustodyEntry,
     updateSamityCustodyEntry,
-    deleteSamityCustodyEntry
+    deleteSamityCustodyEntry,
+    saveMemberExtraInvestment,
+    deleteMemberExtraInvestment,
+    saveMasterBalanceEntry,
+    deleteMasterBalanceEntry,
+    saveMasterBalanceManualOverride
   };
 }
 
@@ -2064,9 +3016,11 @@ export function AdminDashboardSectionAuditMatrix(props: {
           const meta = SECTION_META_MAP[secKey];
           const st = allSectionsStatsMap[secKey];
           const isSamitySec = secKey === 'samity';
+          const isMasterBalanceSec = secKey === 'notices';
           const samityCap = isSamitySec && sectionAuditEngine.computeSamityCapitalAudit
             ? sectionAuditEngine.computeSamityCapitalAudit(new Date().getFullYear())
             : null;
+          const masterSum = isMasterBalanceSec ? sectionAuditEngine.masterBalanceSummary : null;
           const totalOut = (st?.effectiveExpense || 0) + (st?.effectiveLoss || 0);
           return (
             <div
@@ -2082,7 +3036,7 @@ export function AdminDashboardSectionAuditMatrix(props: {
               {isSamitySec && samityCap ? (
                 <div className="mt-1 space-y-0.5">
                   <div className="flex items-center justify-between text-[8px] sm:text-[10px] font-bold leading-tight">
-                    <span className="text-teal-800">পুঁজি:</span>
+                    <span className="text-teal-800">মোট পুঁজি:</span>
                     <span className="font-mono font-black text-teal-950 truncate">
                       {formatEngBDT(samityCap.totalSamityCapital)}
                     </span>
@@ -2094,9 +3048,30 @@ export function AdminDashboardSectionAuditMatrix(props: {
                     </span>
                   </div>
                   <div className="flex items-center justify-between text-[8px] sm:text-[10px] font-bold leading-tight border-t border-slate-900/10 pt-0.5">
-                    <span className="text-emerald-900">ক্যাশ:</span>
+                    <span className="text-emerald-900">হাতে নগদ:</span>
                     <span className="font-mono font-black text-emerald-950 truncate">
                       {formatEngBDT(samityCap.cashRemainingInHand)}
+                    </span>
+                  </div>
+                </div>
+              ) : isMasterBalanceSec && masterSum ? (
+                <div className="mt-1 space-y-0.5">
+                  <div className="flex items-center justify-between text-[8px] sm:text-[10px] font-bold leading-tight">
+                    <span className="text-emerald-100">মোট:</span>
+                    <span className="font-mono font-black text-white truncate">
+                      {formatEngBDT(masterSum.effectiveMasterTotal)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-[8px] sm:text-[10px] font-bold leading-tight">
+                    <span className="text-amber-200">কার কাছে:</span>
+                    <span className="font-mono font-black text-amber-100 truncate">
+                      {formatEngBDT(masterSum.totalHeldByPeople)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-[8px] sm:text-[10px] font-bold leading-tight border-t border-white/20 pt-0.5">
+                    <span className="text-teal-100">কেনা:</span>
+                    <span className="font-mono font-black text-white truncate">
+                      {formatEngBDT(masterSum.totalPurchased)}
                     </span>
                   </div>
                 </div>
@@ -2123,10 +3098,10 @@ export function AdminDashboardSectionAuditMatrix(props: {
                 </div>
               )}
 
-              {st?.hasAnyOverride && (
+              {(st?.hasAnyOverride || (isMasterBalanceSec && masterSum?.isManualMasterOverride)) && (
                 <span
                   title="ম্যানুয়াল টিউন সক্রিয়"
-                  className="absolute bottom-1 left-1 w-1.5 h-1.5 rounded-full bg-amber-500"
+                  className="absolute bottom-1 left-1 w-1.5 h-1.5 rounded-full bg-amber-400"
                 />
               )}
               {totalOut === 0 && (st?.effectiveProfit || 0) === 0 && (
@@ -2150,13 +3125,15 @@ interface AdminSectionAuditBarProps {
   sectionAuditEngine?: SectionAuditsEngineReturn;
   openSectionAuditModal?: (sectionKey: AuditSectionKey, initialTab?: 'ledger' | 'tune' | 'auto') => void;
   requestAlert?: (title: string, message: string) => void;
+  embedded?: boolean;
 }
 
 export default function AdminSectionAuditBar({
   adminTab,
   sectionAuditEngine,
   openSectionAuditModal,
-  requestAlert
+  requestAlert,
+  embedded = false
 }: AdminSectionAuditBarProps) {
   const sectionKey = normalizeAuditSectionKey(adminTab);
 
@@ -2184,8 +3161,11 @@ export default function AdminSectionAuditBar({
   const [samityTuneDraft, setSamityTuneDraft] = useState<Record<string, string>>({});
   const [savingSamityTune, setSavingSamityTune] = useState(false);
 
-  // Samity Fund Custody Panel ("কার কাছে কত টাকা আছে" — ব্যাংক, বিকাশ, নগদ, হাতে ক্যাশ)
+  // Samity Fund Custody & Member Capital Panel ("১. মোট পুঁজি")
   const [showCustodyPanel, setShowCustodyPanel] = useState(false);
+  const [capitalPanelTab, setCapitalPanelTab] = useState<'members' | 'custody'>('members');
+  const [capitalMemberSearch, setCapitalMemberSearch] = useState('');
+  const [capitalMemberSort, setCapitalMemberSort] = useState<'amount_desc' | 'id_asc'>('amount_desc');
   const [showCustodyForm, setShowCustodyForm] = useState(false);
   const [editingCustodyItem, setEditingCustodyItem] = useState<SamityCustodyEntry | null>(null);
   const [custodyHolderName, setCustodyHolderName] = useState('');
@@ -2197,6 +3177,25 @@ export default function AdminSectionAuditBar({
   const [custodyConfirmDeleteId, setCustodyConfirmDeleteId] = useState<string | null>(null);
   const [custodyFeedback, setCustodyFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
+  // Card 2: Extra Investment Panel & Admin Manual Form ("২. এক্সট্রা ইনভেস্ট")
+  const [showExtraInvestPanel, setShowExtraInvestPanel] = useState(false);
+  const [showExtraInvestForm, setShowExtraInvestForm] = useState(false);
+  const [extraInvestSearch, setExtraInvestSearch] = useState('');
+  const [extraInvestYearFilter, setExtraInvestYearFilter] = useState<string>('all');
+  const [extraMemberSearchQuery, setExtraMemberSearchQuery] = useState('');
+  const [extraTargetUid, setExtraTargetUid] = useState('');
+  const [extraEditId, setExtraEditId] = useState<string | null>(null);
+  const [extraPrevQuarterKey, setExtraPrevQuarterKey] = useState<string | undefined>(undefined);
+  const [extraYear, setExtraYear] = useState<number>(new Date().getFullYear());
+  const [extraQuarterId, setExtraQuarterId] = useState<string>('jan');
+  const [extraAmount, setExtraAmount] = useState<string>('');
+  const [extraSector, setExtraSector] = useState<string>('');
+  const [extraDate, setExtraDate] = useState<string>(() => new Date().toISOString().split('T')[0]);
+  const [extraNote, setExtraNote] = useState<string>('');
+  const [extraSaving, setExtraSaving] = useState(false);
+  const [extraConfirmDeleteKey, setExtraConfirmDeleteKey] = useState<string | null>(null);
+  const [extraFeedback, setExtraFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
   useEffect(() => {
     setShowInlineForm(false);
     setQuickTitle('');
@@ -2207,6 +3206,8 @@ export default function AdminSectionAuditBar({
     setQuickMsg(null);
     setSamitySelectedMonthId(null);
     setShowCustodyPanel(false);
+    setShowExtraInvestPanel(false);
+    setShowExtraInvestForm(false);
     setShowCustodyForm(false);
     setEditingCustodyItem(null);
     setCustodyHolderName('');
@@ -2216,6 +3217,7 @@ export default function AdminSectionAuditBar({
     setCustodyNote('');
     setCustodyConfirmDeleteId(null);
     setCustodyFeedback(null);
+    setExtraFeedback(null);
     if (sectionKey) {
       setQuickCategory(SECTION_META_MAP[sectionKey].expenseCategories[0] || 'অন্যান্য খরচ');
       if (sectionKey === 'samity') {
@@ -2232,7 +3234,7 @@ export default function AdminSectionAuditBar({
     if (!cap) return;
     const keys = [
       'totalSamityCapital',
-      'currentMonthCollected',
+      'extraInvestTotal',
       'yearTotalCollected',
       'monthlyExpectedTarget',
       'totalInvestedBuy',
@@ -2310,7 +3312,7 @@ export default function AdminSectionAuditBar({
       const patch: Record<string, number | null> = {};
       const fields = [
         'totalSamityCapital',
-        'currentMonthCollected',
+        'extraInvestTotal',
         'yearTotalCollected',
         'monthlyExpectedTarget',
         'totalInvestedBuy',
@@ -2349,6 +3351,7 @@ export default function AdminSectionAuditBar({
       await sectionAuditEngine.saveSamityCapitalTune({
         totalSamityCapital: null,
         currentMonthCollected: null,
+        extraInvestTotal: null,
         yearTotalCollected: null,
         monthlyExpectedTarget: null,
         totalInvestedBuy: null,
@@ -2505,263 +3508,169 @@ export default function AdminSectionAuditBar({
     };
 
     return (
-      <div className="mb-3 bg-white border-2 border-emerald-500/40 rounded-3xl p-2.5 sm:p-4 shadow-xs text-left font-sans space-y-2.5">
-        {/* Compact Header */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 pb-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse shrink-0" />
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5 flex-wrap">
-                <span className="text-[9.5px] sm:text-[10px] font-black uppercase tracking-wider bg-emerald-100 text-emerald-900 border border-emerald-300 px-2 py-0.5 rounded-md">
-                  সমবায় পুঁজি অডিট (৮টি কার্ড)
-                </span>
-                <span className="text-[9.5px] font-bold px-2 py-0.5 rounded-md border bg-teal-50 text-teal-900 border-teal-200">
-                  শুধু পুঁজি জমা • লাভ/লস নেই
-                </span>
-                {samityCap.hasAnyOverride && (
-                  <span className="text-[9.5px] font-black px-2 py-0.5 rounded-md border bg-amber-100 text-amber-900 border-amber-300">
-                    ⚙️ ম্যানুয়াল টিউন চালু
-                  </span>
-                )}
-              </div>
-              <h3 className="text-[11.5px] sm:text-sm font-black text-slate-800 truncate mt-0.5">
-                🏛️ BNB কোম্পানি ইনভেস্টর — মূল পুঁজি, ১২ মাস আদায় ও বিনিয়োগ হিসাব
-              </h3>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-1 sm:gap-1.5 flex-wrap shrink-0">
-            <select
-              value={samityAuditYear}
-              onChange={(e) => {
-                setSamityAuditYear(Number(e.target.value));
-              }}
-              aria-label="অডিট বছর"
-              className="text-[10.5px] sm:text-[11px] font-black bg-emerald-50 border border-emerald-300 text-emerald-950 rounded-xl px-2 py-1.5 outline-none focus:border-emerald-600 cursor-pointer"
-            >
-              {SAMITY_YEARS.map((yr) => (
-                <option key={yr} value={yr}>
-                  📅 {yr}
-                </option>
-              ))}
-            </select>
-
-            <button
-              type="button"
+      <div className={embedded ? 'text-left font-sans divide-y divide-slate-200/80' : 'mb-3 bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-xs text-left font-sans divide-y divide-slate-200/80'}>
+        {/* 8 AUTOMATIC AUDIT CARDS — ALWAYS 2 ROWS × 4 COLUMNS (compact & neat on mobile + desktop) */}
+        <div className="p-2 sm:p-2.5 bg-white space-y-2">
+          <div className="grid grid-cols-4 gap-1 sm:gap-1.5">
+            {/* Card 1: মোট পুঁজি (সকল সদস্যের সমিতির সর্বমোট টাকা) */}
+            <div
               onClick={() => {
+                setShowExtraInvestPanel(false);
                 setShowCustodyPanel((prev) => {
                   const next = !prev;
-                  if (next && samityCap.custodyEntriesCount === 0) {
-                    setShowCustodyForm(true);
-                  }
+                  if (next) setCapitalPanelTab('members');
                   return next;
                 });
               }}
-              className={`text-[10.5px] sm:text-[11px] font-black px-2 sm:px-2.5 py-1.5 rounded-xl border transition cursor-pointer flex items-center gap-1 shadow-2xs active:scale-95 ${
-                showCustodyPanel
-                  ? 'bg-emerald-700 text-white border-emerald-700'
-                  : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-950 border-emerald-300'
+              className={`bg-gradient-to-br from-[#008769] to-[#006e55] text-white p-1.5 sm:p-2 rounded-xl shadow-2xs flex flex-col justify-between cursor-pointer hover:opacity-95 transition min-h-[50px] sm:min-h-[60px] ${
+                showCustodyPanel ? 'ring-2 ring-emerald-300 ring-offset-1' : ''
               }`}
             >
-              <Wallet className="w-3 h-3" />
-              <span>কার কাছে কত ({samityCap.custodyEntriesCount})</span>
-            </button>
+              <div className="flex justify-between items-center text-[7.5px] sm:text-[9.5px] font-extrabold text-teal-100 gap-0.5">
+                <span className="truncate">১. মোট পুঁজি</span>
+                <Wallet className="w-2.5 h-2.5 sm:w-3 sm:h-3 text-teal-100 shrink-0" />
+              </div>
+              <div className="text-[10.5px] sm:text-sm font-black text-white font-mono tabular-nums truncate leading-tight">
+                {formatEngBDT(samityCap.totalSamityCapital)}
+              </div>
+              <div className="text-[7px] sm:text-[8.5px] text-teal-100/90 font-bold truncate">
+                {samityCap.membersWithSavingsCount} জন সদস্য
+              </div>
+            </div>
 
-            <button
-              type="button"
+            {/* Card 2: এক্সট্রা ইনভেস্ট (বছরে সর্বোচ্চ ৪ বার প্রজেক্ট ভিত্তিক এক্সট্রা ইনভেস্ট) */}
+            <div
+              onClick={() => {
+                setShowCustodyPanel(false);
+                setShowExtraInvestPanel((prev) => !prev);
+              }}
+              className={`bg-amber-50/95 border border-amber-300 p-1.5 sm:p-2 rounded-xl text-slate-800 flex flex-col justify-between shadow-2xs cursor-pointer hover:bg-amber-100/80 transition min-h-[50px] sm:min-h-[60px] ${
+                showExtraInvestPanel ? 'ring-2 ring-amber-400 ring-offset-1' : ''
+              }`}
+            >
+              <div className="flex justify-between items-center text-[7.5px] sm:text-[9.5px] font-extrabold text-amber-950 gap-0.5">
+                <span className="truncate">২. এক্সট্রা ইনভেস্ট</span>
+                <Zap className="w-2.5 h-2.5 sm:w-3 sm:h-3 text-amber-600 shrink-0" />
+              </div>
+              <div className="text-[10.5px] sm:text-sm font-black text-amber-950 font-mono tabular-nums truncate leading-tight">
+                {formatEngBDT(samityCap.extraInvestTotal)}
+              </div>
+              <div className="text-[7px] sm:text-[8.5px] text-amber-800 font-bold tabular-nums truncate">
+                {samityCap.extraInvestMembersCount} জন • {samityCap.extraInvestEntriesCount}টি জমা
+              </div>
+            </div>
+
+            {/* Card 3: নির্বাচিত বছরে আদায় */}
+            <div
               onClick={() => setShowMonthlyGrid((v) => !v)}
-              className="bg-teal-50 hover:bg-teal-100 text-teal-900 border border-teal-300 text-[10.5px] sm:text-[11px] font-black px-2 sm:px-2.5 py-1.5 rounded-xl transition cursor-pointer flex items-center gap-1 shadow-2xs active:scale-95"
+              className="bg-sky-50/95 border border-sky-200 p-1.5 sm:p-2 rounded-xl text-slate-800 flex flex-col justify-between shadow-2xs cursor-pointer hover:bg-sky-100/80 transition min-h-[50px] sm:min-h-[60px]"
             >
-              <Calendar className="w-3 h-3" />
-              <span>{showMonthlyGrid ? '১২ মাস ▴' : '১২ মাস ▾'}</span>
-            </button>
+              <div className="flex justify-between items-center text-[7.5px] sm:text-[9.5px] font-extrabold text-sky-900 gap-0.5">
+                <span className="truncate">৩. {samityAuditYear} আদায়</span>
+                <PieChart className="w-2.5 h-2.5 sm:w-3 sm:h-3 text-sky-700 shrink-0" />
+              </div>
+              <div className="text-[10.5px] sm:text-sm font-black text-sky-950 font-mono tabular-nums truncate leading-tight">
+                {formatEngBDT(samityCap.yearTotalCollected)}
+              </div>
+              <div className="text-[7px] sm:text-[8.5px] text-sky-800 font-bold tabular-nums truncate">
+                {samityCap.yearPaidInstallmentsCount}টি কিস্তি
+              </div>
+            </div>
 
-            <button
-              type="button"
-              onClick={() => setShowInlineForm((v) => !v)}
-              className={`text-[10.5px] sm:text-[11px] font-black px-2 sm:px-2.5 py-1.5 rounded-xl transition cursor-pointer flex items-center gap-1 shadow-2xs active:scale-95 ${
-                showInlineForm
-                  ? 'bg-amber-500 text-slate-950'
-                  : 'bg-[#008769] hover:bg-[#006e55] text-white'
-              }`}
+            {/* Card 4: মাসিক নির্ধারিত হার */}
+            <div
+              onClick={() => {
+                setSamityFormTab('tune');
+                setShowInlineForm((v) => !v);
+              }}
+              className="bg-teal-50/95 border border-teal-200 p-1.5 sm:p-2 rounded-xl text-slate-800 flex flex-col justify-between shadow-2xs cursor-pointer hover:bg-teal-100/80 transition min-h-[50px] sm:min-h-[60px]"
             >
-              <Pencil className="w-3 h-3" />
-              <span>{showInlineForm ? 'ফর্ম বন্ধ' : 'ম্যানুয়াল ফরম'}</span>
-            </button>
+              <div className="flex justify-between items-center text-[7.5px] sm:text-[9.5px] font-extrabold text-teal-900 gap-0.5">
+                <span className="truncate">৪. মাসিক হার</span>
+                <CheckCircle2 className="w-2.5 h-2.5 sm:w-3 sm:h-3 text-teal-700 shrink-0" />
+              </div>
+              <div className="text-[10.5px] sm:text-sm font-black text-teal-950 font-mono tabular-nums truncate leading-tight">
+                {formatEngBDT(samityCap.monthlyExpectedTarget)}
+              </div>
+              <div className="text-[7px] sm:text-[8.5px] text-teal-800 font-bold tabular-nums truncate">
+                ON: {samityCap.activeSwitchOnCount} জন
+              </div>
+            </div>
 
-            <button
-              type="button"
-              onClick={() => openSectionAuditModal && openSectionAuditModal('samity', 'ledger')}
-              className="bg-slate-900 hover:bg-slate-800 text-white text-[10.5px] sm:text-[11px] font-black px-2 sm:px-2.5 py-1.5 rounded-xl transition cursor-pointer flex items-center gap-1 shadow-2xs active:scale-95"
+            {/* Card 5: ইনভেস্টারে মোট কেনা */}
+            <div
+              onClick={() => openSectionAuditModal && openSectionAuditModal('samity', 'auto')}
+              className="bg-indigo-50/95 border border-indigo-200 p-1.5 sm:p-2 rounded-xl text-slate-800 flex flex-col justify-between shadow-2xs cursor-pointer hover:bg-indigo-100/80 transition min-h-[50px] sm:min-h-[60px]"
             >
-              <FolderOpen className="w-3 h-3 text-amber-300" />
-              <span>খাতা ({stats.manualEntries.length})</span>
-            </button>
-          </div>
-        </div>
+              <div className="flex justify-between items-center text-[7.5px] sm:text-[9.5px] font-extrabold text-indigo-900 gap-0.5">
+                <span className="truncate">৫. মোট কেনা</span>
+                <Receipt className="w-2.5 h-2.5 sm:w-3 sm:h-3 text-indigo-700 shrink-0" />
+              </div>
+              <div className="text-[10.5px] sm:text-sm font-black text-indigo-950 font-mono tabular-nums truncate leading-tight">
+                {formatEngBDT(samityCap.totalInvestedBuy)}
+              </div>
+              <div className="text-[7px] sm:text-[8.5px] text-indigo-800 font-bold tabular-nums truncate">
+                {samityCap.totalProjectsCount}টি প্রজেক্ট
+              </div>
+            </div>
 
-        {/* 8 AUTOMATIC AUDIT CARDS — ALWAYS 2 ROWS × 4 COLUMNS (compact & neat on mobile + desktop) */}
-        <div className="grid grid-cols-4 gap-1 sm:gap-2">
-          {/* Card 1: মোট পুঁজি (ট্যাপ করলে কার কাছে কত টাকা আছে তা বিস্তারিত দেখাবে ও এডিট/যোগ করা যাবে) */}
-          <div
-            onClick={() => {
-              setShowCustodyPanel((prev) => {
-                const next = !prev;
-                if (next && samityCap.custodyEntriesCount === 0) {
-                  setShowCustodyForm(true);
-                }
-                return next;
-              });
-            }}
-            className={`bg-gradient-to-br from-[#008769] to-[#006e55] text-white p-1.5 sm:p-2.5 rounded-xl sm:rounded-2xl shadow-2xs flex flex-col justify-between cursor-pointer hover:opacity-95 transition min-h-[54px] sm:min-h-[66px] ${
-              showCustodyPanel ? 'ring-2 ring-emerald-300 ring-offset-1' : ''
-            }`}
-          >
-            <div className="flex justify-between items-center text-[7.5px] sm:text-[10px] font-extrabold text-teal-100 gap-0.5">
-              <span className="truncate">১. মোট পুঁজি</span>
-              <Wallet className="w-2.5 h-2.5 sm:w-3.5 sm:h-3.5 text-teal-100 shrink-0" />
+            {/* Card 6: চলমান প্রজেক্ট */}
+            <div
+              onClick={() => openSectionAuditModal && openSectionAuditModal('samity', 'auto')}
+              className="bg-purple-50/95 border border-purple-200 p-1.5 sm:p-2 rounded-xl text-slate-800 flex flex-col justify-between shadow-2xs cursor-pointer hover:bg-purple-100/80 transition min-h-[50px] sm:min-h-[60px]"
+            >
+              <div className="flex justify-between items-center text-[7.5px] sm:text-[9.5px] font-extrabold text-purple-900 gap-0.5">
+                <span className="truncate">৬. চলমান প্রজেক্ট</span>
+                <SlidersHorizontal className="w-2.5 h-2.5 sm:w-3 sm:h-3 text-purple-700 shrink-0" />
+              </div>
+              <div className="text-[10.5px] sm:text-sm font-black text-purple-950 font-mono tabular-nums truncate leading-tight">
+                {formatEngBDT(samityCap.activeInvestedBuy)}
+              </div>
+              <div className="text-[7px] sm:text-[8.5px] text-purple-800 font-bold tabular-nums truncate">
+                {samityCap.activeProjectsCount}টি • বিক্রি {formatEngBDT(samityCap.totalSoldValue)}
+              </div>
             </div>
-            <div className="text-[10.5px] sm:text-sm font-black text-white font-mono truncate leading-tight">
-              {formatEngBDT(samityCap.totalSamityCapital)}
-            </div>
-            <div className="text-[7px] sm:text-[9px] text-teal-100/90 font-bold truncate">
-              {samityCap.custodyEntriesCount > 0
-                ? `${samityCap.custodyEntriesCount} জায়গায় • ট্যাপ দেখুন`
-                : `${samityCap.registeredInvestorsCount} জন • ট্যাপ লিখুন`}
-            </div>
-          </div>
 
-          {/* Card 2: চলতি মাস */}
-          <div
-            onClick={() => {
-              setShowMonthlyGrid(true);
-              setSamitySelectedMonthId(samityCap.currentMonthId);
-              setSamityMonthTab('paid');
-            }}
-            className="bg-emerald-50/95 border border-emerald-200 p-1.5 sm:p-2.5 rounded-xl sm:rounded-2xl text-slate-800 flex flex-col justify-between shadow-2xs cursor-pointer hover:bg-emerald-100/80 transition min-h-[54px] sm:min-h-[66px]"
-          >
-            <div className="flex justify-between items-center text-[7.5px] sm:text-[10px] font-extrabold text-emerald-900 gap-0.5">
-              <span className="truncate">২. {samityCap.currentMonthName}</span>
-              <TrendingUp className="w-2.5 h-2.5 sm:w-3.5 sm:h-3.5 text-emerald-700 shrink-0" />
+            {/* Card 7: হাতে থাকা নগদ তহবিল */}
+            <div
+              onClick={() => {
+                setSamityFormTab('tune');
+                setShowInlineForm((v) => !v);
+              }}
+              className="bg-white text-emerald-950 border border-emerald-300 p-1.5 sm:p-2 rounded-xl flex flex-col justify-between shadow-2xs cursor-pointer hover:bg-emerald-50/80 transition min-h-[50px] sm:min-h-[60px]"
+            >
+              <div className="flex justify-between items-center text-[7.5px] sm:text-[9.5px] font-extrabold text-emerald-800 gap-0.5">
+                <span className="truncate">৭. হাতে নগদ</span>
+                <Wallet className="w-2.5 h-2.5 sm:w-3 sm:h-3 text-[#007a5e] shrink-0" />
+              </div>
+              <div className="text-[10.5px] sm:text-sm font-black text-[#007a5e] font-mono tabular-nums truncate leading-tight">
+                {formatEngBDT(samityCap.cashRemainingInHand)}
+              </div>
+              <div className="text-[7px] sm:text-[8.5px] text-emerald-700 font-bold truncate">
+                পুঁজি − চলমান
+              </div>
             </div>
-            <div className="text-[10.5px] sm:text-sm font-black text-emerald-950 font-mono truncate leading-tight">
-              {formatEngBDT(samityCap.currentMonthCollected)}
-            </div>
-            <div className="text-[7px] sm:text-[9px] text-emerald-800 font-bold truncate">
-              লক্ষ্য: {formatEngBDT(samityCap.monthlyExpectedTarget)}
-            </div>
-          </div>
 
-          {/* Card 3: নির্বাচিত বছরে আদায় */}
-          <div
-            onClick={() => setShowMonthlyGrid(true)}
-            className="bg-sky-50/95 border border-sky-200 p-1.5 sm:p-2.5 rounded-xl sm:rounded-2xl text-slate-800 flex flex-col justify-between shadow-2xs cursor-pointer hover:bg-sky-100/80 transition min-h-[54px] sm:min-h-[66px]"
-          >
-            <div className="flex justify-between items-center text-[7.5px] sm:text-[10px] font-extrabold text-sky-900 gap-0.5">
-              <span className="truncate">৩. {samityAuditYear} আদায়</span>
-              <PieChart className="w-2.5 h-2.5 sm:w-3.5 sm:h-3.5 text-sky-700 shrink-0" />
-            </div>
-            <div className="text-[10.5px] sm:text-sm font-black text-sky-950 font-mono truncate leading-tight">
-              {formatEngBDT(samityCap.yearTotalCollected)}
-            </div>
-            <div className="text-[7px] sm:text-[9px] text-sky-800 font-bold truncate">
-              {samityCap.yearPaidInstallmentsCount}টি কিস্তি
-            </div>
-          </div>
-
-          {/* Card 4: মাসিক নির্ধারিত হার */}
-          <div
-            onClick={() => {
-              setSamityFormTab('tune');
-              setShowInlineForm(true);
-            }}
-            className="bg-teal-50/95 border border-teal-200 p-1.5 sm:p-2.5 rounded-xl sm:rounded-2xl text-slate-800 flex flex-col justify-between shadow-2xs cursor-pointer hover:bg-teal-100/80 transition min-h-[54px] sm:min-h-[66px]"
-          >
-            <div className="flex justify-between items-center text-[7.5px] sm:text-[10px] font-extrabold text-teal-900 gap-0.5">
-              <span className="truncate">৪. মাসিক হার</span>
-              <CheckCircle2 className="w-2.5 h-2.5 sm:w-3.5 sm:h-3.5 text-teal-700 shrink-0" />
-            </div>
-            <div className="text-[10.5px] sm:text-sm font-black text-teal-950 font-mono truncate leading-tight">
-              {formatEngBDT(samityCap.monthlyExpectedTarget)}
-            </div>
-            <div className="text-[7px] sm:text-[9px] text-teal-800 font-bold truncate">
-              ON: {samityCap.activeSwitchOnCount} জন
-            </div>
-          </div>
-
-          {/* Card 5: ইনভেস্টারে মোট কেনা */}
-          <div
-            onClick={() => openSectionAuditModal && openSectionAuditModal('samity', 'auto')}
-            className="bg-indigo-50/95 border border-indigo-200 p-1.5 sm:p-2.5 rounded-xl sm:rounded-2xl text-slate-800 flex flex-col justify-between shadow-2xs cursor-pointer hover:bg-indigo-100/80 transition min-h-[54px] sm:min-h-[66px]"
-          >
-            <div className="flex justify-between items-center text-[7.5px] sm:text-[10px] font-extrabold text-indigo-900 gap-0.5">
-              <span className="truncate">৫. মোট কেনা</span>
-              <Receipt className="w-2.5 h-2.5 sm:w-3.5 sm:h-3.5 text-indigo-700 shrink-0" />
-            </div>
-            <div className="text-[10.5px] sm:text-sm font-black text-indigo-950 font-mono truncate leading-tight">
-              {formatEngBDT(samityCap.totalInvestedBuy)}
-            </div>
-            <div className="text-[7px] sm:text-[9px] text-indigo-800 font-bold truncate">
-              {samityCap.totalProjectsCount}টি প্রজেক্ট
-            </div>
-          </div>
-
-          {/* Card 6: চলমান প্রজেক্ট */}
-          <div
-            onClick={() => openSectionAuditModal && openSectionAuditModal('samity', 'auto')}
-            className="bg-purple-50/95 border border-purple-200 p-1.5 sm:p-2.5 rounded-xl sm:rounded-2xl text-slate-800 flex flex-col justify-between shadow-2xs cursor-pointer hover:bg-purple-100/80 transition min-h-[54px] sm:min-h-[66px]"
-          >
-            <div className="flex justify-between items-center text-[7.5px] sm:text-[10px] font-extrabold text-purple-900 gap-0.5">
-              <span className="truncate">৬. চলমান প্রজেক্ট</span>
-              <SlidersHorizontal className="w-2.5 h-2.5 sm:w-3.5 sm:h-3.5 text-purple-700 shrink-0" />
-            </div>
-            <div className="text-[10.5px] sm:text-sm font-black text-purple-950 font-mono truncate leading-tight">
-              {formatEngBDT(samityCap.activeInvestedBuy)}
-            </div>
-            <div className="text-[7px] sm:text-[9px] text-purple-800 font-bold truncate">
-              {samityCap.activeProjectsCount}টি • বিক্রি {formatEngBDT(samityCap.totalSoldValue)}
-            </div>
-          </div>
-
-          {/* Card 7: হাতে থাকা নগদ তহবিল */}
-          <div
-            onClick={() => {
-              setSamityFormTab('tune');
-              setShowInlineForm(true);
-            }}
-            className="bg-slate-900 text-white border border-slate-800 p-1.5 sm:p-2.5 rounded-xl sm:rounded-2xl flex flex-col justify-between shadow-2xs cursor-pointer hover:bg-slate-800 transition min-h-[54px] sm:min-h-[66px]"
-          >
-            <div className="flex justify-between items-center text-[7.5px] sm:text-[10px] font-extrabold text-emerald-300 gap-0.5">
-              <span className="truncate">৭. হাতে নগদ</span>
-              <Wallet className="w-2.5 h-2.5 sm:w-3.5 sm:h-3.5 text-emerald-400 shrink-0" />
-            </div>
-            <div className="text-[10.5px] sm:text-sm font-black text-white font-mono truncate leading-tight">
-              {formatEngBDT(samityCap.cashRemainingInHand)}
-            </div>
-            <div className="text-[7px] sm:text-[9px] text-slate-300 font-bold truncate">
-              পুঁজি − চলমান
-            </div>
-          </div>
-
-          {/* Card 8: সুইচ অফ (২৫ ডিসে. রিফান্ড) */}
-          <div
-            onClick={() => openSectionAuditModal && openSectionAuditModal('samity', 'auto')}
-            className="bg-amber-50/95 border border-amber-300 p-1.5 sm:p-2.5 rounded-xl sm:rounded-2xl text-slate-800 flex flex-col justify-between shadow-2xs cursor-pointer hover:bg-amber-100/80 transition min-h-[54px] sm:min-h-[66px]"
-          >
-            <div className="flex justify-between items-center text-[7.5px] sm:text-[10px] font-extrabold text-amber-950 gap-0.5">
-              <span className="truncate">৮. সুইচ অফ</span>
-              <RotateCcw className="w-2.5 h-2.5 sm:w-3.5 sm:h-3.5 text-amber-700 shrink-0" />
-            </div>
-            <div className="text-[10.5px] sm:text-sm font-black text-amber-950 font-mono truncate leading-tight">
-              {formatEngBDT(samityCap.switchOffRefundAmount)}
-            </div>
-            <div className="text-[7px] sm:text-[9px] text-amber-900 font-bold truncate">
-              {samityCap.switchOffCount} অফ • {formatEngBDT(samityCap.totalWithdrawnRefunded)}
+            {/* Card 8: সুইচ অফ (২৫ ডিসে. রিফান্ড) */}
+            <div
+              onClick={() => openSectionAuditModal && openSectionAuditModal('samity', 'auto')}
+              className="bg-amber-50/95 border border-amber-300 p-1.5 sm:p-2 rounded-xl text-slate-800 flex flex-col justify-between shadow-2xs cursor-pointer hover:bg-amber-100/80 transition min-h-[50px] sm:min-h-[60px]"
+            >
+              <div className="flex justify-between items-center text-[7.5px] sm:text-[9.5px] font-extrabold text-amber-950 gap-0.5">
+                <span className="truncate">৮. সুইচ অফ</span>
+                <RotateCcw className="w-2.5 h-2.5 sm:w-3 sm:h-3 text-amber-700 shrink-0" />
+              </div>
+              <div className="text-[10.5px] sm:text-sm font-black text-amber-950 font-mono tabular-nums truncate leading-tight">
+                {formatEngBDT(samityCap.switchOffRefundAmount)}
+              </div>
+              <div className="text-[7px] sm:text-[8.5px] text-amber-900 font-bold tabular-nums truncate">
+                {samityCap.switchOffCount} অফ • {formatEngBDT(samityCap.totalWithdrawnRefunded)}
+              </div>
             </div>
           </div>
         </div>
 
-        {/* CARD 1 DRILLDOWN: মোট পুঁজি বিস্তারিত — কার কাছে কত টাকা আছে (ব্যাংক, বিকাশ, নগদ, হাতে ক্যাশ) */}
+        {/* CARD 1 DRILLDOWN: মোট পুঁজি বিস্তারিত — সদস্যভিত্তিক সর্বমোট টাকা (প্রাইমারি) ও কাস্টডি (সেকেন্ডারি) */}
         {showCustodyPanel && (() => {
           const channelList: Array<{
             k: SamityCustodyChannel;
@@ -2781,50 +3690,90 @@ export default function AdminSectionAuditBar({
             (typeof channelList)[number]
           >;
           const hasCard1ManualOverride =
-            samityCap.custodyEntriesCount > 0 &&
-            samityCap.totalSamityCapital !== samityCap.custodyTotalAmount;
+            samityCap.totalSamityCapital !== samityCap.autoMemberCapital;
+          const capSearchLower = capitalMemberSearch.trim().toLowerCase();
+          const filteredCapitalMembers = [...samityCap.memberCapitalList]
+            .filter(
+              (m) =>
+                !capSearchLower ||
+                m.name.toLowerCase().includes(capSearchLower) ||
+                m.memberId.toLowerCase().includes(capSearchLower) ||
+                m.phone.includes(capSearchLower) ||
+                m.tierLabel.toLowerCase().includes(capSearchLower)
+            )
+            .sort((a, b) => {
+              if (capitalMemberSort === 'id_asc') {
+                const nA = parseInt(a.memberId.replace(/\D/g, ''), 10) || 99999999;
+                const nB = parseInt(b.memberId.replace(/\D/g, ''), 10) || 99999999;
+                return nA - nB;
+              }
+              return b.totalSavings - a.totalSavings;
+            });
 
           return (
-            <div className="bg-emerald-50/60 border-2 border-emerald-500 rounded-2xl p-2.5 sm:p-3.5 space-y-2.5 shadow-sm">
-              {/* Panel Header */}
+            <div className="bg-emerald-50/75 p-2.5 sm:p-3.5 space-y-2.5">
+              {/* Panel Header + Mode Tabs */}
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-emerald-200 pb-2">
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5 flex-wrap">
                     <span className="text-[10px] font-black bg-[#008769] text-white px-2 py-0.5 rounded-md">
-                      🏦 মোট পুঁজি বিস্তারিত
+                      💰 মেইন সমিতির মোট পুঁজি
                     </span>
                     <span className="text-[10.5px] font-black font-mono bg-white text-emerald-950 border border-emerald-300 px-2 py-0.5 rounded-md">
-                      সর্বমোট যোগফল: {formatEngBDT(samityCap.custodyTotalAmount)}
+                      সর্বমোট: {formatEngBDT(samityCap.autoMemberCapital)}
                     </span>
-                    <span className="text-[10px] font-bold text-slate-600">
-                      (সদস্য সঞ্চয় হিসাব: {formatEngBDT(samityCap.autoMemberCapital)})
+                    <span className="text-[10px] font-bold text-emerald-800">
+                      ({samityCap.membersWithSavingsCount} জন সদস্যের সঞ্চয়)
                     </span>
                   </div>
-                  <h4 className="text-xs sm:text-sm font-black text-slate-900 mt-1">
-                    কার কাছে ও কোন মাধ্যমে (ব্যাংক / বিকাশ / নগদ / হাতে ক্যাশ) কত টাকা আছে
-                  </h4>
+                  <div className="flex items-center gap-1.5 mt-1.5 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => setCapitalPanelTab('members')}
+                      className={`px-2.5 py-1 rounded-lg text-[10.5px] font-black transition cursor-pointer ${
+                        capitalPanelTab === 'members'
+                          ? 'bg-[#007a5e] text-white shadow-2xs'
+                          : 'bg-white text-slate-700 border border-emerald-200 hover:bg-emerald-50'
+                      }`}
+                    >
+                      👥 সদস্যভিত্তিক পুঁজি ({samityCap.membersWithSavingsCount} জন)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCapitalPanelTab('custody')}
+                      className={`px-2.5 py-1 rounded-lg text-[10.5px] font-black transition cursor-pointer ${
+                        capitalPanelTab === 'custody'
+                          ? 'bg-[#007a5e] text-white shadow-2xs'
+                          : 'bg-white text-slate-700 border border-emerald-200 hover:bg-emerald-50'
+                      }`}
+                    >
+                      🏦 কার কাছে কত ({samityCap.custodyEntriesCount}টি)
+                    </button>
+                  </div>
                 </div>
 
                 <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (showCustodyForm && !editingCustodyItem) {
-                        setShowCustodyForm(false);
-                      } else {
-                        resetCustodyForm();
-                        setShowCustodyForm(true);
-                      }
-                    }}
-                    className={`text-[10.5px] sm:text-xs font-black px-2.5 py-1.5 rounded-xl transition cursor-pointer flex items-center gap-1 shadow-2xs ${
-                      showCustodyForm && !editingCustodyItem
-                        ? 'bg-slate-800 text-white'
-                        : 'bg-[#008769] hover:bg-[#006e55] text-white'
-                    }`}
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>{showCustodyForm && !editingCustodyItem ? 'ফর্ম বন্ধ' : 'নতুন হিসাব লিখুন'}</span>
-                  </button>
+                  {capitalPanelTab === 'custody' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (showCustodyForm && !editingCustodyItem) {
+                          setShowCustodyForm(false);
+                        } else {
+                          resetCustodyForm();
+                          setShowCustodyForm(true);
+                        }
+                      }}
+                      className={`text-[10.5px] sm:text-xs font-black px-2.5 py-1.5 rounded-xl transition cursor-pointer flex items-center gap-1 shadow-2xs ${
+                        showCustodyForm && !editingCustodyItem
+                          ? 'bg-slate-800 text-white'
+                          : 'bg-[#008769] hover:bg-[#006e55] text-white'
+                      }`}
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>{showCustodyForm && !editingCustodyItem ? 'ফর্ম বন্ধ' : 'নতুন হিসাব'}</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -2839,6 +3788,100 @@ export default function AdminSectionAuditBar({
                   </button>
                 </div>
               </div>
+
+              {capitalPanelTab === 'members' ? (
+                <div className="space-y-2">
+                  {/* Search & Sort Row */}
+                  <div className="flex flex-col sm:flex-row gap-1.5">
+                    <div className="relative flex-1">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={capitalMemberSearch}
+                        onChange={(e) => setCapitalMemberSearch(e.target.value)}
+                        placeholder="সদস্যের নাম, আইডি বা মোবাইল দিয়ে খুঁজুন..."
+                        className="w-full pl-8 pr-3 py-1.5 bg-white border border-emerald-200 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-emerald-500"
+                      />
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setCapitalMemberSort('amount_desc')}
+                        className={`px-2.5 py-1.5 rounded-xl text-[10.5px] font-black border cursor-pointer ${
+                          capitalMemberSort === 'amount_desc'
+                            ? 'bg-emerald-700 text-white border-emerald-700'
+                            : 'bg-white text-slate-700 border-emerald-200'
+                        }`}
+                      >
+                        সর্বোচ্চ টাকা
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCapitalMemberSort('id_asc')}
+                        className={`px-2.5 py-1.5 rounded-xl text-[10.5px] font-black border cursor-pointer ${
+                          capitalMemberSort === 'id_asc'
+                            ? 'bg-emerald-700 text-white border-emerald-700'
+                            : 'bg-white text-slate-700 border-emerald-200'
+                        }`}
+                      >
+                        সিরিয়াল ১→N
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Member-wise Savings Capital List */}
+                  {filteredCapitalMembers.length === 0 ? (
+                    <div className="text-center py-6 bg-white rounded-xl border border-dashed border-emerald-300 text-xs font-bold text-slate-500">
+                      কোনো সদস্যের সঞ্চয় পাওয়া যায়নি।
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5 max-h-80 overflow-y-auto pr-0.5">
+                      {filteredCapitalMembers.map((m, idx) => (
+                        <div
+                          key={m.uid || idx}
+                          className="bg-white border border-emerald-200/90 hover:border-emerald-400 rounded-xl px-2.5 py-2 flex items-center justify-between gap-2 shadow-2xs"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="w-6 h-6 rounded-full bg-emerald-100 text-emerald-900 font-mono text-[10px] font-black flex items-center justify-center shrink-0">
+                              {idx + 1}
+                            </span>
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="text-xs font-black text-slate-900 truncate">{m.name}</span>
+                                <span className={`text-[9px] font-black px-1.5 py-0.2 rounded border ${tierBadgeCls[m.tier]}`}>
+                                  {m.tierLabel}
+                                </span>
+                                {m.isSwitchOff && (
+                                  <span className="text-[8.5px] font-black bg-rose-100 text-rose-800 px-1.5 py-0.2 rounded">
+                                    সুইচ অফ
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-1.5 flex-wrap text-[10px] text-slate-600 font-bold mt-0.5">
+                                <span className="font-mono text-emerald-800">{m.memberId}</span>
+                                <span>•</span>
+                                <span>{m.paidMonthsCount} মাস জমা (৳{m.monthlyRate.toLocaleString('en-US')}/মাস)</span>
+                                {m.extraInvestTotal > 0 && (
+                                  <span className="bg-amber-100 text-amber-900 px-1.5 py-0.2 rounded text-[9px] font-black">
+                                    + এক্সট্রা {formatEngBDT(m.extraInvestTotal)}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                          <div className="text-right shrink-0">
+                            <div className="text-sm font-black font-mono text-[#007a5e] tabular-nums">
+                              {formatEngBDT(m.totalSavings)}
+                            </div>
+                            <div className="text-[9px] font-bold text-slate-500">মোট সঞ্চয়</div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <>
 
               {hasCard1ManualOverride && (
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-amber-50 border border-amber-300 rounded-xl px-2.5 py-1.5 text-[10.5px] font-bold text-amber-950">
@@ -3134,23 +4177,517 @@ export default function AdminSectionAuditBar({
                   })}
                 </div>
               )}
+                </>
+              )}
+            </div>
+          );
+        })()}
+
+        {/* CARD 2 DRILLDOWN: এক্সট্রা ইনভেস্টমেন্ট (বছরে সর্বোচ্চ ৪ বার) — সদস্য ও এডমিন ম্যানুয়াল খাত ম্যানেজার */}
+        {showExtraInvestPanel && (() => {
+          const allMembersList = sectionAuditEngine.usersList || [];
+          const extraSearchLower = extraInvestSearch.trim().toLowerCase();
+          const filteredExtraEntries = samityCap.extraInvestEntries.filter((row) => {
+            if (extraInvestYearFilter !== 'all' && String(row.year) !== extraInvestYearFilter) return false;
+            if (!extraSearchLower) return true;
+            return (
+              row.name.toLowerCase().includes(extraSearchLower) ||
+              row.memberId.toLowerCase().includes(extraSearchLower) ||
+              row.phone.includes(extraSearchLower) ||
+              row.sector.toLowerCase().includes(extraSearchLower) ||
+              row.quarterLabel.toLowerCase().includes(extraSearchLower)
+            );
+          });
+
+          const memberPickerQuery = extraMemberSearchQuery.trim().toLowerCase();
+          const pickerMembers = allMembersList
+            .filter((u: any) => {
+              if (!memberPickerQuery) return true;
+              return (
+                String(u?.name || '').toLowerCase().includes(memberPickerQuery) ||
+                String(u?.memberId || '').toLowerCase().includes(memberPickerQuery) ||
+                String(u?.phone || '').includes(memberPickerQuery)
+              );
+            })
+            .slice(0, 60);
+
+          const resetExtraForm = () => {
+            setExtraEditId(null);
+            setExtraPrevQuarterKey(undefined);
+            setExtraTargetUid('');
+            setExtraMemberSearchQuery('');
+            setExtraYear(samityAuditYear);
+            setExtraQuarterId('jan');
+            setExtraAmount('');
+            setExtraSector('');
+            setExtraDate(new Date().toISOString().split('T')[0]);
+            setExtraNote('');
+          };
+
+          const handleSaveExtraForm = async (e: React.FormEvent) => {
+            e.preventDefault();
+            if (!sectionAuditEngine.saveMemberExtraInvestment) return;
+            setExtraFeedback(null);
+            setExtraSaving(true);
+            try {
+              const amtNum = Number(convertBengaliToEnglishDigits(extraAmount));
+              await sectionAuditEngine.saveMemberExtraInvestment({
+                uid: extraTargetUid,
+                entryId: extraEditId || undefined,
+                previousQuarterKey: extraPrevQuarterKey,
+                year: extraYear,
+                quarterId: extraQuarterId,
+                amount: amtNum,
+                sector: extraSector,
+                date: extraDate,
+                note: extraNote
+              });
+              setExtraFeedback({
+                type: 'ok',
+                text: extraEditId
+                  ? '✅ এক্সট্রা ইনভেস্টমেন্ট সফলভাবে আপডেট হয়েছে এবং সদস্যের অ্যাপে সিঙ্ক হয়েছে!'
+                  : '✅ নতুন এক্সট্রা ইনভেস্টমেন্ট সফলভাবে যুক্ত হয়েছে এবং মোট পুঁজিতে যোগ হয়েছে!'
+              });
+              resetExtraForm();
+              setShowExtraInvestForm(false);
+              setTimeout(() => setExtraFeedback(null), 4000);
+            } catch (err: any) {
+              const msg = err?.message || 'সংরক্ষণ করতে সমস্যা হয়েছে।';
+              setExtraFeedback({ type: 'err', text: msg });
+              if (requestAlert) requestAlert('এক্সট্রা ইনভেস্ট ত্রুটি', msg);
+            } finally {
+              setExtraSaving(false);
+            }
+          };
+
+          const handleEditExtraRow = (row: (typeof samityCap.extraInvestEntries)[number]) => {
+            setExtraEditId(row.id);
+            setExtraPrevQuarterKey(row.quarterKey);
+            setExtraTargetUid(row.uid);
+            setExtraYear(row.year);
+            setExtraQuarterId(row.quarterId);
+            setExtraAmount(String(row.amount));
+            setExtraSector(row.sector);
+            setExtraDate(row.date || new Date().toISOString().split('T')[0]);
+            setExtraNote(row.note || '');
+            setShowExtraInvestForm(true);
+            setExtraConfirmDeleteKey(null);
+            setExtraFeedback(null);
+          };
+
+          const handleDeleteExtraRow = async (row: (typeof samityCap.extraInvestEntries)[number]) => {
+            if (!sectionAuditEngine.deleteMemberExtraInvestment) return;
+            setExtraSaving(true);
+            try {
+              await sectionAuditEngine.deleteMemberExtraInvestment({
+                uid: row.uid,
+                entryId: row.id,
+                quarterKey: row.quarterKey
+              });
+              setExtraConfirmDeleteKey(null);
+              setExtraFeedback({ type: 'ok', text: '🗑️ এক্সট্রা ইনভেস্টমেন্ট মুছে ফেলা হয়েছে ও সঞ্চয় সমন্বয় হয়েছে।' });
+              setTimeout(() => setExtraFeedback(null), 3500);
+            } catch (err: any) {
+              setExtraFeedback({ type: 'err', text: err?.message || 'মুছতে সমস্যা হয়েছে।' });
+            } finally {
+              setExtraSaving(false);
+            }
+          };
+
+          const availableYears = Array.from(new Set([samityAuditYear, ...samityCap.extraInvestEntries.map((r) => r.year)])).sort((a, b) => b - a);
+
+          return (
+            <div className="bg-amber-50/60 p-2.5 sm:p-3.5 space-y-2.5">
+              {/* Header */}
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-amber-200 pb-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="text-[10px] font-black bg-amber-600 text-white px-2 py-0.5 rounded-md">
+                      🚀 এক্সট্রা ইনভেস্টমেন্ট (বছরে সর্বোচ্চ ৪ বার)
+                    </span>
+                    <span className="text-[10.5px] font-black font-mono bg-white text-amber-950 border border-amber-300 px-2 py-0.5 rounded-md">
+                      মোট জমা: {formatEngBDT(samityCap.extraInvestTotal)}
+                    </span>
+                    <span className="text-[10px] font-bold text-amber-900">
+                      ({samityCap.extraInvestMembersCount} জন • {samityCap.extraInvestEntriesCount}টি এন্ট্রি)
+                    </span>
+                  </div>
+                  <p className="text-[10.5px] font-bold text-slate-700 mt-1">
+                    কোন সদস্য কোন খাতে কত টাকা এক্সট্রা ইনভেস্ট করেছেন তা দেখুন অথবা এডমিন ম্যানুয়ালি যুক্ত ও এডিট করুন।
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (showExtraInvestForm && !extraEditId) {
+                        setShowExtraInvestForm(false);
+                      } else {
+                        resetExtraForm();
+                        setShowExtraInvestForm(true);
+                      }
+                    }}
+                    className={`text-[10.5px] sm:text-xs font-black px-2.5 py-1.5 rounded-xl transition cursor-pointer flex items-center gap-1 shadow-2xs ${
+                      showExtraInvestForm && !extraEditId
+                        ? 'bg-slate-800 text-white'
+                        : 'bg-[#008769] hover:bg-[#006e55] text-white'
+                    }`}
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>{showExtraInvestForm && !extraEditId ? 'ফর্ম বন্ধ' : 'ম্যানুয়াল যোগ করুন'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowExtraInvestPanel(false);
+                      setShowExtraInvestForm(false);
+                      resetExtraForm();
+                    }}
+                    className="p-1.5 bg-white hover:bg-slate-100 text-slate-600 border border-slate-200 rounded-xl cursor-pointer"
+                    title="বন্ধ করুন"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Admin Manual Add / Edit Extra Invest Form */}
+              {showExtraInvestForm && (
+                <form
+                  onSubmit={handleSaveExtraForm}
+                  className="bg-white border-2 border-emerald-400/80 rounded-2xl p-2.5 sm:p-3 space-y-2.5 shadow-2xs"
+                >
+                  <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-1.5">
+                    <span className="text-xs font-black text-emerald-950">
+                      {extraEditId ? '✏️ এক্সট্রা ইনভেস্ট এডিট করুন' : '✍️ সদস্যের এক্সট্রা ইনভেস্ট ও খাত ম্যানুয়ালি লিখুন'}
+                    </span>
+                    {extraEditId && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          resetExtraForm();
+                          setShowExtraInvestForm(false);
+                        }}
+                        className="text-[10.5px] font-black text-rose-700 bg-rose-50 px-2 py-0.5 rounded-lg cursor-pointer"
+                      >
+                        বাতিল
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Member Selector */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div>
+                      <label className="text-[10px] font-black text-slate-600 block mb-1">
+                        সদস্য খুঁজুন (নাম / আইডি / ফোন)
+                      </label>
+                      <input
+                        type="text"
+                        value={extraMemberSearchQuery}
+                        onChange={(e) => setExtraMemberSearchQuery(e.target.value)}
+                        placeholder="নাম বা BNB আইডি লিখে খুঁজুন..."
+                        disabled={Boolean(extraEditId)}
+                        className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-1.5 text-xs font-bold text-slate-900 outline-none focus:border-emerald-600 disabled:opacity-60"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[10px] font-black text-slate-600 block mb-1">
+                        সদস্য নির্বাচন করুন *
+                      </label>
+                      <select
+                        required
+                        value={extraTargetUid}
+                        disabled={Boolean(extraEditId)}
+                        onChange={(e) => setExtraTargetUid(e.target.value)}
+                        className="w-full bg-slate-50 border border-slate-300 rounded-xl px-2.5 py-1.5 text-xs font-black text-slate-900 outline-none focus:border-emerald-600 disabled:opacity-70"
+                      >
+                        <option value="">-- সদস্য বাছাই করুন --</option>
+                        {pickerMembers.map((u: any) => (
+                          <option key={u.uid || u.id} value={u.uid || u.id}>
+                            {u.name || 'সদস্য'} ({u.memberId || u.phone || 'N/A'})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  {/* Sector Quick Chips & Input */}
+                  <div>
+                    <label className="text-[10px] font-black text-slate-600 block mb-1">
+                      🏷️ কোন খাতে ইনভেস্ট করেছে? (খাত / প্রজেক্টের নাম) *
+                    </label>
+                    <div className="flex flex-wrap gap-1 mb-1.5">
+                      {['জমি ক্রয়', 'স্বর্ণ ব্যবসা', 'এগ্রো খামার', 'ব্যবসা ও ট্রেডিং', 'সুপার শপ', 'অন্যান্য প্রজেক্ট'].map((chip) => (
+                        <button
+                          key={chip}
+                          type="button"
+                          onClick={() => setExtraSector(chip)}
+                          className={`px-2 py-0.5 rounded-lg text-[10px] font-black border transition cursor-pointer ${
+                            extraSector === chip
+                              ? 'bg-[#007a5e] text-white border-[#006e55]'
+                              : 'bg-emerald-50 text-emerald-900 border-emerald-200 hover:bg-emerald-100'
+                          }`}
+                        >
+                          {chip}
+                        </button>
+                      ))}
+                    </div>
+                    <input
+                      type="text"
+                      required
+                      value={extraSector}
+                      onChange={(e) => setExtraSector(e.target.value)}
+                      placeholder="যেমন: উত্তরা জমি ক্রয় / স্বর্ণ ব্যবসা / এগ্রো প্রজেক্ট..."
+                      className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 outline-none focus:border-emerald-600 focus:bg-white"
+                    />
+                  </div>
+
+                  {/* Year, Quarter, Amount, Date */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    <div>
+                      <label className="text-[10px] font-black text-slate-600 block mb-1">সাল *</label>
+                      <select
+                        value={extraYear}
+                        onChange={(e) => setExtraYear(Number(e.target.value))}
+                        className="w-full bg-slate-50 border border-slate-300 rounded-xl px-2 py-2 text-xs font-black font-mono text-slate-900"
+                      >
+                        {SAMITY_YEARS.slice(0, 10).map((y) => (
+                          <option key={y} value={y}>{y}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="text-[10px] font-black text-slate-600 block mb-1">কিস্তি / ধাপ (৪ বার) *</label>
+                      <select
+                        value={extraQuarterId}
+                        onChange={(e) => setExtraQuarterId(e.target.value)}
+                        className="w-full bg-slate-50 border border-slate-300 rounded-xl px-2 py-2 text-xs font-black text-slate-900"
+                      >
+                        {SAMITY_QUARTERLY_MONTHS.map((q) => (
+                          <option key={q.id} value={q.id}>
+                            {q.name} ({q.quarter})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="text-[10px] font-black text-slate-600 block mb-1">টাকার পরিমাণ (৳) *</label>
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        required
+                        value={extraAmount}
+                        onChange={(e) => setExtraAmount(e.target.value)}
+                        placeholder="যেমন: 20000"
+                        className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-xs font-black font-mono text-slate-950 outline-none focus:border-emerald-600"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[10px] font-black text-slate-600 block mb-1">তারিখ *</label>
+                      <input
+                        type="date"
+                        required
+                        value={extraDate}
+                        onChange={(e) => setExtraDate(e.target.value)}
+                        className="w-full bg-slate-50 border border-slate-300 rounded-xl px-2 py-2 text-xs font-bold font-mono text-slate-900"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 items-end">
+                    <div className="sm:col-span-2">
+                      <label className="text-[10px] font-black text-slate-600 block mb-1">অতিরিক্ত নোট (ঐচ্ছিক)</label>
+                      <input
+                        type="text"
+                        value={extraNote}
+                        onChange={(e) => setExtraNote(e.target.value)}
+                        placeholder="যেমন: নগদ জমা / ব্যাংক ট্রান্সফার..."
+                        className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-xs font-medium text-slate-800 outline-none focus:border-emerald-600"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={extraSaving}
+                      className="w-full bg-[#008769] hover:bg-[#006e55] disabled:opacity-60 text-white py-2 px-4 rounded-xl text-xs font-black transition cursor-pointer flex items-center justify-center gap-1.5 shadow-2xs"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      <span>{extraSaving ? 'সংরক্ষণ হচ্ছে...' : extraEditId ? 'আপডেট সংরক্ষণ' : 'সংরক্ষণ করুন'}</span>
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {extraFeedback && (
+                <div
+                  className={`text-[11px] font-bold px-3 py-1.5 rounded-xl border ${
+                    extraFeedback.type === 'ok'
+                      ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
+                      : 'bg-rose-50 text-rose-800 border-rose-200'
+                  }`}
+                >
+                  {extraFeedback.text}
+                </div>
+              )}
+
+              {/* Search & Year Filter */}
+              <div className="flex flex-col sm:flex-row gap-1.5">
+                <div className="relative flex-1">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={extraInvestSearch}
+                    onChange={(e) => setExtraInvestSearch(e.target.value)}
+                    placeholder="সদস্যের নাম, আইডি বা ইনভেস্ট খাত দিয়ে খুঁজুন..."
+                    className="w-full pl-8 pr-3 py-1.5 bg-white border border-amber-200 rounded-xl text-xs font-bold text-slate-900 outline-none focus:border-amber-500"
+                  />
+                </div>
+                <select
+                  value={extraInvestYearFilter}
+                  onChange={(e) => setExtraInvestYearFilter(e.target.value)}
+                  className="bg-white border border-amber-200 rounded-xl px-2.5 py-1.5 text-xs font-black text-slate-800 cursor-pointer"
+                >
+                  <option value="all">সকল বছর</option>
+                  {availableYears.map((y) => (
+                    <option key={y} value={String(y)}>{y} সাল</option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Extra Investment Records List */}
+              {filteredExtraEntries.length === 0 ? (
+                <div className="text-center py-5 bg-white rounded-xl border border-dashed border-amber-300 space-y-1">
+                  <p className="text-xs font-black text-slate-700">
+                    এখনো কোনো এক্সট্রা ইনভেস্টমেন্ট পাওয়া যায়নি।
+                  </p>
+                  <p className="text-[10.5px] font-medium text-slate-500">
+                    সদস্য অ্যাপ থেকে প্রজেক্ট এক্সট্রা ইনভেস্ট করলে অথবা এডমিন উপরের &quot;ম্যানুয়াল যোগ করুন&quot; বাটন দিয়ে লিখলে এখানে সাথে সাথে খাতসহ দেখাবে।
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-1.5 max-h-80 overflow-y-auto pr-0.5">
+                  {filteredExtraEntries.map((row, idx) => {
+                    const rowDelKey = `${row.uid}_${row.quarterKey}`;
+                    return (
+                      <div
+                        key={row.id || rowDelKey}
+                        className="bg-white border border-amber-200/90 hover:border-amber-400 rounded-xl px-2.5 sm:px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 shadow-2xs"
+                      >
+                        <div className="flex items-start gap-2 min-w-0">
+                          <span className="w-5 h-5 rounded-full bg-amber-100 text-amber-900 font-mono text-[10px] font-black flex items-center justify-center shrink-0 mt-0.5">
+                            {idx + 1}
+                          </span>
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-xs font-black text-slate-900">{row.name}</span>
+                              <span className="text-[9.5px] font-mono font-black text-emerald-800 bg-emerald-50 border border-emerald-200 px-1.5 py-0.2 rounded">
+                                {row.memberId}
+                              </span>
+                              <span className="text-[9px] font-black bg-amber-100 text-amber-950 border border-amber-300 px-1.5 py-0.2 rounded">
+                                {row.quarterLabel} • {row.year}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-[10.5px] font-black text-[#007a5e] bg-emerald-50/90 border border-emerald-200 px-2 py-0.5 rounded-md">
+                                🏷️ খাত: {row.sector}
+                              </span>
+                              <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded ${
+                                row.addedBy === 'admin'
+                                  ? 'bg-indigo-50 text-indigo-800 border border-indigo-200'
+                                  : 'bg-slate-100 text-slate-700'
+                              }`}>
+                                {row.addedBy === 'admin' ? '👑 এডমিন এন্ট্রি' : '👤 সদস্য জমা'}
+                              </span>
+                              {row.date && (
+                                <span className="text-[9.5px] font-mono text-slate-500">📅 {row.date}</span>
+                              )}
+                            </div>
+                            {row.note && (
+                              <p className="text-[10px] text-slate-600 font-medium">📝 {row.note}</p>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0 border-t sm:border-t-0 pt-1.5 sm:pt-0 border-slate-100">
+                          <span className="text-sm font-black font-mono text-amber-900 tabular-nums">
+                            {formatEngBDT(row.amount)}
+                          </span>
+
+                          {extraConfirmDeleteKey === rowDelKey ? (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={extraSaving}
+                                onClick={() => handleDeleteExtraRow(row)}
+                                className="bg-rose-600 text-white text-[10px] font-black px-2 py-1 rounded-lg cursor-pointer"
+                              >
+                                নিশ্চিত মুছুন
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setExtraConfirmDeleteKey(null)}
+                                className="bg-slate-200 text-slate-700 text-[10px] font-bold px-2 py-1 rounded-lg cursor-pointer"
+                              >
+                                না
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => handleEditExtraRow(row)}
+                                className="px-2 py-1 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-lg cursor-pointer flex items-center gap-1 text-[10px] font-black"
+                                title="এডিট"
+                              >
+                                <Pencil className="w-3 h-3" /> এডিট
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setExtraConfirmDeleteKey(rowDelKey)}
+                                className="p-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg cursor-pointer"
+                                title="মুছুন"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           );
         })()}
 
         {/* 12-MONTH CLICKABLE COLLECTION BREAKDOWN + PAYER DRILLDOWN */}
         {showMonthlyGrid && (
-          <div className="bg-slate-950 text-white rounded-2xl p-2.5 sm:p-3 border border-slate-800 space-y-2">
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <span className="text-[10px] sm:text-xs font-black text-emerald-300">
-                📅 ১২ মাসের পুঁজি আদায় ({samityAuditYear}) — যেকোনো মাসে টিপ দিয়ে তালিকা দেখুন
-              </span>
-              <span className="text-[9.5px] font-mono font-bold text-amber-300">
-                মোট {samityAuditYear}: {formatEngBDT(samityCap.yearTotalCollected)}
+          <div className="bg-[#eef6f2] text-slate-900 px-2 py-2 sm:px-3 sm:py-2.5 space-y-1.5 border-t border-emerald-200">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="text-[10px] sm:text-[11px] font-black text-emerald-950 truncate">
+                  ১২ মাসের আদায়
+                </span>
+                <select
+                  value={samityAuditYear}
+                  onChange={(e) => setSamityAuditYear(Number(e.target.value))}
+                  aria-label="অডিট বছর"
+                  className="text-[9.5px] sm:text-[10.5px] font-black font-mono bg-white border border-emerald-300 text-emerald-900 rounded-md px-1.5 py-0.5 outline-none focus:border-[#007a5e] cursor-pointer shadow-2xs"
+                >
+                  {SAMITY_YEARS.map((yr) => (
+                    <option key={yr} value={yr}>
+                      {yr}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <span className="text-[10px] sm:text-[11px] font-mono tabular-nums font-black text-[#007a5e] bg-white border border-emerald-200 px-2 py-0.5 rounded-md shrink-0 shadow-2xs">
+                মোট: {formatEngBDT(samityCap.yearTotalCollected)}
               </span>
             </div>
 
-            <div className="grid grid-cols-4 sm:grid-cols-6 gap-1 sm:gap-1.5">
+            <div className="grid grid-cols-4 sm:grid-cols-6 gap-1">
               {samityCap.monthlyBreakdown.map((m) => {
                 const isCurrent = samityAuditYear === currentYear && m.id === samityCap.currentMonthId;
                 const isSelected = samitySelectedMonthId === m.id;
@@ -3164,31 +4701,37 @@ export default function AdminSectionAuditBar({
                     }}
                     className={`rounded-xl px-1.5 sm:px-2 py-1.5 border text-left flex flex-col justify-between transition cursor-pointer active:scale-97 ${
                       isSelected
-                        ? 'bg-sky-700 border-sky-300 ring-2 ring-sky-400 shadow-sm'
+                        ? 'bg-[#007a5e] border-[#00634c] text-white ring-2 ring-emerald-300 shadow-sm'
                         : isCurrent
-                          ? 'bg-emerald-800/75 border-emerald-400 ring-1 ring-emerald-400/60 hover:bg-emerald-800'
+                          ? 'bg-emerald-100 border-emerald-500 text-emerald-950 ring-1 ring-emerald-400/70 hover:bg-emerald-200/80 shadow-2xs'
                           : m.amount > 0
-                            ? 'bg-slate-900 border-emerald-700/50 hover:border-sky-400'
-                            : 'bg-slate-900/60 border-slate-800 hover:border-slate-600'
+                            ? 'bg-white border-emerald-200 text-slate-900 hover:border-[#007a5e] hover:bg-emerald-50/70 shadow-2xs'
+                            : 'bg-white/75 border-slate-200 text-slate-500 hover:border-emerald-300'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-0.5 text-[8.5px] sm:text-[9.5px] font-bold w-full">
-                      <span className={isSelected ? 'text-white font-black truncate' : isCurrent ? 'text-amber-200 font-black truncate' : 'text-slate-300 truncate'}>
+                      <span className={isSelected ? 'text-white font-black truncate' : isCurrent ? 'text-emerald-950 font-black truncate' : 'text-slate-700 truncate'}>
                         {m.name}
                       </span>
                       {m.memberCount > 0 ? (
-                        <span className={`text-[7.5px] font-mono shrink-0 ${isSelected ? 'text-sky-100' : 'text-emerald-300'}`}>
+                        <span className={`text-[7.5px] font-mono tabular-nums font-bold shrink-0 ${isSelected ? 'text-emerald-100' : 'text-[#007a5e]'}`}>
                           {m.memberCount}জন
                         </span>
                       ) : (
-                        <ChevronDown className="w-2.5 h-2.5 text-slate-500 shrink-0" />
+                        <ChevronDown className={`w-2.5 h-2.5 shrink-0 ${isSelected ? 'text-emerald-100' : 'text-slate-400'}`} />
                       )}
                     </div>
                     <div className="flex items-center justify-between gap-0.5 mt-0.5 w-full">
-                      <span className={`text-[10px] sm:text-xs font-black font-mono truncate ${m.amount > 0 ? 'text-white' : 'text-slate-500'}`}>
+                      <span className={`text-[10px] sm:text-xs font-black font-mono tabular-nums truncate ${
+                        isSelected
+                          ? 'text-white'
+                          : m.amount > 0
+                            ? 'text-emerald-950'
+                            : 'text-slate-400'
+                      }`}>
                         {formatEngBDT(m.amount)}
                       </span>
-                      {isSelected && <ChevronUp className="w-2.5 h-2.5 text-sky-200 shrink-0" />}
+                      {isSelected && <ChevronUp className="w-2.5 h-2.5 text-emerald-100 shrink-0" />}
                     </div>
                   </button>
                 );
@@ -3384,15 +4927,12 @@ export default function AdminSectionAuditBar({
               </div>
             )}
 
-            <div className="text-[9px] sm:text-[10px] text-amber-200/95 bg-amber-950/50 border border-amber-500/30 rounded-xl px-2.5 py-1.5 font-bold">
-              🗓️ এই সেকশনে শুধু সদস্যদের মূল পুঁজি জমা হয় (কোনো লাভ/লস নেই)। সুইচ অফ করা সদস্যদের সঞ্চিত টাকা প্রতি বছর ২৫শে ডিসেম্বর স্বয়ংক্রিয়ভাবে নিজ ওয়ালেটে ফেরত যাবে।
-            </div>
           </div>
         )}
 
         {/* DEDICATED MANUAL ENTRY & 8-CARD SAMITY FORM SECTION */}
         {showInlineForm && (
-          <div className="bg-slate-50 border-2 border-emerald-300/80 rounded-2xl p-2.5 sm:p-3.5 space-y-2.5">
+          <div className="bg-slate-50 p-2.5 sm:p-3.5 space-y-2.5">
             <div className="flex items-center justify-between gap-2 flex-wrap border-b border-slate-200 pb-2">
               <div className="flex items-center gap-1.5 flex-wrap">
                 <button
@@ -3639,7 +5179,7 @@ export default function AdminSectionAuditBar({
                   {(
                     [
                       { key: 'totalSamityCapital', label: '১. মোট পুঁজি', auto: samityCap.autoValues.totalSamityCapital },
-                      { key: 'currentMonthCollected', label: `২. ${samityCap.currentMonthName} আদায়`, auto: samityCap.autoValues.currentMonthCollected },
+                      { key: 'extraInvestTotal', label: '২. এক্সট্রা ইনভেস্ট', auto: samityCap.autoValues.extraInvestTotal },
                       { key: 'yearTotalCollected', label: `৩. ${samityAuditYear} আদায়`, auto: samityCap.autoValues.yearTotalCollected },
                       { key: 'monthlyExpectedTarget', label: '৪. মাসিক হার', auto: samityCap.autoValues.monthlyExpectedTarget },
                       { key: 'totalInvestedBuy', label: '৫. মোট কেনা', auto: samityCap.autoValues.totalInvestedBuy },
@@ -3857,95 +5397,133 @@ export default function AdminSectionAuditBar({
         </div>
       </div>
 
-      {/* Live Qard Hasana + Sadaqah Jariyah Audit Strip (Strict 4 columns per row!) */}
-      {sectionKey === 'qard_admin' && sectionAuditEngine.computeQardSadaqahAudit && (() => {
-        const qs = sectionAuditEngine.computeQardSadaqahAudit();
+      {/* Live Bank & Remittance 8-Card Detailed Audit Strip (MY BNB লেনদেন Detailed 2-Row 4x2 Grid) */}
+      {sectionKey === 'bank_admin' && sectionAuditEngine.computeBankRemittanceAudit && (() => {
+        const br = sectionAuditEngine.computeBankRemittanceAudit();
         return (
-          <div className="space-y-1.5 bg-slate-950 text-white rounded-2xl p-2 border border-slate-800">
-            {/* Row 1: Qard Hasana Summary (4 cards) */}
-            <div className="grid grid-cols-4 gap-1 sm:gap-2">
-              <div className="bg-slate-900 border border-emerald-500/30 rounded-xl px-2 py-1.5 flex flex-col justify-between">
-                <div className="flex items-center justify-between text-[8px] sm:text-[10px] font-black text-emerald-300">
-                  <span className="truncate">🤝 কর্জে জমা (দাতা)</span>
-                  <span className="font-mono shrink-0">{qs.qardDonorCount}জন</span>
+          <div className="space-y-2 bg-white text-slate-800 rounded-2xl p-2.5 border border-emerald-200/80 shadow-xs">
+            {/* Row 1: Core Transaction Volumes (4 cards) */}
+            <div className="grid grid-cols-4 gap-1.5 sm:gap-2">
+              <div className="bg-emerald-50/90 border border-emerald-200 rounded-xl px-2.5 py-2 flex flex-col justify-between shadow-2xs">
+                <div className="flex items-center justify-between text-[9px] sm:text-[10.5px] font-black text-emerald-800">
+                  <span className="truncate">➕ মোট এড মানি</span>
+                  <span className="font-mono shrink-0 bg-emerald-200/70 px-1 rounded text-emerald-950">{br.addMoneyCount}টি</span>
                 </div>
-                <div className="text-[10.5px] sm:text-xs font-black font-mono text-white truncate mt-0.5">
-                  {formatEngBDT(qs.qardTotalFund)}
-                </div>
-              </div>
-
-              <div className="bg-slate-900 border border-amber-500/30 rounded-xl px-2 py-1.5 flex flex-col justify-between">
-                <div className="flex items-center justify-between text-[8px] sm:text-[10px] font-black text-amber-300">
-                  <span className="truncate">👥 নিয়েছে (বিতরণ)</span>
-                  <span className="font-mono shrink-0">{qs.qardBorrowerCount}জন</span>
-                </div>
-                <div className="text-[10.5px] sm:text-xs font-black font-mono text-white truncate mt-0.5">
-                  {formatEngBDT(qs.qardTotalDisbursed)}
+                <div className="text-xs sm:text-sm font-black font-mono text-emerald-950 truncate mt-1">
+                  {formatEngBDT(br.totalAddMoneySum)}
                 </div>
               </div>
 
-              <div className="bg-slate-900 border border-sky-500/30 rounded-xl px-2 py-1.5 flex flex-col justify-between">
-                <div className="flex items-center justify-between text-[8px] sm:text-[10px] font-black text-sky-300">
-                  <span className="truncate">♻️ ফেরত / বকেয়া</span>
-                  <span className="font-mono shrink-0">{qs.qardActiveBorrowersCount}জন</span>
+              <div className="bg-cyan-50/90 border border-cyan-200 rounded-xl px-2.5 py-2 flex flex-col justify-between shadow-2xs">
+                <div className="flex items-center justify-between text-[9px] sm:text-[10.5px] font-black text-cyan-800">
+                  <span className="truncate">📤 মোট সেন্ড মানি</span>
+                  <span className="font-mono shrink-0 bg-cyan-200/70 px-1 rounded text-cyan-950">{br.sendMoneyCount}টি</span>
                 </div>
-                <div className="text-[9.5px] sm:text-[11px] font-black font-mono text-white truncate mt-0.5">
-                  {formatEngBDT(qs.qardTotalRepaid)} / {formatEngBDT(qs.qardActiveDue)}
+                <div className="text-xs sm:text-sm font-black font-mono text-cyan-950 truncate mt-1">
+                  {formatEngBDT(br.totalSendMoneySum)}
                 </div>
               </div>
 
-              <div className="bg-slate-900 border border-rose-500/30 rounded-xl px-2 py-1.5 flex flex-col justify-between">
-                <div className="flex items-center justify-between text-[8px] sm:text-[10px] font-black text-rose-300">
-                  <span className="truncate">💧 হাতে নগদ • 🚫 ব্লক</span>
-                  <span className="font-mono shrink-0">🚫{qs.qardLifetimeBannedCount}</span>
+              <div className="bg-purple-50/90 border border-purple-200 rounded-xl px-2.5 py-2 flex flex-col justify-between shadow-2xs">
+                <div className="flex items-center justify-between text-[9px] sm:text-[10.5px] font-black text-purple-800">
+                  <span className="truncate">🌍 মোট রেমিট্যান্স</span>
+                  <span className="font-mono shrink-0 bg-purple-200/70 px-1 rounded text-purple-950">{br.remittanceCount}টি</span>
                 </div>
-                <div className="text-[10.5px] sm:text-xs font-black font-mono text-white truncate mt-0.5">
-                  {formatEngBDT(qs.qardAvailableCash)}
+                <div className="text-xs sm:text-sm font-black font-mono text-purple-950 truncate mt-1">
+                  {formatEngBDT(br.totalRemittanceSum)}
+                </div>
+              </div>
+
+              <div className="bg-rose-50/90 border border-rose-200 rounded-xl px-2.5 py-2 flex flex-col justify-between shadow-2xs">
+                <div className="flex items-center justify-between text-[9px] sm:text-[10.5px] font-black text-rose-800">
+                  <span className="truncate">💸 মোট ক্যাশ আউট</span>
+                  <span className="font-mono shrink-0 bg-rose-200/70 px-1 rounded text-rose-950">{br.cashOutCount}টি</span>
+                </div>
+                <div className="text-xs sm:text-sm font-black font-mono text-rose-950 truncate mt-1">
+                  {formatEngBDT(br.totalCashOutSum)}
                 </div>
               </div>
             </div>
 
-            {/* Row 2: Sadaqah Jariyah Summary + 1 Month Strict Rule (4 cards) */}
-            <div className="grid grid-cols-4 gap-1 sm:gap-2">
-              <div className="bg-emerald-950/60 border border-teal-500/30 rounded-xl px-2 py-1.5 flex flex-col justify-between">
-                <div className="flex items-center justify-between text-[8px] sm:text-[10px] font-black text-teal-300">
-                  <span className="truncate">🕊️ সদকা মোট জমা</span>
-                  <span className="font-mono shrink-0">{qs.sadaqahDonorCount}জন</span>
+            {/* Row 2: Cashback, Fees, Losses & Net Volume (4 cards) */}
+            <div className="grid grid-cols-4 gap-1.5 sm:gap-2">
+              <div className="bg-amber-50/90 border border-amber-200 rounded-xl px-2.5 py-2 flex flex-col justify-between shadow-2xs">
+                <div className="flex items-center justify-between text-[9px] sm:text-[10.5px] font-black text-amber-800">
+                  <span className="truncate">🎁 ক্যাশব্যাক খরচ</span>
+                  <span className="font-mono shrink-0 bg-amber-200/70 px-1 rounded text-amber-950">{br.cashbackCount}টি</span>
                 </div>
-                <div className="text-[10.5px] sm:text-xs font-black font-mono text-white truncate mt-0.5">
-                  {formatEngBDT(qs.sadaqahTotalCollected)}
-                </div>
-              </div>
-
-              <div className="bg-emerald-950/60 border border-pink-500/30 rounded-xl px-2 py-1.5 flex flex-col justify-between">
-                <div className="flex items-center justify-between text-[8px] sm:text-[10px] font-black text-pink-300">
-                  <span className="truncate">🎁 কাকে দান করেছি</span>
-                  <span className="font-mono shrink-0">{qs.sadaqahRecipientCount}জন</span>
-                </div>
-                <div className="text-[10.5px] sm:text-xs font-black font-mono text-white truncate mt-0.5">
-                  {formatEngBDT(qs.sadaqahTotalDisbursed)}
+                <div className="text-xs sm:text-sm font-black font-mono text-amber-950 truncate mt-1">
+                  {formatEngBDT(br.totalCashbackPaid)}
                 </div>
               </div>
 
-              <div className="bg-emerald-950/60 border border-emerald-400/40 rounded-xl px-2 py-1.5 flex flex-col justify-between">
-                <div className="flex items-center justify-between text-[8px] sm:text-[10px] font-black text-emerald-300">
-                  <span className="truncate">💰 সদকা বর্তমানে আছে</span>
-                  <span className="font-mono shrink-0">মজুত</span>
+              <div className="bg-emerald-50/90 border border-emerald-300 rounded-xl px-2.5 py-2 flex flex-col justify-between shadow-2xs">
+                <div className="flex items-center justify-between text-[9px] sm:text-[10.5px] font-black text-emerald-800">
+                  <span className="truncate">⚡ সার্ভিস ফি লাভ</span>
+                  <span className="font-mono shrink-0 bg-emerald-200/70 px-1 rounded text-emerald-950">{br.feeCount}টি</span>
                 </div>
-                <div className="text-[10.5px] sm:text-xs font-black font-mono text-emerald-200 truncate mt-0.5">
-                  {formatEngBDT(qs.sadaqahAvailableBalance)}
+                <div className="text-xs sm:text-sm font-black font-mono text-emerald-950 truncate mt-1">
+                  {formatEngBDT(br.totalTransferFeeCollected)}
                 </div>
               </div>
 
-              <div className="bg-rose-950/50 border border-rose-500/40 rounded-xl px-2 py-1.5 flex flex-col justify-between">
-                <div className="flex items-center justify-between text-[8px] sm:text-[10px] font-black text-rose-300">
-                  <span className="truncate">⏳ সর্বোচ্চ মেয়াদ</span>
-                  <span className="font-mono shrink-0">বকেয়া:{qs.qardOverdueCount}</span>
+              <div className="bg-rose-50/90 border border-rose-300 rounded-xl px-2.5 py-2 flex flex-col justify-between shadow-2xs">
+                <div className="flex items-center justify-between text-[9px] sm:text-[10.5px] font-black text-rose-800">
+                  <span className="truncate">📉 এক্সচেঞ্জ লস</span>
+                  <span className="font-mono shrink-0 bg-rose-200/70 px-1 rounded text-rose-950">{br.exchangeLossCount}টি</span>
                 </div>
-                <div className="text-[9px] sm:text-[10.5px] font-black text-amber-300 truncate mt-0.5">
-                  ১ মাস • না দিলে আজীবন ব্লক
+                <div className="text-xs sm:text-sm font-black font-mono text-rose-950 truncate mt-1">
+                  {formatEngBDT(br.totalExchangeLoss)}
                 </div>
               </div>
+
+              <div className="bg-teal-50/90 border border-teal-300 rounded-xl px-2.5 py-2 flex flex-col justify-between shadow-2xs">
+                <div className="flex items-center justify-between text-[9px] sm:text-[10.5px] font-black text-teal-800">
+                  <span className="truncate">🌐 নিট ব্যাংক ভলিউম</span>
+                  <span className="font-mono shrink-0 bg-teal-200/70 px-1 rounded text-teal-950">নেট</span>
+                </div>
+                <div className="text-xs sm:text-sm font-black font-mono text-teal-950 truncate mt-1">
+                  {formatEngBDT(br.netBankVolume)}
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Live Safi Shop 16-Card Detailed Audit Strip (5 cards per row) */}
+      {sectionKey === 'safi_admin' && sectionAuditEngine.computeSafiShopAudit && (() => {
+        const sf = sectionAuditEngine.computeSafiShopAudit();
+        return (
+          <div className="space-y-2 bg-white text-slate-800 rounded-2xl p-2.5 border border-rose-200/80 shadow-xs">
+            <div className="grid grid-cols-5 gap-1.5 sm:gap-2">
+              {[
+                { label: '১. মোট সাফি বিক্রয়', val: formatEngBDT(sf.totalSalesSum), sub: `${sf.totalOrders}টি মোট অর্ডার`, bg: 'bg-rose-50/90 border-rose-200 text-rose-950', icon: '🛒' },
+                { label: '২. মোট ক্রয় খরচ', val: formatEngBDT(sf.totalPurchaseCost), sub: 'স্টক ও উৎপাদন খরচ', bg: 'bg-amber-50/90 border-amber-200 text-amber-950', icon: '📦' },
+                { label: '৩. সাফি নিট লাভ', val: formatEngBDT(sf.netProfit), sub: 'মার্জিন প্রফিট', bg: 'bg-emerald-50/90 border-emerald-200 text-emerald-950', icon: '💰' },
+                { label: '৪. ক্যাটালগ পণ্য', val: `${sf.catalogCount}টি`, sub: 'সক্রিয় স্টক', bg: 'bg-teal-50/90 border-teal-200 text-teal-950', icon: '🏷️' },
+                { label: '৫. সম্পূর্ণ ডেলিভারি', val: `${sf.deliveredCount}টি`, sub: 'সফল ডেলিভারড', bg: 'bg-emerald-100 border-emerald-300 text-emerald-950 font-black', icon: '✅' },
+                { label: '৬. পেন্ডিং অর্ডার', val: `${sf.pendingCount}টি`, sub: 'কল বা অপেক্ষমাণ', bg: 'bg-amber-100 border-amber-300 text-amber-950', icon: '⏳' },
+                { label: '৭. প্রসেসিং অর্ডার', val: `${sf.processingCount}টি`, sub: 'প্রস্তুতি চলছে', bg: 'bg-sky-50 border-sky-200 text-sky-950', icon: '🔄' },
+                { label: '৮. শিপড / পথে', val: `${sf.shippedCount}টি`, sub: 'কুরিয়ারে আছে', bg: 'bg-indigo-50 border-indigo-200 text-indigo-950', icon: '🚚' },
+                { label: '৯. বাতিল / রিটার্ন', val: `${sf.cancelledCount}টি`, sub: 'রিটার্নড অর্ডার', bg: 'bg-rose-100 border-rose-300 text-rose-950', icon: '❌' },
+                { label: '১০. চলতি মাস বিক্রয়', val: formatEngBDT(sf.thisMonthSalesSum), sub: 'চলতি মাসের সেলস', bg: 'bg-teal-100 border-teal-300 text-teal-950', icon: '📈' },
+                { label: '১১. চলতি মাস ক্রয়', val: formatEngBDT(sf.thisMonthPurchaseSum), sub: 'চলতি মাসের ইনভেন্টরি', bg: 'bg-cyan-50 border-cyan-200 text-cyan-950', icon: '📊' },
+                { label: '১২. ক্যাশ অন ডেলিভারি', val: formatEngBDT(sf.codSum), sub: 'COD পেমেন্ট', bg: 'bg-purple-50 border-purple-200 text-purple-950', icon: '💵' },
+                { label: '১৩. অনলাইন পেমেন্ট', val: formatEngBDT(sf.onlineSum), sub: 'ডিজিটাল পেমেন্ট', bg: 'bg-blue-50 border-blue-200 text-blue-950', icon: '💳' },
+                { label: '১৪. ক্যাশব্যাক প্রদান', val: formatEngBDT(sf.cashbackSum), sub: 'সদস্যদের ক্যাশব্যাক', bg: 'bg-amber-50 border-amber-200 text-amber-950', icon: '🎁' },
+                { label: '১৫. শিপিং চার্জ আয়', val: formatEngBDT(sf.deliveryFeeSum), sub: 'ডেলিভারি ফি', bg: 'bg-slate-100 border-slate-300 text-slate-900', icon: '🏍️' },
+                { label: '১৬. সিস্টেম গেটওয়ে', val: 'সচল (24/7)', sub: 'রিয়েল-টাইম সিঙ্কড', bg: 'bg-emerald-50 border-emerald-200 text-emerald-950', icon: '🟢' }
+              ].map((card, idx) => (
+                <div key={idx} className={`border rounded-xl p-2 shadow-2xs flex flex-col justify-between ${card.bg}`}>
+                  <div className="flex items-center justify-between text-[9px] font-black opacity-80 mb-0.5">
+                    <span className="truncate">{card.label}</span>
+                    <span>{card.icon}</span>
+                  </div>
+                  <p className="text-xs sm:text-sm font-black font-mono tracking-tight my-0.5 truncate">{card.val}</p>
+                  <span className="text-[8px] font-bold opacity-80 block truncate">{card.sub}</span>
+                </div>
+              ))}
             </div>
           </div>
         );
@@ -4100,6 +5678,852 @@ export default function AdminSectionAuditBar({
       {!showInlineForm && quickMsg && (
         <div className="text-[11px] font-bold px-2.5 py-1.5 rounded-xl border bg-emerald-50 text-emerald-800 border-emerald-200">
           {quickMsg.text}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ============================================================================
+ * 2b. DEDICATED MASTER BALANCE CONTROL PANEL (Section 12: মাস্টার ব্যালেন্স)
+ *     - সর্বমোট মাস্টার ব্যালেন্স (ম্যানুয়াল এডিট + অটো সিঙ্ক)
+ *     - টাকা কার কাছে কোন মাধ্যমে আছে (ব্যাংক / বিকাশ / নগদ / রকেট / ক্যাশ / পাওনা)
+ *     - কি কেনা হয়েছে কয় টাকা (জমি / স্বর্ণ / ব্যবসা-প্রজেক্ট / পণ্য-সম্পদ ক্রয়)
+ *     - 100% Real-Time Firestore Sync with `1. মাস্টার ফান্ড` (`appConfig.masterFundAccounts`)
+ * ============================================================================ */
+const MASTER_HOLDING_CHANNELS: Array<{ key: string; label: string; short: string; emoji: string; badgeCls: string }> = [
+  { key: 'bank', label: 'ব্যাংক হিসাব', short: 'ব্যাংক', emoji: '🏦', badgeCls: 'bg-blue-50 text-blue-900 border-blue-200' },
+  { key: 'bkash', label: 'বিকাশ (bKash)', short: 'বিকাশ', emoji: '📱', badgeCls: 'bg-pink-50 text-pink-900 border-pink-200' },
+  { key: 'nagad', label: 'নগদ (Nagad)', short: 'নগদ', emoji: '🟠', badgeCls: 'bg-orange-50 text-orange-900 border-orange-200' },
+  { key: 'rocket', label: 'রকেট (Rocket)', short: 'রকেট', emoji: '🟣', badgeCls: 'bg-purple-50 text-purple-900 border-purple-200' },
+  { key: 'cash', label: 'হাতে নগদ ক্যাশ', short: 'ক্যাশ', emoji: '💵', badgeCls: 'bg-emerald-50 text-emerald-900 border-emerald-200' },
+  { key: 'receivable', label: 'অন্যের কাছে পাওনা', short: 'পাওনা', emoji: '🤝', badgeCls: 'bg-teal-50 text-teal-900 border-teal-200' },
+  { key: 'mfs', label: 'বিকাশ/নগদ মার্চেন্ট', short: 'মার্চেন্ট', emoji: '📲', badgeCls: 'bg-rose-50 text-rose-900 border-rose-200' }
+];
+
+const MASTER_PURCHASE_CATEGORIES: Array<{ key: string; label: string; short: string; emoji: string; badgeCls: string }> = [
+  { key: 'land', label: 'জমি ও ফ্ল্যাট ক্রয়', short: 'জমি/ফ্ল্যাট', emoji: '🏞️', badgeCls: 'bg-amber-50 text-amber-900 border-amber-200' },
+  { key: 'gold', label: 'স্বর্ণ ও সোনা ক্রয়', short: 'স্বর্ণ', emoji: '🪙', badgeCls: 'bg-yellow-50 text-yellow-900 border-yellow-200' },
+  { key: 'business', label: 'ব্যবসা / প্রজেক্ট ক্রয়', short: 'ব্যবসা/প্রজেক্ট', emoji: '💼', badgeCls: 'bg-indigo-50 text-indigo-900 border-indigo-200' },
+  { key: 'purchase', label: 'পণ্য / মালামাল / সম্পদ ক্রয়', short: 'পণ্য/সম্পদ', emoji: '🛒', badgeCls: 'bg-emerald-50 text-emerald-900 border-emerald-200' },
+  { key: 'investment', label: 'মার্কেট ইনভেস্টমেন্ট', short: 'ইনভেস্টমেন্ট', emoji: '📈', badgeCls: 'bg-cyan-50 text-cyan-900 border-cyan-200' },
+  { key: 'other', label: 'অন্যান্য ক্রয় / সম্পদ', short: 'অন্যান্য', emoji: '🏢', badgeCls: 'bg-slate-100 text-slate-800 border-slate-200' }
+];
+
+function getMasterCategoryMeta(category: string, kind: MasterBalanceEntryKind) {
+  const all = [...MASTER_HOLDING_CHANNELS, ...MASTER_PURCHASE_CATEGORIES];
+  const found = all.find((c) => c.key === String(category || '').toLowerCase());
+  if (found) return found;
+  return kind === 'purchase'
+    ? MASTER_PURCHASE_CATEGORIES[3]
+    : MASTER_HOLDING_CHANNELS[0];
+}
+
+function MasterBalanceControlPanel({
+  sectionAuditEngine
+}: {
+  sectionAuditEngine: SectionAuditsEngineReturn;
+}) {
+  const summary = sectionAuditEngine.masterBalanceSummary;
+
+  const [viewTab, setViewTab] = useState<'all' | 'holding' | 'purchase'>('all');
+  const [channelFilter, setChannelFilter] = useState<string>('all');
+  const [searchText, setSearchText] = useState('');
+
+  // Manual Master Balance Override Editor (just like 1. মাস্টার ফান্ড)
+  const [editingMasterTotal, setEditingMasterTotal] = useState(false);
+  const [masterTotalDraft, setMasterTotalDraft] = useState('');
+  const [savingMasterTotal, setSavingMasterTotal] = useState(false);
+
+  // Add / Edit Entry Form
+  const [showForm, setShowForm] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [formKind, setFormKind] = useState<MasterBalanceEntryKind>('holding');
+  const [formCategory, setFormCategory] = useState<string>('bank');
+  const [formTitle, setFormTitle] = useState('');
+  const [formHolderName, setFormHolderName] = useState('');
+  const [formHolderPhone, setFormHolderPhone] = useState('');
+  const [formAccountNumber, setFormAccountNumber] = useState('');
+  const [formLocation, setFormLocation] = useState('');
+  const [formAmount, setFormAmount] = useState('');
+  const [formDate, setFormDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [formNote, setFormNote] = useState('');
+  const [savingForm, setSavingForm] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const openNewForm = (kind: MasterBalanceEntryKind) => {
+    setEditingId(null);
+    setFormKind(kind);
+    setFormCategory(kind === 'holding' ? 'bank' : 'purchase');
+    setFormTitle('');
+    setFormHolderName('');
+    setFormHolderPhone('');
+    setFormAccountNumber('');
+    setFormLocation('');
+    setFormAmount('');
+    setFormDate(new Date().toISOString().slice(0, 10));
+    setFormNote('');
+    setMsg(null);
+    setShowForm(true);
+  };
+
+  const openEditForm = (item: MasterBalanceEntry) => {
+    const kind = inferMasterEntryKind(item);
+    setEditingId(item.id);
+    setFormKind(kind);
+    setFormCategory(item.category || (kind === 'holding' ? 'bank' : 'purchase'));
+    setFormTitle(item.accountName || '');
+    setFormHolderName(item.holderName || '');
+    setFormHolderPhone(item.holderPhone || '');
+    setFormAccountNumber(item.accountNumber || '');
+    setFormLocation(item.location || '');
+    setFormAmount(String(item.amount || ''));
+    setFormDate(item.entryDate || new Date().toISOString().slice(0, 10));
+    setFormNote(item.note || '');
+    setMsg(null);
+    setShowForm(true);
+  };
+
+  const handleSaveMasterTotal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMsg(null);
+    setSavingMasterTotal(true);
+    try {
+      const cleaned = convertBengaliToEnglishDigits(masterTotalDraft).trim();
+      if (cleaned === '') {
+        await sectionAuditEngine.saveMasterBalanceManualOverride(null);
+        setMsg({ type: 'ok', text: '🔄 মাস্টার ব্যালেন্স অটো হিসাবে (এন্ট্রি যোগফল) সেট করা হয়েছে!' });
+      } else {
+        const parsed = Number(cleaned);
+        if (!isFinite(parsed) || parsed < 0) {
+          throw new Error('সঠিক টাকার অংক (০ বা তার বেশি) লিখুন।');
+        }
+        await sectionAuditEngine.saveMasterBalanceManualOverride(parsed);
+        setMsg({ type: 'ok', text: `✅ মাস্টার ব্যালেন্স ৳${parsed.toLocaleString('en-US')} সফলভাবে আপডেট হয়েছে!` });
+      }
+      setEditingMasterTotal(false);
+    } catch (err: any) {
+      setMsg({ type: 'err', text: err?.message || 'মাস্টার ব্যালেন্স আপডেট করতে সমস্যা হয়েছে।' });
+    } finally {
+      setSavingMasterTotal(false);
+    }
+  };
+
+  const handleResetMasterTotalAuto = async () => {
+    setMsg(null);
+    setSavingMasterTotal(true);
+    try {
+      await sectionAuditEngine.saveMasterBalanceManualOverride(null);
+      setEditingMasterTotal(false);
+      setMasterTotalDraft('');
+      setMsg({ type: 'ok', text: '🔄 মাস্টার ব্যালেন্স অটো হিসাবে রিসেট করা হয়েছে!' });
+    } catch (err: any) {
+      setMsg({ type: 'err', text: err?.message || 'রিসেট করতে সমস্যা হয়েছে।' });
+    } finally {
+      setSavingMasterTotal(false);
+    }
+  };
+
+  const handleSaveEntry = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMsg(null);
+    setSavingForm(true);
+    try {
+      const numAmt = Number(convertBengaliToEnglishDigits(formAmount));
+      if (!isFinite(numAmt) || numAmt < 0 || !formAmount.trim()) {
+        throw new Error('সঠিক টাকার পরিমাণ লিখুন।');
+      }
+      const fallbackTitle =
+        formTitle.trim() ||
+        (formKind === 'holding'
+          ? `${getMasterCategoryMeta(formCategory, 'holding').label}${formHolderName.trim() ? ` — ${formHolderName.trim()}` : ''}`
+          : '');
+      if (!fallbackTitle) {
+        throw new Error('কি কেনা হয়েছে তার নাম লিখুন।');
+      }
+      await sectionAuditEngine.saveMasterBalanceEntry({
+        id: editingId,
+        entryKind: formKind,
+        category: formCategory,
+        accountName: fallbackTitle,
+        holderName: formHolderName,
+        holderPhone: formHolderPhone,
+        accountNumber: formAccountNumber,
+        location: formLocation,
+        amount: numAmt,
+        entryDate: formDate,
+        note: formNote
+      });
+      setShowForm(false);
+      setEditingId(null);
+      setMsg({
+        type: 'ok',
+        text: editingId
+          ? '✅ মাস্টার ব্যালেন্স এন্ট্রি সফলভাবে আপডেট হয়েছে (মাস্টার ফান্ডেও লাইভ সিঙ্ক হয়েছে)!'
+          : '✅ নতুন হিসাব সফলভাবে যুক্ত হয়েছে (মাস্টার ফান্ডেও লাইভ সিঙ্ক হয়েছে)!'
+      });
+    } catch (err: any) {
+      setMsg({ type: 'err', text: err?.message || 'সংরক্ষণ করতে সমস্যা হয়েছে।' });
+    } finally {
+      setSavingForm(false);
+    }
+  };
+
+  const handleDeleteEntry = async (id: string) => {
+    setMsg(null);
+    try {
+      await sectionAuditEngine.deleteMasterBalanceEntry(id);
+      setConfirmDeleteId(null);
+      if (editingId === id) {
+        setShowForm(false);
+        setEditingId(null);
+      }
+      setMsg({ type: 'ok', text: '🗑️ হিসাবটি সফলভাবে মুছে ফেলা হয়েছে।' });
+    } catch (err: any) {
+      setMsg({ type: 'err', text: err?.message || 'মুছতে সমস্যা হয়েছে।' });
+    }
+  };
+
+  const q = searchText.trim().toLowerCase();
+  const filteredEntries = summary.entries.filter((item) => {
+    const kind = inferMasterEntryKind(item);
+    if (viewTab !== 'all' && kind !== viewTab) return false;
+    if (channelFilter !== 'all' && String(item.category || '').toLowerCase() !== channelFilter) {
+      return false;
+    }
+    if (!q) return true;
+    return (
+      String(item.accountName || '').toLowerCase().includes(q) ||
+      String(item.holderName || '').toLowerCase().includes(q) ||
+      String(item.holderPhone || '').toLowerCase().includes(q) ||
+      String(item.accountNumber || '').toLowerCase().includes(q) ||
+      String(item.location || '').toLowerCase().includes(q) ||
+      String(item.note || '').toLowerCase().includes(q) ||
+      String(item.category || '').toLowerCase().includes(q)
+    );
+  });
+
+  const filteredTotal = filteredEntries.reduce((s, e) => s + e.amount, 0);
+
+  return (
+    <div className="space-y-3.5 text-left">
+      {/* Top 4 Master Balance Summary KPI Cards (White & Emerald Clean Theme) */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+        {/* KPI 1: সর্বমোট মাস্টার ব্যালেন্স (Editable just like 1. মাস্টার ফান্ড) */}
+        <div className="bg-gradient-to-br from-[#008769] to-[#006e55] text-white rounded-2xl p-3 border border-emerald-700 shadow-xs flex flex-col justify-between">
+          <div className="flex items-center justify-between gap-1">
+            <span className="text-[10px] font-bold text-emerald-100">১. সর্বমোট মাস্টার ব্যালেন্স</span>
+            <button
+              type="button"
+              onClick={() => {
+                setMasterTotalDraft(String(summary.effectiveMasterTotal));
+                setEditingMasterTotal((v) => !v);
+              }}
+              className="text-[9.5px] font-black bg-white/20 hover:bg-white/30 text-white px-2 py-0.5 rounded-lg transition cursor-pointer flex items-center gap-0.5 shrink-0"
+              title="মাস্টার ব্যালেন্স ম্যানুয়ালি এডিট করুন"
+            >
+              <Pencil className="w-2.5 h-2.5" />
+              <span>এডিট</span>
+            </button>
+          </div>
+          <div className="text-base sm:text-lg font-black font-mono text-white mt-1 tabular-nums">
+            {formatEngBDT(summary.effectiveMasterTotal)}
+          </div>
+          <div className="text-[9.5px] font-bold text-emerald-100 mt-0.5">
+            {summary.isManualMasterOverride ? '⚙️ ম্যানুয়াল সেট করা' : `অটো যোগফল • ${summary.entries.length} খাত`}
+          </div>
+        </div>
+
+        {/* KPI 2: টাকা কার কাছে জমা আছে */}
+        <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-3 flex flex-col justify-between">
+          <span className="text-[10px] font-bold text-emerald-800">২. টাকা কার কাছে আছে</span>
+          <div className="text-base sm:text-lg font-black font-mono text-emerald-950 mt-1 tabular-nums">
+            {formatEngBDT(summary.totalHeldByPeople)}
+          </div>
+          <span className="text-[9.5px] font-bold text-emerald-700 mt-0.5">
+            {summary.holdingEntries.length} টি মাধ্যম/ব্যক্তি (ব্যাংক/বিকাশ/নগদ/ক্যাশ)
+          </span>
+        </div>
+
+        {/* KPI 3: কি কেনা হয়েছে (মোট ক্রয়/সম্পদ) */}
+        <div className="bg-amber-50 border border-amber-200 rounded-2xl p-3 flex flex-col justify-between">
+          <span className="text-[10px] font-bold text-amber-900">৩. কি কেনা হয়েছে (ক্রয়)</span>
+          <div className="text-base sm:text-lg font-black font-mono text-amber-950 mt-1 tabular-nums">
+            {formatEngBDT(summary.totalPurchased)}
+          </div>
+          <span className="text-[9.5px] font-bold text-amber-800 mt-0.5">
+            {summary.purchaseEntries.length} টি সম্পদ / পণ্য / জমি ক্রয়
+          </span>
+        </div>
+
+        {/* KPI 4: হিসাবের মিল / পার্থক্য */}
+        <div className="bg-white border border-emerald-200 rounded-2xl p-3 flex flex-col justify-between">
+          <span className="text-[10px] font-bold text-slate-600">৪. এন্ট্রি মোট / অবশিষ্ট</span>
+          <div className="text-base sm:text-lg font-black font-mono text-slate-900 mt-1 tabular-nums">
+            {formatEngBDT(summary.entriesGrandTotal)}
+          </div>
+          <span
+            className={`text-[9.5px] font-black mt-0.5 ${
+              summary.unallocatedDiff === 0
+                ? 'text-emerald-700'
+                : summary.unallocatedDiff > 0
+                  ? 'text-amber-700'
+                  : 'text-rose-700'
+            }`}
+          >
+            {summary.unallocatedDiff === 0
+              ? '✓ সর্বমোট হিসাব শতভাগ মিল আছে'
+              : summary.unallocatedDiff > 0
+                ? `হিসাবের বাইরে: +${formatEngBDT(summary.unallocatedDiff)}`
+                : `অতিরিক্ত রেকর্ড: ${formatEngBDT(Math.abs(summary.unallocatedDiff))}`}
+          </span>
+        </div>
+      </div>
+
+      {/* Inline Manual Master Balance Edit Box */}
+      {editingMasterTotal && (
+        <form
+          onSubmit={handleSaveMasterTotal}
+          className="bg-emerald-50/90 border-2 border-emerald-300 rounded-2xl p-3 space-y-2.5"
+        >
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <span className="text-xs font-black text-emerald-950">
+              ✏️ মাস্টার ব্যালেন্স ম্যানুয়ালি এডিট / টিউন করুন (উপরের ১. মাস্টার ফান্ডেও সাথে সাথে আপডেট হবে)
+            </span>
+            {summary.isManualMasterOverride && (
+              <button
+                type="button"
+                disabled={savingMasterTotal}
+                onClick={handleResetMasterTotalAuto}
+                className="text-[10.5px] font-black bg-white hover:bg-rose-50 text-rose-700 border border-rose-200 px-2.5 py-1 rounded-xl cursor-pointer flex items-center gap-1"
+              >
+                <RotateCcw className="w-3 h-3" /> অটো যোগফলে ফিরুন ({formatEngBDT(summary.autoMasterTotal)})
+              </button>
+            )}
+          </div>
+          <div className="flex flex-col sm:flex-row gap-2">
+            <input
+              type="text"
+              inputMode="decimal"
+              value={masterTotalDraft}
+              onChange={(e) => setMasterTotalDraft(e.target.value)}
+              placeholder="সর্বমোট মাস্টার ব্যালেন্স লিখুন (যেমন: 1500000)..."
+              className="flex-1 bg-white border border-emerald-300 rounded-xl px-3 py-2 text-sm font-black font-mono text-emerald-950 outline-none focus:border-[#008769]"
+            />
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="submit"
+                disabled={savingMasterTotal}
+                className="px-4 py-2 bg-[#008769] hover:bg-[#006e55] text-white text-xs font-black rounded-xl transition cursor-pointer flex items-center gap-1"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>{savingMasterTotal ? 'সেভ হচ্ছে...' : 'সংরক্ষণ করুন'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setEditingMasterTotal(false)}
+                className="px-3 py-2 bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 text-xs font-black rounded-xl cursor-pointer"
+              >
+                বাতিল
+              </button>
+            </div>
+          </div>
+        </form>
+      )}
+
+      {/* Channel Breakdown Mini Strip (কোন মাধ্যমে কত টাকা আছে — ক্লিক করে ফিল্টার করুন) */}
+      <div className="bg-white border border-emerald-200/80 rounded-2xl p-2.5 space-y-2">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <span className="text-[11px] font-black text-emerald-950">
+            💳 মাধ্যমভিত্তিক জমা (কোন ব্যাংকে / বিকাশে / নগদে / ক্যাশে কত টাকা):
+          </span>
+          {channelFilter !== 'all' && (
+            <button
+              type="button"
+              onClick={() => setChannelFilter('all')}
+              className="text-[10px] font-black text-rose-700 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded-lg cursor-pointer"
+            >
+              ✕ ফিল্টার সরান
+            </button>
+          )}
+        </div>
+        <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
+          {[
+            { key: 'bank', label: '🏦 ব্যাংক', val: summary.channelBreakdown.bank },
+            { key: 'bkash', label: '📱 বিকাশ', val: summary.channelBreakdown.bkash },
+            { key: 'nagad', label: '🟠 নগদ', val: summary.channelBreakdown.nagad },
+            { key: 'rocket', label: '🟣 রকেট', val: summary.channelBreakdown.rocket },
+            { key: 'cash', label: '💵 ক্যাশ', val: summary.channelBreakdown.cash },
+            { key: 'receivable', label: '🤝 পাওনা', val: summary.channelBreakdown.receivable }
+          ].map((ch) => {
+            const active = channelFilter === ch.key;
+            return (
+              <button
+                key={ch.key}
+                type="button"
+                onClick={() => {
+                  setViewTab('holding');
+                  setChannelFilter(active ? 'all' : ch.key);
+                }}
+                className={`p-2 rounded-xl border text-left transition cursor-pointer ${
+                  active
+                    ? 'bg-[#008769] text-white border-[#006e55] shadow-2xs'
+                    : 'bg-emerald-50/40 hover:bg-emerald-50 text-slate-800 border-emerald-100'
+                }`}
+              >
+                <div className={`text-[9.5px] font-black truncate ${active ? 'text-emerald-100' : 'text-slate-600'}`}>
+                  {ch.label}
+                </div>
+                <div className={`text-xs font-black font-mono truncate mt-0.5 ${active ? 'text-white' : 'text-emerald-950'}`}>
+                  {formatEngBDT(ch.val)}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Primary Action Buttons (Add Holding vs Add Purchase) + View Tabs */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-emerald-50/60 border border-emerald-200 rounded-2xl p-2">
+        <div className="flex items-center gap-1 flex-wrap">
+          <button
+            type="button"
+            onClick={() => {
+              setViewTab('all');
+              setChannelFilter('all');
+            }}
+            className={`px-2.5 py-1.5 rounded-xl text-[11px] font-black transition cursor-pointer ${
+              viewTab === 'all'
+                ? 'bg-[#008769] text-white shadow-2xs'
+                : 'bg-white text-slate-700 border border-slate-200 hover:bg-emerald-50'
+            }`}
+          >
+            🌟 সব হিসাব ({summary.entries.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewTab('holding')}
+            className={`px-2.5 py-1.5 rounded-xl text-[11px] font-black transition cursor-pointer ${
+              viewTab === 'holding'
+                ? 'bg-[#008769] text-white shadow-2xs'
+                : 'bg-white text-slate-700 border border-slate-200 hover:bg-emerald-50'
+            }`}
+          >
+            👤 কার কাছে ({summary.holdingEntries.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setViewTab('purchase');
+              setChannelFilter('all');
+            }}
+            className={`px-2.5 py-1.5 rounded-xl text-[11px] font-black transition cursor-pointer ${
+              viewTab === 'purchase'
+                ? 'bg-amber-600 text-white shadow-2xs'
+                : 'bg-white text-slate-700 border border-slate-200 hover:bg-amber-50'
+            }`}
+          >
+            🛒 কি কেনা হয়েছে ({summary.purchaseEntries.length})
+          </button>
+        </div>
+
+        <div className="flex items-center gap-1.5 flex-wrap">
+          <button
+            type="button"
+            onClick={() => openNewForm('holding')}
+            className="px-3 py-1.5 bg-[#008769] hover:bg-[#006e55] text-white rounded-xl text-[11px] font-black transition cursor-pointer flex items-center gap-1 shadow-2xs"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>টাকা কার কাছে লিখুন</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => openNewForm('purchase')}
+            className="px-3 py-1.5 bg-amber-500 hover:bg-amber-600 text-slate-950 rounded-xl text-[11px] font-black transition cursor-pointer flex items-center gap-1 shadow-2xs"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>কি কেনা হয়েছে লিখুন</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Feedback Banner */}
+      {msg && (
+        <div
+          className={`px-3 py-2 rounded-xl text-xs font-bold border flex items-center justify-between ${
+            msg.type === 'ok'
+              ? 'bg-emerald-50 text-emerald-900 border-emerald-300'
+              : 'bg-rose-50 text-rose-900 border-rose-200'
+          }`}
+        >
+          <span>{msg.text}</span>
+          <button type="button" onClick={() => setMsg(null)} className="cursor-pointer">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Manual Add / Edit Form */}
+      {showForm && (
+        <form
+          onSubmit={handleSaveEntry}
+          className="bg-white border-2 border-emerald-400 rounded-2xl p-3.5 space-y-3 shadow-sm"
+        >
+          <div className="flex items-center justify-between gap-2 border-b border-emerald-100 pb-2">
+            <h4 className="text-xs sm:text-sm font-black text-emerald-950">
+              {editingId
+                ? '✏️ মাস্টার ব্যালেন্স এন্ট্রি এডিট করুন'
+                : formKind === 'holding'
+                  ? '➕ টাকা কার কাছে কোন মাধ্যমে আছে তা লিখুন'
+                  : '➕ কি কেনা হয়েছে এবং কয় টাকা তা লিখুন'}
+            </h4>
+            <button
+              type="button"
+              onClick={() => {
+                setShowForm(false);
+                setEditingId(null);
+              }}
+              className="text-xs font-bold text-slate-500 hover:text-rose-600 cursor-pointer"
+            >
+              ✕ বন্ধ
+            </button>
+          </div>
+
+          {/* Entry Kind Toggle */}
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setFormKind('holding');
+                if (!MASTER_HOLDING_CHANNELS.some((c) => c.key === formCategory)) {
+                  setFormCategory('bank');
+                }
+              }}
+              className={`py-2 px-3 rounded-xl text-xs font-black border transition cursor-pointer ${
+                formKind === 'holding'
+                  ? 'bg-[#008769] text-white border-[#006e55]'
+                  : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-emerald-50'
+              }`}
+            >
+              👤 টাকা কার কাছে আছে (ব্যাংক/বিকাশ/নগদ/ক্যাশ)
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setFormKind('purchase');
+                if (!MASTER_PURCHASE_CATEGORIES.some((c) => c.key === formCategory)) {
+                  setFormCategory('purchase');
+                }
+              }}
+              className={`py-2 px-3 rounded-xl text-xs font-black border transition cursor-pointer ${
+                formKind === 'purchase'
+                  ? 'bg-amber-600 text-white border-amber-700'
+                  : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-amber-50'
+              }`}
+            >
+              🛒 কি কেনা হয়েছে (জমি / স্বর্ণ / পণ্য / প্রজেক্ট)
+            </button>
+          </div>
+
+          {/* Category / Channel Chips */}
+          <div>
+            <label className="block text-[11px] font-black text-slate-700 mb-1.5">
+              {formKind === 'holding' ? 'কোন মাধ্যমে টাকা আছে? *' : 'কোন খাতে কেনা হয়েছে? *'}
+            </label>
+            <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
+              {(formKind === 'holding' ? MASTER_HOLDING_CHANNELS : MASTER_PURCHASE_CATEGORIES).map((cat) => (
+                <button
+                  key={cat.key}
+                  type="button"
+                  onClick={() => setFormCategory(cat.key)}
+                  className={`px-2 py-1.5 rounded-xl text-[10.5px] font-black border transition cursor-pointer text-center ${
+                    formCategory === cat.key
+                      ? 'bg-[#008769] text-white border-[#006e55] shadow-2xs'
+                      : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-emerald-50'
+                  }`}
+                >
+                  {cat.emoji} {cat.short}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div>
+              <label className="block text-[11px] font-black text-slate-700 mb-1">
+                {formKind === 'holding'
+                  ? 'ব্যাংক / বিকাশ / মাধ্যমের নাম *'
+                  : 'কি কেনা হয়েছে (সম্পদ / পণ্যের নাম) *'}
+              </label>
+              <input
+                type="text"
+                value={formTitle}
+                onChange={(e) => setFormTitle(e.target.value)}
+                placeholder={
+                  formKind === 'holding'
+                    ? 'যেমন: ইসলামী ব্যাংক / বিকাশ পার্সোনাল / নগদ এজেন্ট / অফিস ক্যাশ'
+                    : 'যেমন: উত্তরা ৩ কাঠা জমি / ৫ ভরি স্বর্ণ / অফিস কম্পিউটার / দোকান মালামাল'
+                }
+                className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-xs font-bold outline-none focus:border-[#008769] focus:bg-white"
+                required
+              />
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-black text-slate-700 mb-1">
+                {formKind === 'holding' ? 'টাকার পরিমাণ (৳) *' : 'কয় টাকায় কেনা হয়েছে (৳) *'}
+              </label>
+              <input
+                type="text"
+                inputMode="decimal"
+                value={formAmount}
+                onChange={(e) => setFormAmount(e.target.value)}
+                placeholder="যেমন: 250000"
+                className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-xs font-black font-mono text-emerald-900 outline-none focus:border-[#008769] focus:bg-white"
+                required
+              />
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-black text-slate-700 mb-1">
+                {formKind === 'holding' ? 'কার কাছে টাকা আছে (ব্যক্তির নাম)' : 'কার মাধ্যমে / কার নামে কেনা'}
+              </label>
+              <input
+                type="text"
+                value={formHolderName}
+                onChange={(e) => setFormHolderName(e.target.value)}
+                placeholder="যেমন: মোঃ সুজন মিয়া (এডমিন) / আব্দুল করিম"
+                className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-xs font-bold outline-none focus:border-[#008769] focus:bg-white"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-black text-slate-700 mb-1">
+                {formKind === 'holding' ? 'ব্যাংক হিসাব / বিকাশ-নগদ নম্বর' : 'দলিল / রসিদ / রেফারেন্স নং'}
+              </label>
+              <input
+                type="text"
+                value={formAccountNumber}
+                onChange={(e) => setFormAccountNumber(e.target.value)}
+                placeholder={formKind === 'holding' ? 'যেমন: A/C 20501234 / 017XXXXXXXX' : 'যেমন: দলিল নং ৪৫৮/২০২৬'}
+                className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-xs font-bold font-mono outline-none focus:border-[#008769] focus:bg-white"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-black text-slate-700 mb-1">মোবাইল নম্বর (ঐচ্ছিক)</label>
+              <input
+                type="text"
+                value={formHolderPhone}
+                onChange={(e) => setFormHolderPhone(e.target.value)}
+                placeholder="যেমন: 01712345678"
+                className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-xs font-bold outline-none focus:border-[#008769] focus:bg-white"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-black text-slate-700 mb-1">তারিখ</label>
+              <input
+                type="date"
+                value={formDate}
+                onChange={(e) => setFormDate(e.target.value)}
+                className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-xs font-bold outline-none focus:border-[#008769] focus:bg-white"
+              />
+            </div>
+
+            <div className="sm:col-span-2">
+              <label className="block text-[11px] font-black text-slate-700 mb-1">অবস্থান / বিবরণ / নোট (ঐচ্ছিক)</label>
+              <input
+                type="text"
+                value={formNote}
+                onChange={(e) => setFormNote(e.target.value)}
+                placeholder="অতিরিক্ত কোনো তথ্য বা বিস্তারিত নোট লিখুন..."
+                className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-xs font-medium outline-none focus:border-[#008769] focus:bg-white"
+              />
+            </div>
+          </div>
+
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => {
+                setShowForm(false);
+                setEditingId(null);
+              }}
+              className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-black rounded-xl cursor-pointer"
+            >
+              বাতিল
+            </button>
+            <button
+              type="submit"
+              disabled={savingForm}
+              className="px-5 py-2 bg-[#008769] hover:bg-[#006e55] text-white text-xs font-black rounded-xl transition cursor-pointer flex items-center gap-1.5 shadow-xs"
+            >
+              <Save className="w-3.5 h-3.5" />
+              <span>{savingForm ? 'সংরক্ষণ হচ্ছে...' : editingId ? 'আপডেট সংরক্ষণ করুন' : 'হিসাব সংরক্ষণ করুন'}</span>
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Search Bar & Filtered Subtotal */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+        <div className="relative flex-1">
+          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            value={searchText}
+            onChange={(e) => setSearchText(e.target.value)}
+            placeholder="কার কাছে আছে, ব্যাংক/বিকাশ/নগদ, কি কেনা হয়েছে বা নোট দিয়ে খুঁজুন..."
+            className="w-full pl-8 pr-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold outline-none focus:border-[#008769] focus:bg-white"
+          />
+        </div>
+        <div className="text-[11px] font-black text-emerald-900 bg-emerald-50 border border-emerald-200 px-3 py-2 rounded-xl shrink-0">
+          তালিকার মোট ({filteredEntries.length} টি): <span className="font-mono">{formatEngBDT(filteredTotal)}</span>
+        </div>
+      </div>
+
+      {/* Entries List */}
+      {filteredEntries.length === 0 ? (
+        <div className="text-center py-8 bg-slate-50 rounded-2xl border border-dashed border-slate-300 space-y-2.5">
+          <p className="text-xs font-bold text-slate-500">
+            এই তালিকায় এখনো কোনো হিসাব যুক্ত করা হয়নি।
+          </p>
+          <div className="flex items-center justify-center gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={() => openNewForm('holding')}
+              className="px-3.5 py-1.5 bg-[#008769] hover:bg-[#006e55] text-white rounded-xl text-xs font-black cursor-pointer"
+            >
+              + টাকা কার কাছে যুক্ত করুন
+            </button>
+            <button
+              type="button"
+              onClick={() => openNewForm('purchase')}
+              className="px-3.5 py-1.5 bg-amber-500 hover:bg-amber-600 text-slate-950 rounded-xl text-xs font-black cursor-pointer"
+            >
+              + কি কেনা হয়েছে যুক্ত করুন
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="space-y-2">
+          {filteredEntries.map((item, idx) => {
+            const kind = inferMasterEntryKind(item);
+            const catMeta = getMasterCategoryMeta(String(item.category), kind);
+            const isDeleting = confirmDeleteId === item.id;
+            return (
+              <div
+                key={item.id}
+                className={`bg-white border rounded-2xl p-3 shadow-2xs transition flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
+                  kind === 'purchase'
+                    ? 'border-amber-200 hover:border-amber-400'
+                    : 'border-emerald-200 hover:border-[#008769]'
+                }`}
+              >
+                <div className="min-w-0 space-y-1 flex-1">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="text-[10px] font-mono font-black text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded-md">
+                      #{idx + 1}
+                    </span>
+                    <span
+                      className={`text-[10px] font-black px-2 py-0.5 rounded-md border ${
+                        kind === 'purchase'
+                          ? 'bg-amber-100 text-amber-950 border-amber-300'
+                          : 'bg-emerald-100 text-emerald-950 border-emerald-300'
+                      }`}
+                    >
+                      {kind === 'purchase' ? '🛒 ক্রয় / সম্পদ' : '👤 টাকা গচ্ছিত'}
+                    </span>
+                    <span className={`text-[10px] font-black px-2 py-0.5 rounded-md border ${catMeta.badgeCls}`}>
+                      {catMeta.emoji} {catMeta.label}
+                    </span>
+                    {(item.entryDate || item.updatedAt) && (
+                      <span className="text-[10px] font-bold text-slate-400 font-mono">
+                        📅 {item.entryDate || item.updatedAt}
+                      </span>
+                    )}
+                  </div>
+
+                  <p className="text-xs sm:text-sm font-black text-slate-900 break-words">
+                    {item.accountName}
+                  </p>
+
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] font-bold text-slate-600">
+                    {item.holderName && (
+                      <span>
+                        👤 {kind === 'purchase' ? 'ক্রেতা/নামে:' : 'কার কাছে:'}{' '}
+                        <strong className="text-slate-900">{item.holderName}</strong>
+                      </span>
+                    )}
+                    {item.accountNumber && (
+                      <span className="font-mono text-emerald-800">
+                        🔢 {item.accountNumber}
+                      </span>
+                    )}
+                    {item.holderPhone && (
+                      <span className="font-mono text-slate-700">📞 {item.holderPhone}</span>
+                    )}
+                  </div>
+
+                  {item.note && (
+                    <p className="text-[10.5px] text-slate-500 bg-slate-50 px-2 py-1 rounded-lg border border-slate-100">
+                      📝 {item.note}
+                    </p>
+                  )}
+                </div>
+
+                <div className="flex sm:flex-col items-center sm:items-end justify-between gap-2 shrink-0 border-t sm:border-t-0 border-slate-100 pt-2 sm:pt-0">
+                  <span
+                    className={`text-sm sm:text-base font-black font-mono tabular-nums ${
+                      kind === 'purchase' ? 'text-amber-800' : 'text-[#007a5e]'
+                    }`}
+                  >
+                    {formatEngBDT(item.amount)}
+                  </span>
+
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => openEditForm(item)}
+                      className="px-2.5 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border border-emerald-200 rounded-lg text-[10.5px] font-black cursor-pointer flex items-center gap-1"
+                    >
+                      <Pencil className="w-3 h-3" /> এডিট
+                    </button>
+
+                    {isDeleting ? (
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteEntry(item.id)}
+                          className="px-2 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-[10px] font-black cursor-pointer"
+                        >
+                          নিশ্চিত মুছুন
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(null)}
+                          className="px-2 py-1 bg-slate-100 text-slate-700 rounded-lg text-[10px] font-black cursor-pointer"
+                        >
+                          না
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(item.id)}
+                        className="px-2 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg text-[10.5px] font-black cursor-pointer flex items-center gap-0.5"
+                        title="মুছে ফেলুন"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })}
         </div>
       )}
     </div>
@@ -4326,9 +6750,9 @@ export function AdminSectionAuditModal(props: {
           <div className="min-w-0">
             <div className="flex items-center gap-1.5 flex-wrap">
               <span className="text-[10px] font-black bg-amber-400 text-slate-950 px-2 py-0.5 rounded-md">
-                সেকশন {meta.numberBn} অডিট খাতা
+                {activeSectionKey === 'notices' ? '১২. মাস্টার ব্যালেন্স খাতা' : `সেকশন ${meta.numberBn} অডিট খাতা`}
               </span>
-              {onNavigateToSection && (
+              {onNavigateToSection && activeSectionKey !== 'notices' && (
                 <button
                   type="button"
                   onClick={() => {
@@ -4379,29 +6803,37 @@ export function AdminSectionAuditModal(props: {
 
         {/* Scrollable Body */}
         <div className="p-3.5 sm:p-4 overflow-y-auto flex-1 space-y-3.5">
+          {activeSectionKey === 'notices' ? (
+            <MasterBalanceControlPanel sectionAuditEngine={sectionAuditEngine} />
+          ) : (
+            <>
           {/* 4 + 1 Green-Box-Style Summary Strip */}
           {activeSectionKey === 'samity' && sectionAuditEngine.computeSamityCapitalAudit ? (() => {
             const modalSamityCap = sectionAuditEngine.computeSamityCapitalAudit(new Date().getFullYear());
             return (
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                 <div className="bg-teal-50 border border-teal-200 rounded-2xl p-2.5">
-                  <span className="text-[10px] font-bold text-teal-800 block">১. মোট সমিতি পুঁজি</span>
+                  <span className="text-[10px] font-bold text-teal-800 block">১. সমবায় মোট পুঁজি ({modalSamityCap.registeredInvestorsCount} জন)</span>
                   <span className="text-sm font-black font-mono text-teal-950">{formatEngBDT(modalSamityCap.totalSamityCapital)}</span>
                 </div>
+                <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-2.5">
+                  <span className="text-[10px] font-bold text-emerald-800 block">২. এক্সট্রা ইনভেস্ট ({modalSamityCap.extraInvestMembersCount} জন)</span>
+                  <span className="text-sm font-black font-mono text-emerald-950">{formatEngBDT(modalSamityCap.extraInvestTotal)}</span>
+                </div>
+                <div className="bg-sky-50 border border-sky-200 rounded-2xl p-2.5">
+                  <span className="text-[10px] font-bold text-sky-800 block">৩. চলতি বছর কিস্তি আদায়</span>
+                  <span className="text-sm font-black font-mono text-sky-950">{formatEngBDT(modalSamityCap.yearTotalCollected)}</span>
+                </div>
                 <div className="bg-indigo-50 border border-indigo-200 rounded-2xl p-2.5">
-                  <span className="text-[10px] font-bold text-indigo-800 block">২. ইনভেস্টারে মোট কেনা</span>
+                  <span className="text-[10px] font-bold text-indigo-800 block">৪. ইনভেস্টারে মোট কেনা</span>
                   <span className="text-sm font-black font-mono text-indigo-950">{formatEngBDT(modalSamityCap.totalInvestedBuy)}</span>
                 </div>
-                <div className="bg-purple-50 border border-purple-200 rounded-2xl p-2.5">
-                  <span className="text-[10px] font-bold text-purple-800 block">৩. চলমান প্রজেক্ট বিনিয়োগ</span>
-                  <span className="text-sm font-black font-mono text-purple-950">{formatEngBDT(modalSamityCap.activeInvestedBuy)}</span>
-                </div>
                 <div className="bg-amber-50 border border-amber-300 rounded-2xl p-2.5">
-                  <span className="text-[10px] font-bold text-amber-900 block">৪. উত্তোলন / সুইচ অফ</span>
+                  <span className="text-[10px] font-bold text-amber-900 block">৫. উত্তোলন / সুইচ অফ</span>
                   <span className="text-sm font-black font-mono text-amber-950">{formatEngBDT(modalSamityCap.switchOffRefundAmount)}</span>
                 </div>
-                <div className="col-span-2 sm:col-span-1 rounded-2xl p-2.5 border bg-slate-900 text-white border-slate-800">
-                  <span className="text-[10px] font-bold text-emerald-300 block">৫. হাতে থাকা নগদ তহবিল</span>
+                <div className="rounded-2xl p-2.5 border bg-[#007a5e] text-white border-[#006e55]">
+                  <span className="text-[10px] font-bold text-emerald-100 block">৬. সমিতির হাতে নগদ তহবিল</span>
                   <span className="text-sm font-black font-mono text-white">{formatEngBDT(modalSamityCap.cashRemainingInHand)}</span>
                 </div>
               </div>
@@ -4928,6 +7360,8 @@ export function AdminSectionAuditModal(props: {
                 })
               )}
             </div>
+          )}
+            </>
           )}
         </div>
 

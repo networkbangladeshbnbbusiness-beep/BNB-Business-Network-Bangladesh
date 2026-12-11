@@ -50,6 +50,8 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
+        registerPlugin(NativeGpsPlugin.class);
+
         final int splashGreen = Color.parseColor("#06822e");
         // Apply branded green window & system bar background BEFORE super.onCreate so there is zero white or black frame
         try {
@@ -143,6 +145,7 @@ public class MainActivity extends BridgeActivity {
                 WebSettings settings = webView.getSettings();
                 if (settings != null) {
                     settings.setCacheMode(WebSettings.LOAD_DEFAULT);
+                    settings.setGeolocationEnabled(true);
                 }
 
                 // Ensure native insets are re-applied after initial HTML/JS hydration

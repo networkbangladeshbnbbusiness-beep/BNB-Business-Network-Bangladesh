@@ -1,6 +1,8 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import App, { isStandaloneAdminRoute } from './App.tsx';
+import { LanguageProvider } from './lib/LanguageContext';
+import { GlobalLanguageSync } from './components/GlobalLanguageSync';
 import './index.css';
 
 // Global monkeypatch for English numerals & currency formatting
@@ -63,6 +65,9 @@ if (typeof window !== 'undefined' && isStandaloneAdminRoute()) {
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <App />
+    <LanguageProvider>
+      <GlobalLanguageSync />
+      <App />
+    </LanguageProvider>
   </StrictMode>
 );

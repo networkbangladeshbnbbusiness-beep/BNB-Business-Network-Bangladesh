@@ -25,6 +25,7 @@ export interface User {
   pinSet?: boolean;
   activeSessionToken?: string; // Single active device session token
   activeSessionDeviceId?: string; // Unique ID of active device
+  activeSessionCount?: number; // 1 when active on a device, 0 when logged out / released
   isPendingPin?: boolean;
   role: 'user' | 'admin' | 'sub_admin' | 'agent';
   subAdminPermissions?: string[]; // Array of permitted section IDs in Admin Panel
@@ -51,6 +52,13 @@ export interface User {
   nominees?: MemberNominee[];
   samityQuarterlyPaidMonths?: string[]; // e.g. ['2026-jan', '2026-apr', '2026-jul', '2026-oct']
   samityQuarterlyPaidAmounts?: Record<string, number>; // e.g. {'2026-jan': 10000, '2026-apr': 50000}
+  samityQuarterlyPaidSectors?: Record<string, string>; // e.g. {'2026-jan': 'জমি ক্রয়', '2026-apr': 'স্বর্ণ ব্যবসা'}
+  samityExtraInvestments?: SamityExtraInvestEntry[];
+  samityPaidFines?: SamityFineRecord[];
+  samityFrozenFines?: SamityFrozenFineRecord[];
+  totalSamityFinePaid?: number;
+  samityDueFine?: number;
+  samityDueFineReason?: string;
   nomineeName?: string;
   nomineeRelation?: string;
   nomineePhone?: string;
@@ -96,9 +104,26 @@ export interface User {
   profitsBalance?: number; // Shared/Accumulated Co-op Profits
   email?: string; // Optional email for admin logins
   monthlySavingsTarget?: number; // User's custom or selected monthly savings target (min 500)
-  biometricsEnabled?: boolean; // Whether physical/virtual biometrics are enabled
+  biometricsEnabled?: boolean; // Whether real WebAuthn / platform biometric is enabled
   fingerprintType?: 'display' | 'side'; // Preferred fingerprint scanner layout
   biometricCredentialId?: string; // Stored Credential ID for WebAuthn authentication
+  biometricCredentials?: Array<{
+    id: string;
+    rawId?: string;
+    deviceLabel: string;
+    platform: string;
+    createdAt: string;
+    lastUsedAt?: string;
+  }>;
+  twoStepEnabled?: boolean; // Optional 6-digit passcode enforced once on Login and once on Logout
+  twoStepPasscodeHash?: string; // Server-side salted hash (never sent to client)
+  notificationsEnabled?: boolean; // User notification on/off preference
+  notificationsMuted?: boolean; // User notification mute/unmute sound preference
+  preferredLanguage?: 'bn' | 'en'; // App display language
+  preferredTheme?: 'light' | 'dark'; // App light/dark theme preference
+  accountDeleted?: boolean; // Permanent account deletion marker (financial records retained)
+  deletedAt?: string; // ISO timestamp when account was permanently deleted
+  sessionRevokedAt?: number; // Epoch ms when all sessions were revoked
   isDemo?: boolean; // Whether user is a Guest/Demo preview session
   shares?: number; // Accumulated equity shares (1,000 savings = 1 share)
   lastPaidMonth?: string; // Last month paid for auto-debit (YYYY-MM)
@@ -134,8 +159,42 @@ export interface User {
   latitude?: number;
   longitude?: number;
   fullAddress?: string;
+  lastLocation?: string;
   locationLastUpdated?: string;
+  lastLoginTime?: string;
+  lastLoginAt?: string;
+  lastLoginIP?: string;
   deviceStatus?: 'Online' | 'Offline' | string;
+  deviceName?: string;
+  deviceModel?: string;
+  androidVersion?: string;
+  gpsCountry?: string;
+  gpsDivision?: string;
+  gpsDistrict?: string;
+  gpsUpazila?: string;
+  gpsVillage?: string;
+  loginSecurityInfo?: {
+    activeDeviceCount?: number;
+    deviceName?: string;
+    phoneModel?: string;
+    androidVersion?: string;
+    osName?: string;
+    platform?: string;
+    deviceId?: string;
+    ipAddress?: string;
+    latitude?: number;
+    longitude?: number;
+    accuracy?: number;
+    country?: string;
+    division?: string;
+    district?: string;
+    upazila?: string;
+    village?: string;
+    nearestArea?: string;
+    fullAddress?: string;
+    loginAt?: string;
+    loginTimeFormatted?: string;
+  };
   samitySchemeActive?: boolean;
   samityAutoSavingsActive?: boolean;
   samityDeactivateStatus?: 'pending' | 'approved' | 'rejected' | 'released' | 'self_opted_out' | 'active' | string;
@@ -430,7 +489,7 @@ export interface AdminBroadcastLog {
   id: string;
   docId?: string;
   actionType: 'bonus' | 'fine' | 'notice';
-  targetType: 'all' | 'single';
+  targetType: 'all' | 'samity' | 'general' | 'agent' | 'single' | 'multi';
   targetUserName: string;
   targetUserPhone?: string;
   targetUserId?: string;
@@ -733,6 +792,7 @@ export interface AppConfig {
   personalMfsNumber: string;
   personalBankCard: string;
   supportPhone: string;
+  supportEmail?: string;
   telecomHelplinePhone?: string;
   telecomHelplineFacebook?: string;
   telecomHelplineNotice?: string;
@@ -862,6 +922,7 @@ export interface AppConfig {
     exchangeRate?: number;
     transferFee?: number;
   }[];
+  paymentBanksCustomized?: boolean;
   ambToAmbFreeActive?: boolean;
   ambToAmbMinLimit?: number;
   ambToAmbMaxLimit?: number;
@@ -1028,6 +1089,49 @@ export interface PaymentMethod {
   active: boolean;
 }
 
+export interface SamityExtraInvestEntry {
+  id: string;
+  quarterKey: string; // e.g. '2026-jan', '2026-apr', '2026-jul', '2026-oct'
+  year: number;
+  quarterId: string; // 'jan' | 'apr' | 'jul' | 'oct' (internal 4-slot keys)
+  quarterLabel: string; // Slot label or Admin customMonth
+  customMonth?: string; // Admin-set custom month label (blank = no month shown)
+  amount: number; // Paid amount (0 when status === 'unpaid')
+  assignedAmount?: number; // Optional fixed deposit amount set by Admin for member
+  sector: string; // কোন খাতে ইনভেস্ট করেছে (Admin-written)
+  details?: string; // Admin-written detailed description (জমি, স্বর্ণ, ব্যবসা ইত্যাদি)
+  date: string; // YYYY-MM-DD
+  status?: 'paid' | 'unpaid'; // 'unpaid' = Admin configured details/due for member to pay; 'paid' = deposited
+  addedBy?: 'member' | 'admin';
+  note?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface SamityFineRecord {
+  id: string;
+  monthKey: string; // e.g. '2026-nov'
+  monthLabel: string; // e.g. 'নভেম্বর ২০২৬'
+  amount: number;
+  daysLate: number;
+  paidAt: string;
+  method: 'wallet' | 'cash' | 'auto_installment' | 'waived';
+  note?: string;
+}
+
+export interface SamityFrozenFineRecord {
+  id: string;
+  monthKey: string; // e.g. '2026-nov'
+  monthLabel: string; // e.g. 'নভেম্বর ২০২৬'
+  installmentAmount: number;
+  daysLate: number; // Locked days late when installment was cleared
+  dailyRate: number; // Daily fine rate applied (৳1 per ৳1,000)
+  amount: number; // Frozen fine amount — stops increasing once installment is paid
+  frozenAt: string; // ISO timestamp when installment was paid
+  status: 'due' | 'paid' | 'waived';
+  note?: string;
+}
+
 export interface MemberNominee {
   id?: string;
   name: string;
@@ -1047,10 +1151,10 @@ export interface SavedAmbCard {
 export type SavedBNBCard = SavedAmbCard;
 
 export const SAMITY_QUARTERLY_MONTHS = [
-  { id: 'jan', quarter: 'Q1', name: 'জানুয়ারি', monthNum: 1, short: 'Jan', bengaliQuarter: '১ম ত্রৈমাসিক (জানুয়ারি)' },
-  { id: 'apr', quarter: 'Q2', name: 'এপ্রিল', monthNum: 4, short: 'Apr', bengaliQuarter: '২য় ত্রৈমাসিক (এপ্রিল)' },
-  { id: 'jul', quarter: 'Q3', name: 'জুলাই', monthNum: 7, short: 'Jul', bengaliQuarter: '৩য় ত্রৈমাসিক (জুলাই)' },
-  { id: 'oct', quarter: 'Q4', name: 'অক্টোবর', monthNum: 10, short: 'Oct', bengaliQuarter: '৪র্থ ত্রৈমাসিক (অক্টোবর)' },
+  { id: 'jan', quarter: '১ম বার', enQuarter: '1st', name: '১ম ইনভেস্ট', enName: '1st Invest', monthNum: 1, short: '1st', bengaliQuarter: '১ম ইনভেস্ট' },
+  { id: 'apr', quarter: '২য় বার', enQuarter: '2nd', name: '২য় ইনভেস্ট', enName: '2nd Invest', monthNum: 4, short: '2nd', bengaliQuarter: '২য় ইনভেস্ট' },
+  { id: 'jul', quarter: '৩য় বার', enQuarter: '3rd', name: '৩য় ইনভেস্ট', enName: '3rd Invest', monthNum: 7, short: '3rd', bengaliQuarter: '৩য় ইনভেস্ট' },
+  { id: 'oct', quarter: '৪র্থ বার', enQuarter: '4th', name: '৪র্থ ইনভেস্ট', enName: '4th Invest', monthNum: 10, short: '4th', bengaliQuarter: '৪র্থ ইনভেস্ট' },
 ];
 
 export const SAMITY_MONTHS = [

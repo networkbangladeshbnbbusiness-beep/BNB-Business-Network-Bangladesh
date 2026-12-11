@@ -151,6 +151,91 @@ export const DEFAULT_MANDATORY_NOTICE: import('../types').MandatoryNoticeConsent
   version: 1
 };
 
+export const DEFAULT_REAL_PAYMENT_BANKS: NonNullable<AppConfig['paymentBanks']> = [
+  {
+    id: "DBBL (ডাচ-বাংলা ব্যাংক)",
+    name: "Dutch-Bangla Bank PLC. (DBBL)",
+    acronym: "DBBL",
+    branch: "হেমায়েতপুর শাখা",
+    routingNum: "090261545",
+    holder: "MD SUJON MIA",
+    accNum: "2441580395850",
+    visaNum: "4840 6100 1036 9801",
+    active: true,
+    isInternational: false,
+    isMobileBank: false,
+    bgClass: "bg-blue-50 hover:bg-blue-100/70 border-blue-200",
+    textClass: "text-blue-700",
+    logoBgClass: "bg-blue-100"
+  },
+  {
+    id: "Bank Asia PLC",
+    name: "Bank Asia PLC",
+    acronym: "BA",
+    branch: "COMPANIGONJ BRANCH",
+    routingNum: "070271545",
+    holder: "MD SUJON MIA",
+    accNum: "03934005821",
+    visaNum: "",
+    active: true,
+    isInternational: false,
+    isMobileBank: false,
+    bgClass: "bg-emerald-50 hover:bg-emerald-100/70 border-emerald-200",
+    textClass: "text-emerald-700",
+    logoBgClass: "bg-emerald-100"
+  },
+  {
+    id: "Cellfin (Islami Bank)",
+    name: "Cellfin",
+    acronym: "IBBL",
+    branch: "প্রধান শাখা / অনলাইন",
+    routingNum: "125271545",
+    holder: "MD SUJON MIA",
+    accNum: "205021302008955",
+    visaNum: "",
+    active: true,
+    isInternational: false,
+    isMobileBank: false,
+    bgClass: "bg-teal-50 hover:bg-teal-100/70 border-teal-200",
+    textClass: "text-teal-700",
+    logoBgClass: "bg-teal-100"
+  },
+  {
+    id: "SNB (সৌদি ব্যাংক)",
+    name: "SAUDI NATIONAL BANK (SNB ALAHLI)",
+    acronym: "SNB",
+    branch: "Riyadh Main Branch",
+    routingNum: "NCBKSA21",
+    holder: "BUSINESS NETWORK BANGLADESH",
+    accNum: "640000010006087881869",
+    iban: "SA50 8000 0640 6080 1788 1869",
+    visaNum: "",
+    active: true,
+    isInternational: true,
+    isMobileBank: false,
+    bgClass: "bg-indigo-50 hover:bg-indigo-100/70 border-indigo-200",
+    textClass: "text-indigo-800",
+    logoBgClass: "bg-indigo-200"
+  },
+  {
+    id: "ENBD (দুবাই ব্যাংক)",
+    name: "EMIRATES NBD BANK (DUBAI)",
+    acronym: "ENBD",
+    branch: "Deira Branch, Dubai",
+    routingNum: "EBILAE2X",
+    holder: "BUSINESS NETWORK BANGLADESH",
+    accNum: "120220000987456321458",
+    iban: "AE12 0220 0009 8745 6321 458",
+    visaNum: "",
+    active: true,
+    isInternational: true,
+    isMobileBank: false,
+    bgClass: "bg-indigo-50 hover:bg-indigo-100/70 border-indigo-200",
+    textClass: "text-indigo-800",
+    logoBgClass: "bg-indigo-200"
+  }
+];
+
 export const DEFAULT_CONFIG: AppConfig = {
   mandatoryNotice: DEFAULT_MANDATORY_NOTICE,
   mandatoryNoticeResponses: {},
@@ -188,95 +273,14 @@ export const DEFAULT_CONFIG: AppConfig = {
   mfsRocketActive: true,
   mfsUpayNumber: "01865911728",
   mfsUpayActive: true,
-  paymentBanks: [
-    {
-      id: "DBBL (ডাচ-বাংলা ব্যাংক)",
-      name: "Dutch-Bangla Bank PLC. (DBBL)",
-      acronym: "DB",
-      branch: "হেমায়েতপুর শাখা",
-      routingNum: "090261545",
-      holder: "MD SUJON MIA",
-      accNum: "2441580395850",
-      visaNum: "4840 6100 1036 9801",
-      active: true,
-      bgClass: "bg-blue-50 hover:bg-blue-100/70 border-blue-100",
-      textClass: "text-blue-700",
-      logoBgClass: "bg-blue-100"
-    },
-    {
-      id: "Sonali (সোনালী ব্যাংক)",
-      name: "Sonali Bank PLC (সোনালী)",
-      acronym: "SB",
-      branch: "লোকাল অফিস শাখা",
-      routingNum: "200261484",
-      holder: "MD SUJON MIA",
-      accNum: "01029384756",
-      visaNum: "",
-      active: true,
-      bgClass: "bg-emerald-50 hover:bg-emerald-100/70 border-emerald-100",
-      textClass: "text-emerald-700",
-      logoBgClass: "bg-emerald-100"
-    },
-    {
-      id: "Islami Bank (ইসলামী ব্যাংক)",
-      name: "Islami Bank Bangladesh PLC",
-      acronym: "IB",
-      branch: "Feni, Feni.",
-      routingNum: "125300522",
-      holder: "MD SAIFUL ISLAM",
-      accNum: "20501226700344217",
-      visaNum: "",
-      active: true,
-      bgClass: "bg-teal-50 hover:bg-teal-100/70 border-teal-100",
-      textClass: "text-teal-700",
-      logoBgClass: "bg-teal-100"
-    },
-    {
-      id: "City Bank (সিটি ব্যাংক)",
-      name: "The City Bank PLC (সিটি ব্যাংক)",
-      acronym: "CB",
-      branch: "গুলশান করপোরেট হেডকোয়ার্টার্স",
-      routingNum: "225261453",
-      holder: "MD SUJON MIA",
-      accNum: "11029384756",
-      visaNum: "",
-      active: true,
-      bgClass: "bg-sky-50 hover:bg-sky-100/70 border-sky-100",
-      textClass: "text-sky-700",
-      logoBgClass: "bg-sky-100"
-    },
-    {
-      id: "SNB (সৌদি ব্যাংক)",
-      name: "SAUDI NATIONAL BANK (SNB ALAHLI)",
-      acronym: "SNB",
-      branch: "Riyadh Main Branch",
-      routingNum: "",
-      holder: "BUSINESS NETWORK BANGLADESH",
-      accNum: "640000010006087881869",
-      iban: "SA50 8000 0640 6080 1788 1869",
-      active: true,
-      isInternational: true,
-      bgClass: "bg-indigo-50 hover:bg-indigo-100/70 border-indigo-200",
-      textClass: "text-indigo-800",
-      logoBgClass: "bg-indigo-200"
-    },
-    {
-      id: "ENBD (দুবাই ব্যাংক)",
-      name: "EMIRATES NBD BANK (DUBAI)",
-      acronym: "ENBD",
-      branch: "Deira Branch, Dubai",
-      routingNum: "",
-      holder: "BUSINESS NETWORK BANGLADESH",
-      accNum: "120220000987456321458",
-      iban: "AE12 0220 0009 8745 6321 458",
-      active: true,
-      isInternational: true,
-      bgClass: "bg-indigo-50 hover:bg-indigo-100/70 border-indigo-200",
-      textClass: "text-indigo-800",
-      logoBgClass: "bg-indigo-200"
-    }
-  ],
+  paymentBanks: DEFAULT_REAL_PAYMENT_BANKS,
+
   samityTerms: "BNB ম্যানেজমেন্ট কোম্পানি ইনভেস্টর মেম্বারশিপ ফি ৫০০ টাকা নগদ বা রকেট এর মাধ্যমে জমা করে আবেদন সম্পন্ন করুন। আপনার পেমেন্ট ভেরিফাই হয়ে গেলেই সকল প্রিভিলেজ আনলক হবে।",
+  autoFineEnabled: true,
+  lateFineEnabled: true,
+  lateFineAmount: 1,
+  fineDeadlineDay: 15,
+  fineStartDay: 16,
   tickerText: "BNB ম্যানেজমেন্ট কোম্পানি ইনভেস্টর সাধারণ ফান্ডে স্বাগতম। আপনি এখান থেকে সঞ্চয় জমা দিতে পারেন, ঋণ আবেদন এবং মুনাফার শেয়ার তুলতে পারেন।",
   samityTicker: "BNB ম্যানেজমেন্ট কোম্পানি ইনভেস্টর সাধারণ ফান্ডে স্বাগতম। আপনি এখান থেকে সঞ্চয় জমা দিতে পারেন, ঋণ আবেদন এবং মুনাফার শেয়ার তুলতে পারেন।",
   qardTicker: "সুদমুক্ত করযে হাসানা কল্যাণ তহবিলে আপনাকে স্বাগতম। আপনার সামর্থ্য অনুযায়ী দান করে ফান্ড সমৃদ্ধ করুন অথবা প্রয়োজনের সময়ে সুদমুক্ত করযে স্বস্তির নিঃশ্বাস ফেলুন।",
@@ -519,7 +523,34 @@ export async function loadAppConfig(): Promise<AppConfig> {
       data.safeDealsConfig = { ...(DEFAULT_CONFIG.safeDealsConfig as any), ...data.safeDealsConfig };
     }
 
-    return { ...DEFAULT_CONFIG, ...cachedLocal, ...data, sectionIcons: iconsData, customGridIcons: iconsData } as AppConfig;
+    // Strictly respect Admin's saved paymentBanks from Firestore (even if empty [])
+    const hasFirestorePaymentBanks =
+      Array.isArray(sysData.paymentBanks) ||
+      sysData.paymentBanksCustomized === true ||
+      Array.isArray(mainData.paymentBanks) ||
+      mainData.paymentBanksCustomized === true;
+
+    const resolvedPaymentBanks = Array.isArray(sysData.paymentBanks)
+      ? sysData.paymentBanks
+      : sysData.paymentBanksCustomized === true
+      ? []
+      : Array.isArray(mainData.paymentBanks)
+      ? mainData.paymentBanks
+      : mainData.paymentBanksCustomized === true
+      ? []
+      : Array.isArray(cachedLocal.paymentBanks)
+      ? cachedLocal.paymentBanks
+      : DEFAULT_CONFIG.paymentBanks;
+
+    return {
+      ...DEFAULT_CONFIG,
+      ...cachedLocal,
+      ...data,
+      paymentBanks: resolvedPaymentBanks,
+      paymentBanksCustomized: hasFirestorePaymentBanks || Boolean(cachedLocal.paymentBanksCustomized),
+      sectionIcons: iconsData,
+      customGridIcons: iconsData
+    } as AppConfig;
   } catch (err) {
     console.warn("Failed to load DB config, using cached/default values:", err);
     return { ...DEFAULT_CONFIG, ...cachedLocal } as AppConfig;

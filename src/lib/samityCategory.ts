@@ -44,6 +44,10 @@ export function getSamityMonthlyRate(u: any): number {
  * Anyone without completed Samity registration/monthly savings is strictly 'regular' (সাধারণ সদস্য).
  */
 export function getSamityMemberTier(u: any): SamityTierKey {
+  if (!u) return 'regular';
+  if (u.memberCategory === 'regular' && u.isSamityMember === false) {
+    return 'regular';
+  }
   if (!hasCompletedSamityFormAndRegistration(u)) {
     return 'regular';
   }

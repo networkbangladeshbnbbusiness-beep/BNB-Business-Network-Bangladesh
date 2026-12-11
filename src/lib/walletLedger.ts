@@ -1,5 +1,6 @@
 import { db, handleFirestoreError, OperationType } from './firebase';
 import { apiUrl } from '../config/api';
+import { getSessionAuthHeaders, emitSessionInvalidated } from './sessionGuard';
 import { 
   doc, 
   getDoc, 
@@ -55,7 +56,7 @@ export async function processWalletTransaction(req: WalletTransactionRequest): P
   const txId = req.transactionId || `TXN${Date.now()}${Math.floor(Math.random() * 1000)}`;
   const resp = await fetch(apiUrl('/api/wallet/transaction'), {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...getSessionAuthHeaders() },
     body: JSON.stringify({
       ...req,
       transactionId: txId,
@@ -63,6 +64,9 @@ export async function processWalletTransaction(req: WalletTransactionRequest): P
     })
   });
   const data = await resp.json().catch(() => ({}));
+  if (resp.status === 401 || data?.code === 'session_invalidated' || data?.code === 'logged_out') {
+    emitSessionInvalidated(data?.error);
+  }
   if (!resp.ok || !data.success) {
     throw new Error(data.error || 'লেনদেন প্রক্রিয়াকরণ ব্যর্থ হয়েছে।');
   }
@@ -90,7 +94,7 @@ export async function processAmbTransfer(req: AmbTransferRequest): Promise<{ suc
   const txId = req.transactionId || `BNBTXN${Date.now()}${Math.floor(Math.random() * 1000)}`;
   const resp = await fetch(apiUrl('/api/wallet/transfer'), {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...getSessionAuthHeaders() },
     body: JSON.stringify({
       ...req,
       transactionId: txId,
@@ -98,6 +102,9 @@ export async function processAmbTransfer(req: AmbTransferRequest): Promise<{ suc
     })
   });
   const data = await resp.json().catch(() => ({}));
+  if (resp.status === 401 || data?.code === 'session_invalidated' || data?.code === 'logged_out') {
+    emitSessionInvalidated(data?.error);
+  }
   if (!resp.ok || !data.success) {
     throw new Error(data.error || 'অর্থ স্থানান্তর ব্যর্থ হয়েছে।');
   }
@@ -159,7 +166,7 @@ export async function processSendMoneyServer(req: SendMoneyServerRequest): Promi
   try {
     resp = await fetch(apiUrl('/api/wallet/send-money'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...getSessionAuthHeaders() },
       body: JSON.stringify(req)
     });
   } catch (_networkErr) {
@@ -171,6 +178,10 @@ export async function processSendMoneyServer(req: SendMoneyServerRequest): Promi
     data = await resp.json();
   } catch (_parseErr) {
     throw new Error('লেনদেন সম্পন্ন হয়নি / অবস্থা অনিশ্চিত হলে লেনদেন পাতা দেখে নিন, তারপর আবার চেষ্টা করুন।');
+  }
+
+  if (resp.status === 401 || data?.code === 'session_invalidated' || data?.code === 'logged_out') {
+    emitSessionInvalidated(data?.error);
   }
 
   if (!resp.ok || !data?.success) {

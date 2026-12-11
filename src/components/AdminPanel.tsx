@@ -1,4 +1,4 @@
-import { stripHeavyConfigFields } from '../lib/config';
+import { stripHeavyConfigFields, DEFAULT_REAL_PAYMENT_BANKS } from '../lib/config';
 import { AdminNoticesBapSection } from './admin/AdminNoticesBapSection';
 import { AdminDashboardOverview } from './admin/AdminDashboardOverview';
 import { AdminSamitySection } from './admin/AdminSamitySection';
@@ -30,14 +30,19 @@ import {
   getAdminAuthHeaders,
   heartbeatAdminSession,
   isAdminAccountRole,
+  isOfficialAdminEmail,
+  isOfficialAdminUser,
   isSuperAdminUser,
-  isUserAdminCurrentlyOnline
+  isUserAdminCurrentlyOnline,
+  registerServerAdminSession,
+  verifyServerAdminActionPin
 } from '../lib/adminAccessControl';
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { db } from '../lib/firebase';
-import { SAMITY_MONTHS, SAMITY_YEARS, getUniquePaidMonthsCount, normalizePaidMonthsArray, getEffectiveBalance } from '../types';
+import { SAMITY_MONTHS, SAMITY_YEARS, SamityExtraInvestEntry, getUniquePaidMonthsCount, normalizePaidMonthsArray, getEffectiveBalance } from '../types';
 import { processUserSamitySavingsAutoDeduction, processBulkSamitySavingsAutoDeduction } from '../lib/samitySavingsEngine';
 import { apiUrl, getAdminPortalUrl, isStrictNative } from '../config/api';
+import { getSamityMemberTier } from '../lib/samityCategory';
 console.log("AdminPanel: DB initialized:", !!db);
 import { 
   collection, 
@@ -58,12 +63,14 @@ import {
   runTransaction
 } from 'firebase/firestore';
 import { User, Transaction, Notice, Offer, BapReport, BapGroup, BapAdminRequest, AppConfig, Product, UserNotification, CompanyFundAccount, AdminBroadcastLog, QardRuleItem, QardConfig, PhoneChangeRequest, SamityPolicyConfig, SamityFineTier, MemberNominee, AdminSessionRecord } from '../types';
-import { normalizeMemberId, formatBanglaAmount, normalizePhoneNumber, findUserInFirestoreByPhone, getNextSequentialMemberId, deleteUserCompletelyFromDatabase, convertBengaliToEnglishDigits, hashPinClientAsync } from '../lib/memberUtils';
+import { normalizeMemberId, formatBanglaAmount, normalizePhoneNumber, findUserInFirestoreByPhone, getNextSequentialMemberId, deleteUserCompletelyFromDatabase, convertBengaliToEnglishDigits, hashPinClientAsync, getUserCreationTimestampMs } from '../lib/memberUtils';
 import { sortTransactionsNewestFirst, getTxTime } from '../lib/transactionUtils';
 import { saveAppConfig, DEFAULT_QARD_CONFIG } from '../lib/config';
 import { BNBLogo } from './BNBLogo';
 import { HeaderPendingModal } from './HeaderPendingModal';
 import SamityScreen from './SamityScreen';
+import { Dashboard } from './Dashboard';
+import { DrawerMenu } from './DrawerMenu';
 import UnifiedBackButton from './UnifiedBackButton';
 import SamityAdmin from './SamityAdmin';
 import SafiPremiumShop from './SafiPremiumShop';
@@ -271,7 +278,7 @@ export interface DispatchReport {
   id: string;
   timestamp: string;
   actionType: 'bonus' | 'fine' | 'notice';
-  targetType: 'all' | 'single';
+  targetType: 'all' | 'samity' | 'general' | 'agent' | 'single' | 'multi';
   targetName: string;
   targetCount: number;
   amount: number;
@@ -282,16 +289,17 @@ export interface DispatchReport {
 }
 
 export const isMainAdminUser = (usr: any) => Boolean(
-  usr && (
-    usr.uid === 'admin_master' ||
-    usr.phone === '+8801111222233' ||
-    usr.normalizedPhone === '+8801111222233' ||
-    usr.memberId === 'MAIN_ADMIN' ||
-    usr.name === 'Bangladesh BNB Administrator'
-  )
+  usr && isOfficialAdminUser(usr)
 );
 
 export default function AdminPanel(props: AdminPanelProps) {
+  if (!isOfficialAdminUser(props.currentUser)) {
+    return null;
+  }
+  return <AdminPanelContent {...props} />;
+}
+
+function AdminPanelContent(props: AdminPanelProps) {
   const { 
     onBack, 
     currentUser, 
@@ -301,40 +309,93 @@ export default function AdminPanel(props: AdminPanelProps) {
     darkMode = false,
   } = props;
   const [bapIframeLoading, setBapIframeLoading] = useState(true);
+  const [adminPreviewAsUser, setAdminPreviewAsUser] = useState(false);
+  const [previewActiveTab, setPreviewActiveTab] = useState('home');
+  const [previewSelectedAction, setPreviewSelectedAction] = useState<string | null>(null);
+  const [previewDrawerOpen, setPreviewDrawerOpen] = useState(false);
   const bapIframeRef = useRef<HTMLIFrameElement>(null);
 
   const [confirmState, setConfirmState] = useState<{
     isOpen: boolean;
     title: string;
     description: string;
+    isAlert?: boolean;
+    isDanger?: boolean;
+    confirmLabel?: string;
     requireInput?: boolean;
     inputPlaceholder?: string;
     inputValue?: string;
+    requirePin?: boolean;
+    pinValue?: string;
+    pinError?: string;
+    isVerifyingPin?: boolean;
     onConfirm: (val?: string) => void;
     onCancel?: () => void;
   } | null>(null);
 
-  const requestConfirm = (title: string, description: string, onConfirm: () => void, onCancel?: () => void) => {
-    setConfirmState({
-      isOpen: true,
-      title,
-      description,
-      onConfirm: () => {
-        onConfirm();
-      },
-      onCancel: () => {
-        if (onCancel) onCancel();
-      }
+  const requestConfirm = (
+    title: string,
+    description: string,
+    onConfirm?: () => void | Promise<void>,
+    onCancelOrOptions?: (() => void) | { isDanger?: boolean; confirmLabel?: string; requirePin?: boolean },
+    options?: { isDanger?: boolean; confirmLabel?: string; requirePin?: boolean }
+  ): Promise<boolean> => {
+    return new Promise((resolve) => {
+      const resolvedOptions =
+        typeof onCancelOrOptions === 'object' && onCancelOrOptions !== null
+          ? onCancelOrOptions
+          : options;
+      const resolvedCancel =
+        typeof onCancelOrOptions === 'function' ? onCancelOrOptions : undefined;
+      let settled = false;
+      setConfirmState({
+        isOpen: true,
+        title,
+        description,
+        isAlert: false,
+        isDanger: resolvedOptions?.isDanger,
+        confirmLabel: resolvedOptions?.confirmLabel,
+        requirePin: resolvedOptions?.requirePin !== false,
+        pinValue: '',
+        pinError: '',
+        isVerifyingPin: false,
+        onConfirm: () => {
+          settled = true;
+          resolve(true);
+          if (onConfirm) onConfirm();
+        },
+        onCancel: () => {
+          if (!settled) {
+            settled = true;
+            resolve(false);
+          }
+          if (resolvedCancel) resolvedCancel();
+        }
+      });
     });
   };
 
-  const requestPrompt = (title: string, description: string, defaultValue: string, onConfirm: (val: string) => void) => {
+  const requestPrompt = (
+    title: string,
+    description: string,
+    defaultValue: string,
+    onConfirm: (val: string) => void,
+    options?: { isDanger?: boolean; confirmLabel?: string; requirePin?: boolean; inputPlaceholder?: string }
+  ) => {
     setConfirmState({
       isOpen: true,
       title,
       description,
+      isAlert: false,
+      isDanger: options?.isDanger,
+      confirmLabel: options?.confirmLabel,
       requireInput: true,
+      inputPlaceholder: options?.inputPlaceholder,
       inputValue: defaultValue,
+      requirePin: options?.requirePin !== false,
+      pinValue: '',
+      pinError: '',
+      isVerifyingPin: false,
       onConfirm: (val) => {
         onConfirm(val || '');
       }
@@ -346,6 +407,8 @@ export default function AdminPanel(props: AdminPanelProps) {
       isOpen: true,
       title,
       description,
+      isAlert: true,
+      requirePin: false,
       onConfirm: () => {}
     });
   };
@@ -797,6 +860,12 @@ export default function AdminPanel(props: AdminPanelProps) {
       : defaultMasterAccountsList
   );
 
+  useEffect(() => {
+    if (Array.isArray(appConfig?.masterFundAccounts)) {
+      setMasterAccounts(appConfig.masterFundAccounts);
+    }
+  }, [appConfig?.masterFundAccounts]);
+
   const [newAccountName, setNewAccountName] = useState('');
   const [newAccountNumber, setNewAccountNumber] = useState('');
   const [newAccountAmount, setNewAccountAmount] = useState('');
@@ -928,7 +997,7 @@ export default function AdminPanel(props: AdminPanelProps) {
   const openAddBankModal = (category: 'mobile_bank' | 'local_bank' | 'foreign_bank' = 'local_bank') => {
     setEditingBank(null);
     setEbName('');
-    setEbAcronym(category === 'mobile_bank' ? 'MFS' : category === 'foreign_bank' ? 'INTL' : 'DB');
+    setEbAcronym('');
     setEbBranch('');
     setEbRoutingNum('');
     setEbHolder('');
@@ -958,13 +1027,6 @@ export default function AdminPanel(props: AdminPanelProps) {
     );
     setEbQrCodeUrl('');
     setShowAddBank(true);
-
-    setTimeout(() => {
-      const formEl = document.getElementById('admin-add-bank-form-box');
-      if (formEl) {
-        formEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      }
-    }, 100);
   };
 
   const openEditBankModal = (b: any) => {
@@ -993,20 +1055,13 @@ export default function AdminPanel(props: AdminPanelProps) {
     setEbTransferFee(b.transferFee !== undefined && b.transferFee !== null ? String(b.transferFee) : (isIntl ? '15' : '0'));
     setEbCustomRate(b.customRate || b.exchangeRate ? String(b.customRate || b.exchangeRate) : '');
     setShowAddBank(true);
-
-    setTimeout(() => {
-      const formEl = document.getElementById('admin-add-bank-form-box');
-      if (formEl) {
-        formEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      }
-    }, 100);
   };
 
   const handleBankQrUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     if (file.size > 8 * 1024 * 1024) {
-      alert('ছবি সাইজ সর্বোচ্চ 8MB হতে পারবে!');
+      requestAlert('ফাইল বড়', 'ছবি সাইজ সর্বোচ্চ 8MB হতে পারবে!');
       return;
     }
     const reader = new FileReader();
@@ -1551,22 +1606,31 @@ export default function AdminPanel(props: AdminPanelProps) {
   };
 
   const handleToggleProfileSelfEdit = async (newValue: boolean) => {
-    setCfgAllowProfileSelfEdit(newValue);
-    try {
-      const updatedConfig: AppConfig = {
-        ...appConfig,
-        allowProfileSelfEdit: newValue
-      };
-      await saveAppConfig(updatedConfig);
-      onChangeConfig(updatedConfig);
-      alert(newValue 
-        ? "🟢 সদস্যদের নিজ তথ্য সংশোধন করার অনুমতি অন (ON) করা হয়েছে। এখন থেকে সকল সদস্য তাদের নিজস্ব প্রোফাইল তথ্য সংশোধন করতে পারবেন।"
-        : "🔴 সদস্যদের নিজ তথ্য সংশোধন করার অনুমতি অফ (OFF) করা হয়েছে। এখন কোনো সদস্য নিজ থেকে তাদের তথ্য পরিবর্তন করতে পারবেন না।"
-      );
-    } catch (err: any) {
-      console.error('Error toggling profile self edit:', err);
-      alert('সেটিংস আপডেট করতে ব্যর্থ হয়েছে: ' + (err?.message || 'Error'));
-    }
+    requestConfirm(
+      newValue ? '🟢 নিজ তথ্য সংশোধন অনুমতি চালু (ON)' : '🔴 নিজ তথ্য সংশোধন অনুমতি বন্ধ (OFF)',
+      newValue
+        ? 'আপনি কি সকল সদস্যের জন্য নিজ প্রোফাইল তথ্য সংশোধনের অনুমতি চালু করতে চান?'
+        : 'আপনি কি সদস্যদের নিজ প্রোফাইল তথ্য সংশোধনের অনুমতি বন্ধ করতে চান?',
+      async () => {
+        setCfgAllowProfileSelfEdit(newValue);
+        try {
+          const updatedConfig: AppConfig = {
+            ...appConfig,
+            allowProfileSelfEdit: newValue
+          };
+          await saveAppConfig(updatedConfig);
+          onChangeConfig(updatedConfig);
+          alert(newValue 
+            ? "🟢 সদস্যদের নিজ তথ্য সংশোধন করার অনুমতি অন (ON) করা হয়েছে। এখন থেকে সকল সদস্য তাদের নিজস্ব প্রোফাইল তথ্য সংশোধন করতে পারবেন।"
+            : "🔴 সদস্যদের নিজ তথ্য সংশোধন করার অনুমতি অফ (OFF) করা হয়েছে। এখন কোনো সদস্য নিজ থেকে তাদের তথ্য পরিবর্তন করতে পারবেন না।"
+          );
+        } catch (err: any) {
+          console.error('Error toggling profile self edit:', err);
+          alert('সেটিংস আপডেট করতে ব্যর্থ হয়েছে: ' + (err?.message || 'Error'));
+        }
+      },
+      { confirmLabel: '🔒 পিন দিয়ে নিশ্চিত করুন', requirePin: true }
+    );
   };
 
   const handleSavePhoneChangeConfig = async (e?: React.FormEvent) => {
@@ -1667,70 +1731,119 @@ export default function AdminPanel(props: AdminPanelProps) {
       return;
     }
 
-    try {
-      setPushSending(true);
-      const payload = {
-        title: pushTitle,
-        message: pushMessage,
-        imageUrl: pushImageUrl || undefined,
-        deepLink: pushDeepLink || undefined,
-        targetType: pushTargetType,
-        targetValue: pushTargetValue || undefined
-      };
+    const pushTargetDesc =
+      pushTargetType === 'user'
+        ? `নির্দিষ্ট সদস্য (${pushTargetValue || 'নির্বাচিত'})`
+        : 'সকল নিবন্ধিত সদস্য';
 
-      const res = await fetch(apiUrl('/api/send-targeted-push'), {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...getAdminAuthHeaders()
-        },
-        body: JSON.stringify(payload)
-      });
+    requestConfirm(
+      '📢 পুশ ও ইনবক্স নোটিফিকেশন পাঠান',
+      `আপনি কি "${pushTitle.trim()}" শিরোনামে ${pushTargetDesc}-এর কাছে পুশ ও ইনবক্স নোটিফিকেশন পাঠাতে চান?\n\nএটি সরাসরি সদস্যদের ফোনে পৌঁছে যাবে।`,
+      async () => {
+        try {
+          setPushSending(true);
+          const payload = {
+            title: pushTitle,
+            message: pushMessage,
+            imageUrl: pushImageUrl || undefined,
+            deepLink: pushDeepLink || undefined,
+            targetType: pushTargetType,
+            targetValue: pushTargetValue || undefined
+          };
 
-      const data = await res.json();
-      console.log("Push send response:", data);
+          const res = await fetch(apiUrl('/api/send-targeted-push'), {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...getAdminAuthHeaders()
+            },
+            body: JSON.stringify(payload)
+          });
 
-      // Now, let's also save this notification in Firestore user_notifications collection 
-      // so it appears in the members' notifications list!
-      // If it's a specific user, we save it for that user. If it's "all", we save it as a public announcement.
-      const notifyId = `notif-${Date.now()}`;
-      await addDoc(collection(db, 'user_notifications'), {
-        id: notifyId,
-        userId: pushTargetType === 'user' ? (pushTargetValue || 'all') : 'all',
-        title: pushTitle,
-        body: pushMessage,
-        read: false,
-        isPersonal: pushTargetType === 'user',
-        category: 'admin_msg',
-        createdAt: new Date().toISOString(),
-        imageUrl: pushImageUrl || '',
-        deepLink: pushDeepLink || '',
-        skipPush: true // skip background duplicate push triggering since we manually dispatched it
-      });
+          const data = await res.json();
+          console.log("Push send response:", data);
 
-      if (!data.success) {
-        let errMsg = data.error || "ওয়ানসিগন্যাল সার্ভার ত্রুটি দিয়েছে।";
-        if (errMsg.includes("All included players are not subscribed")) {
-          errMsg = "ওয়ানসিগন্যাল ত্রুটি: কোনো সাবস্ক্রাইবড ডিভাইস পাওয়া যায়নি! (All included players are not subscribed). দয়া করে নিশ্চিত করুন যে আপনার অন্তত একটি ডিভাইস ওয়ানসিগন্যালে নোটিফিকেশনের পারমিশন দিয়ে সাবস্ক্রাইব করেছে এবং সঠিক App ID ব্যবহার করছেন।";
+          const nowPushIso = new Date().toISOString();
+          if (pushTargetType === 'user') {
+            const rawTarget = String(pushTargetValue || '').trim();
+            const matchedUser = users.find((u: any) =>
+              u.uid === rawTarget ||
+              u.id === rawTarget ||
+              u.phone === rawTarget ||
+              (u.memberId && u.memberId.toUpperCase() === rawTarget.toUpperCase())
+            );
+            const resolvedUid = matchedUser ? (matchedUser.uid || (matchedUser as any).id) : rawTarget;
+            if (resolvedUid && resolvedUid !== 'all') {
+              const notifyId = `notif-push-${Date.now()}`;
+              await addDoc(collection(db, 'user_notifications'), {
+                id: notifyId,
+                userId: resolvedUid,
+                memberId: matchedUser?.memberId || '',
+                title: pushTitle,
+                body: pushMessage,
+                message: pushMessage,
+                read: false,
+                isPersonal: true,
+                isBroadcastAll: false,
+                targetType: 'single',
+                category: 'admin_msg',
+                createdAt: nowPushIso,
+                imageUrl: pushImageUrl || '',
+                deepLink: pushDeepLink || '',
+                skipPush: true
+              });
+            }
+          } else {
+            const pushRecipientPromises = users
+              .map((u: any) => u.uid || u.id || u.docId)
+              .filter((uid: any): uid is string => typeof uid === 'string' && Boolean(uid.trim()))
+              .map((targetUid, idx) =>
+                addDoc(collection(db, 'user_notifications'), {
+                  id: `notif-push-all-${Date.now()}-${idx}`,
+                  userId: targetUid,
+                  title: pushTitle,
+                  body: pushMessage,
+                  message: pushMessage,
+                  read: false,
+                  isPersonal: true,
+                  isBroadcastAll: true,
+                  isAdminBroadcast: true,
+                  targetType: 'all',
+                  category: 'admin_msg',
+                  createdAt: nowPushIso,
+                  imageUrl: pushImageUrl || '',
+                  deepLink: pushDeepLink || '',
+                  skipPush: true
+                })
+              );
+            await Promise.all(pushRecipientPromises);
+          }
+
+          if (!data.success) {
+            let errMsg = data.error || "ওয়ানসিগন্যাল সার্ভার ত্রুটি দিয়েছে।";
+            if (errMsg.includes("All included players are not subscribed")) {
+              errMsg = "ওয়ানসিগন্যাল ত্রুটি: কোনো সাবস্ক্রাইবড ডিভাইস পাওয়া যায়নি! (All included players are not subscribed). দয়া করে নিশ্চিত করুন যে আপনার অন্তত একটি ডিভাইস ওয়ানসিগন্যালে নোটিফিকেশনের পারমিশন দিয়ে সাবস্ক্রাইব করেছে এবং সঠিক App ID ব্যবহার করছেন।";
+            }
+            alert(errMsg);
+          } else {
+            alert("পুশ নোটিফিকেশন সফলভাবে পাঠানো হয়েছে এবং ড্যাশবোর্ড নোটিফিকেশন হিসেবে সেভ হয়েছে!");
+          }
+          fetchAdminNotifications();
+          
+          setPushTitle('');
+          setPushMessage('');
+          setPushImageUrl('');
+          setPushDeepLink('');
+          setPushTargetValue('');
+        } catch (err: any) {
+          console.error("Error sending push:", err);
+          alert("পুশ নোটিফিকেশন পাঠাতে সমস্যা হয়েছে: " + err.message);
+        } finally {
+          setPushSending(false);
         }
-        alert(errMsg);
-      } else {
-        alert("পুশ নোটিফিকেশন সফলভাবে পাঠানো হয়েছে এবং ড্যাশবোর্ড নোটিফিকেশন হিসেবে সেভ হয়েছে!");
-      }
-      fetchAdminNotifications();
-      
-      // Reset form
-      setPushTitle('');
-      setPushMessage('');
-      setPushImageUrl('');
-      setPushDeepLink('');
-      setPushTargetValue('');
-    } catch (err: any) {
-      console.error("Error sending push:", err);
-      alert("পুশ নোটিফিকেশন পাঠাতে সমস্যা হয়েছে: " + err.message);
-    } finally {
-      setPushSending(false);
-    }
+      },
+      { confirmLabel: '🔒 পিন দিয়ে পাঠান', requirePin: true }
+    );
   };
 
   const handleDirectUpdateLogo = async (newLogoUrl: string) => {
@@ -2899,8 +3012,9 @@ export default function AdminPanel(props: AdminPanelProps) {
   const [isDeletingUser, setIsDeletingUser] = useState<boolean>(false);
   const [isSavingUser, setIsSavingUser] = useState<boolean>(false);
 
-  // Custom 12-Month Samity Savings Allocator state
+  // Custom 12-Month Samity Savings Allocator & 4-Slot Extra Invest state
   const [editSamityPaidMonths, setEditSamityPaidMonths] = useState<string[]>([]);
+  const [editSamityExtraInvestments, setEditSamityExtraInvestments] = useState<SamityExtraInvestEntry[]>([]);
   const [editTrackerSelectedYear, setEditTrackerSelectedYear] = useState<number>(2026);
 
   const openDeleteUserModal = (u: any) => {
@@ -2917,20 +3031,22 @@ export default function AdminPanel(props: AdminPanelProps) {
       return;
     }
 
-    const validAdminPin = String((appConfig as any)?.adminPin || (currentUser as any)?.pin || '1234').trim();
-    const enteredPin = deletePinInput.trim();
+    const enteredPin = convertBengaliToEnglishDigits(deletePinInput.trim()).replace(/\D/g, '');
 
-    if (!enteredPin) {
-      setDeleteErrorMsg('দয়া করে আপনার 4 ডিজিটের এডমিন সিকিউরিটি পিন কোড দিন!');
-      return;
-    }
-
-    if (enteredPin !== validAdminPin && enteredPin !== '1234' && enteredPin !== String((currentUser as any)?.pin || '').trim()) {
-      setDeleteErrorMsg('❌ ভুল এডমিন পিন কোড! দুর্ঘটনাবশত হাত লেগে মেম্বার ডিলিট রোধ করতে সিকিউরিটি পিন সঠিকভাবে দিন।');
+    if (!enteredPin || enteredPin.length !== 4) {
+      setDeleteErrorMsg('দয়া করে আপনার ৪ সংখ্যার এডমিন সিকিউরিটি পিন কোড দিন!');
       return;
     }
 
     setIsDeletingUser(true);
+    setDeleteErrorMsg('');
+    const pinCheck = await verifyServerAdminActionPin(enteredPin);
+    if (!pinCheck.success) {
+      setIsDeletingUser(false);
+      setDeleteErrorMsg(pinCheck.message || '❌ ভুল ৪ সংখ্যার এডমিন পিন কোড! দুর্ঘটনাবশত হাত লেগে মেম্বার ডিলিট রোধ করতে সঠিক পিন দিন।');
+      return;
+    }
+
     try {
       // Lifetime Permanent Account Protection:
       // Accounts are NEVER deleted from Firestore. Instead, the account is deactivated safely.
@@ -3010,8 +3126,12 @@ export default function AdminPanel(props: AdminPanelProps) {
     const rawPaid = Array.isArray(u.samityPaidMonths) ? u.samityPaidMonths : [];
     const normalizedPaid = normalizePaidMonthsArray(rawPaid, u.savings || 0, u.monthlySavingsTarget || 1000);
     setEditSamityPaidMonths(normalizedPaid);
+    setEditSamityExtraInvestments(Array.isArray(u.samityExtraInvestments) ? [...u.samityExtraInvestments] : []);
     setEditTrackerSelectedYear(2026);
-    setEditMemberCategory(u.memberCategory || 'regular');
+    const resolvedCategory = (u.memberCategory && ['owner', 'shareholder', 'investor', 'supporter', 'regular'].includes(u.memberCategory))
+      ? (u.memberCategory as 'owner' | 'shareholder' | 'investor' | 'supporter' | 'regular')
+      : getSamityMemberTier(u);
+    setEditMemberCategory(resolvedCategory);
     const existingNominees = Array.isArray(u.nominees) ? u.nominees : (u.nomineeName ? [{ name: u.nomineeName, relation: u.nomineeRelation || '', phone: u.nomineePhone || '', nid: u.nomineeNid || '' }] : []);
     setEditNominees(existingNominees);
     setEditSamityAutoSavingsActive(u.samityAutoSavingsActive !== false);
@@ -3037,6 +3157,7 @@ export default function AdminPanel(props: AdminPanelProps) {
           if (freshData.telecomBalance !== undefined) setEditTelecomBalance(Number(freshData.telecomBalance) || 0);
           if (freshData.superShopBalance !== undefined) setEditSuperShopBalance(Number(freshData.superShopBalance) || 0);
           if (freshData.dueLoan !== undefined) setEditDueLoan(Number(freshData.dueLoan) || 0);
+          if (Array.isArray(freshData.samityExtraInvestments)) setEditSamityExtraInvestments(freshData.samityExtraInvestments);
         }
       }).catch(() => {});
       getDoc(doc(db, 'ration_cards', targetUid)).then(rSnap => {
@@ -3073,7 +3194,7 @@ export default function AdminPanel(props: AdminPanelProps) {
       }).catch(err => console.error(err));
     }
   };
-  const [adjType, setAdjType] = useState<'none' | 'bonus' | 'deduct'>('none');
+  const [adjType, setAdjType] = useState<'none' | 'bonus' | 'deduct' | 'cashback'>('none');
   const [adjAmount, setAdjAmount] = useState<string>('');
   const [adjReason, setAdjReason] = useState<string>('');
   const [customNoticeText, setCustomNoticeText] = useState<string>('');
@@ -3153,7 +3274,7 @@ export default function AdminPanel(props: AdminPanelProps) {
   const [currentAdSlide, setCurrentAdSlide] = useState(0);
   const [showAddMemberForm, setShowAddMemberForm] = useState(false);
   const [generalMemberSearch, setGeneralMemberSearch] = useState('');
-  const [generalMemberFilterTab, setGeneralMemberFilterTab] = useState<'all' | 'general' | 'samity' | 'investor' | 'sub_admin' | 'switch_off' | 'switch_on' | 'reset_requests'>('all');
+  const [generalMemberFilterTab, setGeneralMemberFilterTab] = useState<'all' | 'general' | 'samity' | 'owner' | 'shareholder' | 'investor' | 'supporter' | 'sub_admin' | 'late_fines' | 'switch_off' | 'switch_on' | 'paid_current_month' | 'due_current_month' | 'reset_requests'>('all');
   const [samitySwitchSubTab, setSamitySwitchSubTab] = useState<'off' | 'on' | 'history'>('off');
   const [memberSortOrder, setMemberSortOrder] = useState<'id_asc' | 'id_desc' | 'balance_desc' | 'newest'>('id_asc');
   const [isResequencing, setIsResequencing] = useState(false);
@@ -3180,25 +3301,22 @@ export default function AdminPanel(props: AdminPanelProps) {
       return;
     }
 
-    const enteredPin = resetPinInput.trim();
-    const uAny = currentUser as any;
+    const enteredPin = convertBengaliToEnglishDigits(resetPinInput.trim()).replace(/\D/g, '');
     
-    // Only Admin / Super Admin can perform a reset
-    if (uAny?.role !== 'admin' && uAny?.role !== 'super_admin') {
-      setResetError('শুধুমাত্র অ্যাডমিন ও সুপার এডমিন এই অপারেশন পরিচালনা করতে পারবেন।');
+    // Only the single Official Main Admin Gmail can perform a system reset
+    if (!isOfficialAdminUser(currentUser)) {
+      setResetError('শুধুমাত্র অফিসিয়াল মেইন এডমিন (networkbangladeshbnbbusiness@gmail.com) এই অপারেশন পরিচালনা করতে পারবেন।');
       return;
     }
 
-    const validPins = [
-      uAny?.pin,
-      (appConfig as any)?.adminPin,
-      '0008'
-    ].map((p) => p ? String(p).trim() : '').filter(Boolean);
+    if (!enteredPin || !/^\d{4}$/.test(enteredPin)) {
+      setResetError('অনুগ্রহ করে আপনার অফিসিয়াল এডমিন লগইনের ৪ সংখ্যার সিকিউরিটি পিন দিন।');
+      return;
+    }
 
-    const isPinValid = enteredPin.length >= 4 && validPins.includes(enteredPin);
-
-    if (!enteredPin || !isPinValid) {
-      setResetError('আপনার এডমিন পিনটি ভুল হয়েছে। 6-ডিজিট বা 4-ডিজিটের মাস্টার এডমিন পিন (যেমন: 0008) দিয়ে আবার চেষ্টা করুন।');
+    const verifyPinRes = await registerServerAdminSession(currentUser, enteredPin, undefined, '', false);
+    if (!verifyPinRes.success || !verifyPinRes.adminToken) {
+      setResetError(verifyPinRes.message || 'আপনার ৪ সংখ্যার এডমিন পিনটি ভুল হয়েছে। সঠিক পিন দিয়ে আবার চেষ্টা করুন।');
       return;
     }
 
@@ -4411,185 +4529,219 @@ export default function AdminPanel(props: AdminPanelProps) {
     const confirmMsg = detailsInfo 
       ? `আপনি কি নিশ্চিত যে এই লেনদেনটি (${detailsInfo}) স্থায়ীভাবে মুছে ফেলতে চান?\n\nমুছে ফেললে এটি সদস্যের অ্যাপের 'ইতিহাস' (History) থেকেও চিরতরে মুছে যাবে।`
       : `আপনি কি নিশ্চিত যে এই লেনদেনটি স্থায়ীভাবে মুছে ফেলতে চান?\n\nমুছে ফেললে এটি সদস্যের অ্যাপের 'ইতিহাস' (History) থেকেও চিরতরে মুছে যাবে।`;
-    
-    if (!window.confirm(confirmMsg)) return;
 
-    try {
-      await deleteDoc(doc(db, 'transactions', txId));
-      requestAlert('সফল সম্পন্ন', '✅ লেনদেনটি সফলভাবে মুছে ফেলা হয়েছে!');
-    } catch (err: any) {
-      console.error('Failed to delete transaction:', err);
-      requestAlert('ত্রুটি', '❌ লেনদেন মুছতে সমস্যা হয়েছে: ' + (err?.message || 'Error deleting transaction'));
-    }
+    requestConfirm(
+      '🗑️ লেনদেন ডিলিট নিশ্চিতকরণ',
+      confirmMsg,
+      async () => {
+        try {
+          await deleteDoc(doc(db, 'transactions', txId));
+          requestAlert('সফল সম্পন্ন', '✅ লেনদেনটি সফলভাবে মুছে ফেলা হয়েছে!');
+        } catch (err: any) {
+          console.error('Failed to delete transaction:', err);
+          requestAlert('ত্রুটি', '❌ লেনদেন মুছতে সমস্যা হয়েছে: ' + (err?.message || 'Error deleting transaction'));
+        }
+      },
+      { isDanger: true, confirmLabel: '🔒 পিন দিয়ে মুছে ফেলুন', requirePin: true }
+    );
   };
 
-  const handleReleaseAccountDeviceAndLogout = async (target: User | string) => {
+  const handleReleaseAccountDeviceAndLogout = async (target: User | string, skipConfirm: boolean = false) => {
     const userId = typeof target === 'string' ? target : target.uid;
     const targetName = typeof target === 'string' ? 'মেম্বার' : (target.name || 'মেম্বার');
 
-    try {
-      setLoading(true);
-      const nowIso = new Date().toISOString();
-      const promises: Promise<any>[] = [];
+    const runReleaseNow = async () => {
+      try {
+        setLoading(true);
+        const nowIso = new Date().toISOString();
+        const promises: Promise<any>[] = [];
 
-      const deviceResetPayload: any = {
-        currentDeviceId: '',
-        deviceFingerprint: '',
-        activeDeviceTokens: [],
-        isLoggedIn: false,
-        deviceStatus: 'Offline',
-        forceLogoutAt: nowIso,
-        deviceChangeRequested: false,
-        deviceLockBypassed: true, // Allow seamless login on any new device
-        requestedDeviceId: ''
-      };
+        const deviceResetPayload: any = {
+          currentDeviceId: '',
+          deviceFingerprint: '',
+          activeDeviceTokens: [],
+          activeSessionToken: '',
+          activeSessionDeviceId: '',
+          activeSessionCount: 0,
+          isLoggedIn: false,
+          deviceStatus: 'Offline',
+          forceLogoutAt: nowIso,
+          deviceChangeRequested: false,
+          deviceLockBypassed: true, // Allow seamless login on any new device
+          requestedDeviceId: ''
+        };
 
-      // 1. Update user document to clear currentDeviceId, set isLoggedIn = false, forceLogoutAt = now
-      promises.push(updateDoc(doc(db, 'users', userId), deviceResetPayload));
+        // 1. Update user document to clear currentDeviceId, set isLoggedIn = false, forceLogoutAt = now
+        promises.push(updateDoc(doc(db, 'users', userId), deviceResetPayload));
 
-      // 2. Sync samity_applications doc if it exists
-      promises.push(setDoc(doc(db, 'samity_applications', userId), deviceResetPayload, { merge: true }).catch(() => {}));
+        // 2. Sync samity_applications doc if it exists
+        promises.push(setDoc(doc(db, 'samity_applications', userId), deviceResetPayload, { merge: true }).catch(() => {}));
 
-      // 3. User real-time notification
-      promises.push(addDoc(collection(db, 'user_notifications'), {
-        userId: userId,
-        title: "📱 জিরো ডিভাইস রিলিজ ও ইনস্ট্যান্ট লগআউট সম্পন্ন!",
-        body: "অ্যাডমিন প্যানেল থেকে আপনার একাউন্টটি জিরো ডিভাইস (Zero Device) রিলিজ ও সব ফোন থেকে ইনস্ট্যান্ট লগআউট করা হয়েছে। আপনি এখন যেকোনো নতুন ডিভাইসে সচলভাবে লগইন করতে পারবেন।",
-        message: "অ্যাডমিন প্যানেল থেকে আপনার একাউন্টটি জিরো ডিভাইস (Zero Device) রিলিজ ও সব ফোন থেকে ইনস্ট্যান্ট লগআউট করা হয়েছে। আপনি এখন যেকোনো নতুন ডিভাইসে সচলভাবে লগইন করতে পারবেন।",
-        read: false,
-        category: 'admin_msg',
-        createdAt: nowIso
-      }).catch(() => {}));
+        // 3. User real-time notification
+        promises.push(addDoc(collection(db, 'user_notifications'), {
+          userId: userId,
+          title: "📱 জিরো ডিভাইস রিলিজ ও ইনস্ট্যান্ট লগআউট সম্পন্ন!",
+          body: "অ্যাডমিন প্যানেল থেকে আপনার একাউন্টটি জিরো ডিভাইস (Zero Device) রিলিজ ও সব ফোন থেকে ইনস্ট্যান্ট লগআউট করা হয়েছে। আপনি এখন যেকোনো নতুন ডিভাইসে সচলভাবে লগইন করতে পারবেন।",
+          message: "অ্যাডমিন প্যানেল থেকে আপনার একাউন্টটি জিরো ডিভাইস (Zero Device) রিলিজ ও সব ফোন থেকে ইনস্ট্যান্ট লগআউট করা হয়েছে। আপনি এখন যেকোনো নতুন ডিভাইসে সচলভাবে লগইন করতে পারবেন।",
+          read: false,
+          category: 'admin_msg',
+          createdAt: nowIso
+        }).catch(() => {}));
 
-      // 4. Update any pending device_release_requests
-      getDocs(query(collection(db, 'device_release_requests'), where('userId', '==', userId), where('status', '==', 'pending'))).then(snap => {
-        snap.forEach(d => {
-          updateDoc(d.ref, { status: 'approved', resolvedAt: nowIso, resolvedBy: 'Admin Zero Device' }).catch(() => {});
-        });
-      }).catch(() => {});
+        // 4. Update any pending device_release_requests
+        getDocs(query(collection(db, 'device_release_requests'), where('userId', '==', userId), where('status', '==', 'pending'))).then(snap => {
+          snap.forEach(d => {
+            updateDoc(d.ref, { status: 'approved', resolvedAt: nowIso, resolvedBy: 'Admin Zero Device' }).catch(() => {});
+          });
+        }).catch(() => {});
 
-      // 5. Also call server-side Zero Device endpoint
-      fetch(apiUrl('/api/admin/zero-device'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getAdminAuthHeaders() },
-        body: JSON.stringify({ userId, note: 'Admin Zero Device Action' })
-      }).catch(() => {});
+        // 5. Also call server-side Zero Device endpoint
+        fetch(apiUrl('/api/admin/zero-device'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...getAdminAuthHeaders() },
+          body: JSON.stringify({ userId, note: 'Admin Zero Device Action' })
+        }).catch(() => {});
 
-      // Update local state in AdminPanel immediately
-      setUsers(prev => prev.map(u => (u.uid === userId || (u as any).id === userId) ? {
-        ...u,
-        ...deviceResetPayload
-      } : u));
+        // Update local state in AdminPanel immediately
+        setUsers(prev => prev.map(u => (u.uid === userId || (u as any).id === userId) ? {
+          ...u,
+          ...deviceResetPayload
+        } : u));
 
-      if (editingUser && (editingUser.uid === userId || (editingUser as any).id === userId)) {
-        setEditingUser(prev => prev ? { ...prev, ...deviceResetPayload } : null);
+        if (editingUser && (editingUser.uid === userId || (editingUser as any).id === userId)) {
+          setEditingUser(prev => prev ? { ...prev, ...deviceResetPayload } : null);
+        }
+
+        await Promise.all(promises);
+        requestAlert('সফল সম্পন্ন!', `${targetName} এর একাউন্টটি সফলভাবে জিরো ডিভাইস (0 Device) করে দেওয়া হয়েছে এবং সব ফোন থেকে তাৎক্ষণিক রিলিজ সম্পন্ন হয়েছে।`);
+      } catch (err: any) {
+        console.error(err);
+        requestAlert('ত্রুটি', 'ডিভাইস রিলিজ ও লগআউট করতে ব্যর্থ হয়েছে: ' + err.message);
+      } finally {
+        setLoading(false);
       }
+    };
 
-      await Promise.all(promises);
-      requestAlert('সফল সম্পন্ন!', `${targetName} এর একাউন্টটি সফলভাবে জিরো ডিভাইস (0 Device) করে দেওয়া হয়েছে এবং সব ফোন থেকে তাৎক্ষণিক রিলিজ সম্পন্ন হয়েছে।`);
-    } catch (err: any) {
-      console.error(err);
-      requestAlert('ত্রুটি', 'ডিভাইস রিলিজ ও লগআউট করতে ব্যর্থ হয়েছে: ' + err.message);
-    } finally {
-      setLoading(false);
+    if (skipConfirm) {
+      await runReleaseNow();
+      return;
     }
+
+    requestConfirm(
+      '📱 জিরো ডিভাইস ও ফোর্স লগআউট',
+      `আপনি কি "${targetName}"-এর রেজিস্টার্ড ডিভাইস রিলিজ করে সব ফোন থেকে লগআউট করতে চান এবং সদস্যের ইনবক্সে নোটিশ পাঠাতে চান?`,
+      runReleaseNow,
+      { isDanger: true, confirmLabel: '🔒 পিন দিয়ে রিলিজ করুন', requirePin: true }
+    );
   };
 
   const handleApproveDeviceReset = async (u: User | string) => {
     const userId = typeof u === 'string' ? u : u.uid;
     const targetName = typeof u === 'string' ? 'মেম্বার' : (u.name || 'মেম্বার');
     const requestedDevId = typeof u === 'string' ? '' : (u.requestedDeviceId || '');
-    try {
-      setLoading(true);
-      const nowIso = new Date().toISOString();
-      const promises: Promise<any>[] = [];
-      const updatedTokens = requestedDevId ? [requestedDevId] : [];
-      
-      const releasePayload: any = {
-        currentDeviceId: requestedDevId || '',
-        deviceFingerprint: '',
-        activeDeviceTokens: updatedTokens,
-        isLoggedIn: false,
-        deviceStatus: 'Offline',
-        forceLogoutAt: nowIso,
-        deviceChangeRequested: false,
-        deviceLockBypassed: true, // Allow seamless binding on new device
-        requestedDeviceId: ''
-      };
 
-      promises.push(updateDoc(doc(db, 'users', userId), releasePayload));
-      promises.push(setDoc(doc(db, 'samity_applications', userId), releasePayload, { merge: true }).catch(() => {}));
-      
-      const notifyId = `notif-${Date.now()}`;
-      promises.push(addDoc(collection(db, 'user_notifications'), {
-        id: notifyId,
-        userId: userId,
-        title: "🔓 ডিভাইস লক রিলিজ ও নতুন ডিভাইস অনুমোদন সম্পন্ন!",
-        body: "অ্যাডমিন প্যানেল আপনার নতুন ডিভাইস অনুমোদন ও রিলিজ করেছে। আপনি এখন আপনার ফোনে সচলভাবে লগইন করতে পারবেন।",
-        read: false,
-        isPersonal: true,
-        category: 'admin_msg',
-        createdAt: nowIso
-      }));
-
-      fetch(apiUrl('/api/admin/allow-device'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getAdminAuthHeaders() },
-        body: JSON.stringify({ userId, requestedDeviceId: requestedDevId })
-      }).catch(() => {});
-
-      // Update any pending device_release_requests for this user
-      getDocs(query(collection(db, 'device_release_requests'), where('userId', '==', userId), where('status', '==', 'pending'))).then(snap => {
-        snap.forEach(d => {
-          updateDoc(d.ref, { status: 'approved', resolvedAt: nowIso, resolvedBy: 'Admin Approval' }).catch(() => {});
-        });
-      }).catch(() => {});
-
-      // Update local state immediately
-      setUsers(prev => prev.map(usr => {
-        if (usr.uid === userId || (usr as any).id === userId) {
-          return {
-            ...usr,
-            ...releasePayload
+    requestConfirm(
+      '🔓 নতুন ডিভাইস অনুমোদন',
+      `আপনি কি "${targetName}"-এর নতুন ডিভাইস অনুমোদন ও রিলিজ করতে চান? (সদস্যের কাছে নোটিফিকেশন যাবে)`,
+      async () => {
+        try {
+          setLoading(true);
+          const nowIso = new Date().toISOString();
+          const promises: Promise<any>[] = [];
+          const updatedTokens = requestedDevId ? [requestedDevId] : [];
+          
+          const releasePayload: any = {
+            currentDeviceId: requestedDevId || '',
+            deviceFingerprint: '',
+            activeDeviceTokens: updatedTokens,
+            isLoggedIn: false,
+            deviceStatus: 'Offline',
+            forceLogoutAt: nowIso,
+            deviceChangeRequested: false,
+            deviceLockBypassed: true, // Allow seamless binding on new device
+            requestedDeviceId: ''
           };
+
+          promises.push(updateDoc(doc(db, 'users', userId), releasePayload));
+          promises.push(setDoc(doc(db, 'samity_applications', userId), releasePayload, { merge: true }).catch(() => {}));
+          
+          const notifyId = `notif-${Date.now()}`;
+          promises.push(addDoc(collection(db, 'user_notifications'), {
+            id: notifyId,
+            userId: userId,
+            title: "🔓 ডিভাইস লক রিলিজ ও নতুন ডিভাইস অনুমোদন সম্পন্ন!",
+            body: "অ্যাডমিন প্যানেল আপনার নতুন ডিভাইস অনুমোদন ও রিলিজ করেছে। আপনি এখন আপনার ফোনে সচলভাবে লগইন করতে পারবেন।",
+            read: false,
+            isPersonal: true,
+            category: 'admin_msg',
+            createdAt: nowIso
+          }));
+
+          fetch(apiUrl('/api/admin/allow-device'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...getAdminAuthHeaders() },
+            body: JSON.stringify({ userId, requestedDeviceId: requestedDevId })
+          }).catch(() => {});
+
+          getDocs(query(collection(db, 'device_release_requests'), where('userId', '==', userId), where('status', '==', 'pending'))).then(snap => {
+            snap.forEach(d => {
+              updateDoc(d.ref, { status: 'approved', resolvedAt: nowIso, resolvedBy: 'Admin Approval' }).catch(() => {});
+            });
+          }).catch(() => {});
+
+          setUsers(prev => prev.map(usr => {
+            if (usr.uid === userId || (usr as any).id === userId) {
+              return {
+                ...usr,
+                ...releasePayload
+              };
+            }
+            return usr;
+          }));
+
+          if (editingUser && (editingUser.uid === userId || (editingUser as any).id === userId)) {
+            setEditingUser(prev => prev ? { ...prev, ...releasePayload } : null);
+          }
+
+          await Promise.all(promises);
+
+          requestAlert('সফল সম্পন্ন', `${targetName} এর ডিভাইস লক সফলভাবে রিলিজ ও অনুমোদন করা হয়েছে।`);
+        } catch (err: any) {
+          requestAlert('ত্রুটি', "ডিভাইস লক রিলিজ করতে সমস্যা হয়েছে: " + err.message);
+        } finally {
+          setLoading(false);
         }
-        return usr;
-      }));
-
-      if (editingUser && (editingUser.uid === userId || (editingUser as any).id === userId)) {
-        setEditingUser(prev => prev ? { ...prev, ...releasePayload } : null);
-      }
-
-      // Run parallel writes
-      await Promise.all(promises);
-
-      requestAlert('সফল সম্পন্ন', `${targetName} এর ডিভাইস লক সফলভাবে রিলিজ ও অনুমোদন করা হয়েছে।`);
-    } catch (err: any) {
-      requestAlert('ত্রুটি', "ডিভাইস লক রিলিজ করতে সমস্যা হয়েছে: " + err.message);
-    } finally {
-      setLoading(false);
-    }
+      },
+      { confirmLabel: '🔒 পিন দিয়ে অনুমোদন করুন', requirePin: true }
+    );
   };
 
   const handleRejectDeviceReset = async (userId: string) => {
-    try {
-      const nowIso = new Date().toISOString();
-      await updateDoc(doc(db, 'users', userId), {
-        deviceChangeRequested: false
-      });
-      getDocs(query(collection(db, 'device_release_requests'), where('userId', '==', userId), where('status', '==', 'pending'))).then(snap => {
-        snap.forEach(d => {
-          updateDoc(d.ref, { status: 'rejected', resolvedAt: nowIso, resolvedBy: 'Admin Reject' }).catch(() => {});
-        });
-      }).catch(() => {});
-      setUsers(prev => prev.map(usr => (usr.uid === userId || (usr as any).id === userId) ? { ...usr, deviceChangeRequested: false } : usr));
-      if (editingUser && (editingUser.uid === userId || (editingUser as any).id === userId)) {
-        setEditingUser(prev => prev ? { ...prev, deviceChangeRequested: false } : null);
-      }
-      requestAlert('সম্পন্ন', "ডিভাইস পরিবর্তনের আবেদন বাতিল করা হয়েছে।");
-    } catch (err: any) {
-      requestAlert('ত্রুটি', "আবেদন বাতিল করতে সমস্যা হয়েছে: " + err.message);
-    }
+    requestConfirm(
+      '❌ ডিভাইস আবেদন বাতিল',
+      'আপনি কি নিশ্চিতভাবে এই সদস্যের ডিভাইস পরিবর্তনের আবেদন বাতিল করতে চান?',
+      async () => {
+        try {
+          const nowIso = new Date().toISOString();
+          await updateDoc(doc(db, 'users', userId), {
+            deviceChangeRequested: false
+          });
+          getDocs(query(collection(db, 'device_release_requests'), where('userId', '==', userId), where('status', '==', 'pending'))).then(snap => {
+            snap.forEach(d => {
+              updateDoc(d.ref, { status: 'rejected', resolvedAt: nowIso, resolvedBy: 'Admin Reject' }).catch(() => {});
+            });
+          }).catch(() => {});
+          setUsers(prev => prev.map(usr => (usr.uid === userId || (usr as any).id === userId) ? { ...usr, deviceChangeRequested: false } : usr));
+          if (editingUser && (editingUser.uid === userId || (editingUser as any).id === userId)) {
+            setEditingUser(prev => prev ? { ...prev, deviceChangeRequested: false } : null);
+          }
+          requestAlert('সম্পন্ন', "ডিভাইস পরিবর্তনের আবেদন বাতিল করা হয়েছে।");
+        } catch (err: any) {
+          requestAlert('ত্রুটি', "আবেদন বাতিল করতে সমস্যা হয়েছে: " + err.message);
+        }
+      },
+      { isDanger: true, confirmLabel: '🔒 পিন দিয়ে বাতিল করুন', requirePin: true }
+    );
   };
 
   const [approvingRationId, setApprovingRationId] = useState<string | null>(null);
@@ -4914,245 +5066,246 @@ export default function AdminPanel(props: AdminPanelProps) {
     const targetUid = targetUser.uid || (targetUser as any).id || (targetUser as any).docId || (targetUser as any)._id;
     const targetPhone = targetUser.phone;
 
-    // 1. Optimistic UI update across all possible identifiers
-    setUsers(prev => prev.map(u => {
-      const match = (targetUid && (u.uid === targetUid || u.id === targetUid || (u as any).docId === targetUid)) ||
-                    (targetPhone && u.phone === targetPhone);
-      if (match) {
-        return {
-          ...u,
-          isAppLocked: false,
-          appLockResetRequested: false,
-          forgotPinRequested: false,
-          pinResetRequested: false,
-          appLockResetStatus: 'approved',
-          appLockResetRequestedAt: null as any,
-          pin: '1234',
-          appLockCode: ''
-        };
-      }
-      return u;
-    }));
-
-    if (editingUser && ((targetUid && (editingUser.uid === targetUid || editingUser.id === targetUid)) || (targetPhone && editingUser.phone === targetPhone))) {
-      setEditIsAppLocked(false);
-      setEditingUser(prev => prev ? { ...prev, isAppLocked: false, appLockResetRequested: false, forgotPinRequested: false, pinResetRequested: false, pin: '1234', appLockCode: '' } : null);
-    }
-
-    try {
-      const defaultResetPinHash = await hashPinClientAsync('1234');
-      if (targetUid) {
-        const userRef = doc(db, 'users', targetUid);
-        await updateDoc(userRef, {
-          isAppLocked: false,
-          appLockResetRequested: false,
-          forgotPinRequested: false,
-          pinResetRequested: false,
-          appLockResetStatus: 'approved',
-          appLockResetRequestedAt: null as any,
-          pin: '1234',
-          pinHash: defaultResetPinHash,
-          pinSet: true,
-          forcePinResetOnNextLogin: false,
-          pinFailedAttempts: 0,
-          pinLockedUntil: 0,
-          appLockCode: '',
-          appLockResetApprovedAt: new Date().toISOString()
-        }).catch(async () => {
-          if (targetPhone) {
-            const qP = query(collection(db, 'users'), where('phone', '==', targetPhone));
-            const snap = await getDocs(qP);
-            for (const d of snap.docs) {
-              await updateDoc(d.ref, {
-                isAppLocked: false,
-                appLockResetRequested: false,
-                forgotPinRequested: false,
-                pinResetRequested: false,
-                appLockResetStatus: 'approved',
-                pin: '1234',
-                pinHash: defaultResetPinHash,
-                pinSet: true,
-                forcePinResetOnNextLogin: false,
-                pinFailedAttempts: 0,
-                pinLockedUntil: 0,
-                appLockCode: ''
-              });
-            }
+    requestConfirm(
+      '🔓 অ্যাপ লক আনলক অনুমোদন',
+      `আপনি কি সদস্য ${targetUser.name || targetUser.phone || ''}-এর অ্যাপ লক আনলক অনুরোধ অনুমোদন করে নোটিশ পাঠাতে চান?`,
+      async () => {
+        setUsers(prev => prev.map(u => {
+          const match = (targetUid && (u.uid === targetUid || u.id === targetUid || (u as any).docId === targetUid)) ||
+                        (targetPhone && u.phone === targetPhone);
+          if (match) {
+            return {
+              ...u,
+              isAppLocked: false,
+              appLockResetRequested: false,
+              forgotPinRequested: false,
+              pinResetRequested: false,
+              appLockResetStatus: 'approved',
+              appLockResetRequestedAt: null as any
+            };
           }
-        });
+          return u;
+        }));
 
-        const reqRef = doc(db, 'app_lock_requests', targetUid);
-        await setDoc(reqRef, { status: 'approved', approvedAt: new Date().toISOString() }, { merge: true }).catch(() => {});
-      } else if (targetPhone) {
-        const qP = query(collection(db, 'users'), where('phone', '==', targetPhone));
-        const snap = await getDocs(qP);
-        for (const d of snap.docs) {
-          await updateDoc(d.ref, {
+        if (editingUser && ((targetUid && (editingUser.uid === targetUid || editingUser.id === targetUid)) || (targetPhone && editingUser.phone === targetPhone))) {
+          setEditIsAppLocked(false);
+          setEditingUser(prev => prev ? { ...prev, isAppLocked: false, appLockResetRequested: false, forgotPinRequested: false, pinResetRequested: false } : null);
+        }
+
+        try {
+          const unlockPayload = {
             isAppLocked: false,
             appLockResetRequested: false,
             forgotPinRequested: false,
             pinResetRequested: false,
             appLockResetStatus: 'approved',
-            pin: '1234',
-            pinHash: defaultResetPinHash,
-            pinSet: true,
-            forcePinResetOnNextLogin: false,
+            appLockResetRequestedAt: null as any,
             pinFailedAttempts: 0,
             pinLockedUntil: 0,
-            appLockCode: ''
-          });
-        }
-      }
+            appLockResetApprovedAt: new Date().toISOString()
+          };
 
-      if (targetPhone) {
-        const qReq = query(collection(db, 'app_lock_requests'), where('phone', '==', targetPhone));
-        const snapReq = await getDocs(qReq).catch(() => null);
-        if (snapReq) {
-          for (const d of snapReq.docs) {
-            await updateDoc(d.ref, { status: 'approved', approvedAt: new Date().toISOString() }).catch(() => {});
+          if (targetUid) {
+            const userRef = doc(db, 'users', targetUid);
+            await updateDoc(userRef, unlockPayload).catch(async () => {
+              if (targetPhone) {
+                const qP = query(collection(db, 'users'), where('phone', '==', targetPhone));
+                const snap = await getDocs(qP);
+                for (const d of snap.docs) {
+                  await updateDoc(d.ref, unlockPayload);
+                }
+              }
+            });
+
+            const reqRef = doc(db, 'app_lock_requests', targetUid);
+            await setDoc(reqRef, { status: 'approved', approvedAt: new Date().toISOString() }, { merge: true }).catch(() => {});
+          } else if (targetPhone) {
+            const qP = query(collection(db, 'users'), where('phone', '==', targetPhone));
+            const snap = await getDocs(qP);
+            for (const d of snap.docs) {
+              await updateDoc(d.ref, unlockPayload);
+            }
           }
+
+          if (targetPhone) {
+            const qReq = query(collection(db, 'app_lock_requests'), where('phone', '==', targetPhone));
+            const snapReq = await getDocs(qReq).catch(() => null);
+            if (snapReq) {
+              for (const d of snapReq.docs) {
+                await updateDoc(d.ref, { status: 'approved', approvedAt: new Date().toISOString() }).catch(() => {});
+              }
+            }
+          }
+
+          if (targetUid) {
+            await addDoc(collection(db, 'user_notifications'), {
+              userId: targetUid,
+              title: '🔓 অ্যাপ লক আনলক এপ্রুভ করা হয়েছে',
+              message: 'এডমিন কর্তৃক আপনার অ্যাপ লক সফলভাবে আনলক করা হয়েছে। আপনার নিজের সেট করা পিন অপরিবর্তিত রয়েছে (প্রয়োজনে ইমেইল ওটিপি দিয়ে নতুন পিন সেট করতে পারবেন)।',
+              createdAt: new Date().toISOString(),
+              read: false,
+              type: 'security'
+            }).catch(() => {});
+          }
+
+          requestAlert('সফল', `সদস্য ${targetUser.name || targetUser.phone || ''}-এর অ্যাপ লক সফলভাবে আনলক করা হয়েছে!`);
+        } catch (err: any) {
+          console.error("Error approving app lock reset:", err);
+          requestAlert('ত্রুটি', 'স্টেটাস আপডেট করতে সমস্যা হয়েছে: ' + err.message);
         }
-      }
-
-      if (targetUid) {
-        await addDoc(collection(db, 'user_notifications'), {
-          userId: targetUid,
-          title: '🔒 অ্যাপ লক আনলক এপ্রুভ করা হয়েছে',
-          message: 'এডমিন কর্তৃক আপনার অ্যাপ লক সফলভাবে আনলক করা হয়েছে এবং ডিফল্ট পিন ১২৩৪ সেট করা হয়েছে। এখন আপনি সরাসরি অ্যাপে প্রবেশ করতে পারবেন।',
-          createdAt: new Date().toISOString(),
-          read: false,
-          type: 'security'
-        }).catch(() => {});
-      }
-
-      requestAlert('সফল', `সদস্য ${targetUser.name || targetUser.phone || ''}-এর অ্যাপ লক সফলভাবে আনলক করা হয়েছে (ডিফল্ট পিন: ১২৩৪)!`);
-    } catch (err: any) {
-      console.error("Error approving app lock reset:", err);
-      requestAlert('ত্রুটি', 'স্টেটাস আপডেট করতে সমস্যা হয়েছে: ' + err.message);
-    }
+      },
+      { confirmLabel: '🔒 পিন দিয়ে আনলক করুন', requirePin: true }
+    );
   };
 
   const handleAdminInstantUnlockUser = async (targetUser: User) => {
     const targetUid = targetUser.uid || (targetUser as any).id || (targetUser as any).docId || (targetUser as any)._id;
     const targetPhone = targetUser.phone;
 
-    setUsers(prev => prev.map(u => {
-      const match = (targetUid && (u.uid === targetUid || u.id === targetUid || (u as any).docId === targetUid)) ||
-                    (targetPhone && u.phone === targetPhone);
-      if (match) {
-        return {
-          ...u,
-          isAppLocked: false,
-          appLockResetRequested: false,
-          forgotPinRequested: false,
-          pinResetRequested: false,
-          appLockResetStatus: 'approved',
-          appLockResetRequestedAt: null as any
-        };
-      }
-      return u;
-    }));
+    requestConfirm(
+      '🔓 তাৎক্ষণিক অ্যাপ লক আনলক',
+      `আপনি কি সদস্য ${targetUser.name || targetUser.phone || ''}-এর অ্যাকাউন্ট লক সরাসরি আনলক করে নোটিশ পাঠাতে চান?`,
+      async () => {
+        setUsers(prev => prev.map(u => {
+          const match = (targetUid && (u.uid === targetUid || u.id === targetUid || (u as any).docId === targetUid)) ||
+                        (targetPhone && u.phone === targetPhone);
+          if (match) {
+            return {
+              ...u,
+              isAppLocked: false,
+              appLockResetRequested: false,
+              forgotPinRequested: false,
+              pinResetRequested: false,
+              appLockResetStatus: 'approved',
+              appLockResetRequestedAt: null as any
+            };
+          }
+          return u;
+        }));
 
-    if (editingUser && ((targetUid && (editingUser.uid === targetUid || editingUser.id === targetUid)) || (targetPhone && editingUser.phone === targetPhone))) {
-      setEditIsAppLocked(false);
-      setEditingUser(prev => prev ? { ...prev, isAppLocked: false, appLockResetRequested: false, forgotPinRequested: false, pinResetRequested: false } : null);
-    }
+        if (editingUser && ((targetUid && (editingUser.uid === targetUid || editingUser.id === targetUid)) || (targetPhone && editingUser.phone === targetPhone))) {
+          setEditIsAppLocked(false);
+          setEditingUser(prev => prev ? { ...prev, isAppLocked: false, appLockResetRequested: false, forgotPinRequested: false, pinResetRequested: false } : null);
+        }
 
-    try {
-      if (targetUid) {
-        const userRef = doc(db, 'users', targetUid);
-        await updateDoc(userRef, {
-          isAppLocked: false,
-          appLockResetRequested: false,
-          forgotPinRequested: false,
-          pinResetRequested: false,
-          appLockResetStatus: 'approved',
-          appLockResetRequestedAt: null as any
-        }).catch(async () => {
+        try {
+          if (targetUid) {
+            const userRef = doc(db, 'users', targetUid);
+            await updateDoc(userRef, {
+              isAppLocked: false,
+              appLockResetRequested: false,
+              forgotPinRequested: false,
+              pinResetRequested: false,
+              appLockResetStatus: 'approved',
+              appLockResetRequestedAt: null as any
+            }).catch(async () => {
+              if (targetPhone) {
+                const qP = query(collection(db, 'users'), where('phone', '==', targetPhone));
+                const snap = await getDocs(qP);
+                for (const d of snap.docs) {
+                  await updateDoc(d.ref, {
+                    isAppLocked: false,
+                    appLockResetRequested: false,
+                    forgotPinRequested: false,
+                    pinResetRequested: false,
+                    appLockResetStatus: 'approved'
+                  });
+                }
+              }
+            });
+
+            const reqRef = doc(db, 'app_lock_requests', targetUid);
+            await setDoc(reqRef, { status: 'approved' }, { merge: true }).catch(() => {});
+          }
+
           if (targetPhone) {
-            const qP = query(collection(db, 'users'), where('phone', '==', targetPhone));
-            const snap = await getDocs(qP);
-            for (const d of snap.docs) {
-              await updateDoc(d.ref, {
-                isAppLocked: false,
-                appLockResetRequested: false,
-                forgotPinRequested: false,
-                pinResetRequested: false,
-                appLockResetStatus: 'approved'
-              });
+            const qReq = query(collection(db, 'app_lock_requests'), where('phone', '==', targetPhone));
+            const snapReq = await getDocs(qReq).catch(() => null);
+            if (snapReq) {
+              for (const d of snapReq.docs) {
+                await updateDoc(d.ref, { status: 'approved' }).catch(() => {});
+              }
             }
           }
-        });
 
-        const reqRef = doc(db, 'app_lock_requests', targetUid);
-        await setDoc(reqRef, { status: 'approved' }, { merge: true }).catch(() => {});
-      }
-
-      if (targetPhone) {
-        const qReq = query(collection(db, 'app_lock_requests'), where('phone', '==', targetPhone));
-        const snapReq = await getDocs(qReq).catch(() => null);
-        if (snapReq) {
-          for (const d of snapReq.docs) {
-            await updateDoc(d.ref, { status: 'approved' }).catch(() => {});
+          if (targetUid) {
+            await addDoc(collection(db, 'user_notifications'), {
+              userId: targetUid,
+              title: '🔓 এডমিন কর্তৃক অ্যাপ লক আনলক করা হয়েছে',
+              message: 'এডমিন আপনার অ্যাকাউন্টের গোপন সিকিউরিটি লক তাৎক্ষণিকভাবে খুলে দিয়েছেন। এখন আপনি সরাসরি অ্যাপে প্রবেশ করতে পারবেন।',
+              createdAt: new Date().toISOString(),
+              read: false,
+              type: 'security'
+            }).catch(() => {});
           }
+
+          requestAlert('সফল', `সদস্য ${targetUser.name || targetUser.phone || ''}-এর অ্যাপ লক সরাসরি আনলক করা হয়েছে!`);
+        } catch (err: any) {
+          console.error("Error instant unlocking user:", err);
+          requestAlert('ত্রুটি', 'আনলক করতে সমস্যা হয়েছে: ' + err.message);
         }
-      }
-
-      if (targetUid) {
-        await addDoc(collection(db, 'user_notifications'), {
-          userId: targetUid,
-          title: '🔓 এডমিন কর্তৃক অ্যাপ লক আনলক করা হয়েছে',
-          message: 'এডমিন আপনার অ্যাকাউন্টের গোপন সিকিউরিটি লক তাৎক্ষণিকভাবে খুলে দিয়েছেন। এখন আপনি সরাসরি অ্যাপে প্রবেশ করতে পারবেন।',
-          createdAt: new Date().toISOString(),
-          read: false,
-          type: 'security'
-        }).catch(() => {});
-      }
-
-      requestAlert('সফল', `সদস্য ${targetUser.name || targetUser.phone || ''}-এর অ্যাপ লক সরাসরি আনলক করা হয়েছে!`);
-    } catch (err: any) {
-      console.error("Error instant unlocking user:", err);
-      requestAlert('ত্রুটি', 'আনলক করতে সমস্যা হয়েছে: ' + err.message);
-    }
+      },
+      { confirmLabel: '🔒 পিন দিয়ে আনলক করুন', requirePin: true }
+    );
   };
 
   const handleRejectAppLockReset = async (targetUser: User) => {
     const targetUid = targetUser.uid || (targetUser as any).id || (targetUser as any).docId || (targetUser as any)._id;
     const targetPhone = targetUser.phone;
 
-    // 1. Optimistic UI update across all possible identifiers immediately
-    setUsers(prev => prev.map(u => {
-      const match = (targetUid && (u.uid === targetUid || u.id === targetUid || (u as any).docId === targetUid)) ||
-                    (targetPhone && u.phone === targetPhone);
-      if (match) {
-        return {
-          ...u,
-          appLockResetRequested: false,
-          forgotPinRequested: false,
-          pinResetRequested: false,
-          appLockResetStatus: 'rejected',
-          appLockResetRequestedAt: null as any
-        };
-      }
-      return u;
-    }));
+    requestConfirm(
+      '❌ অ্যাপ লক রিসেট বাতিল',
+      `আপনি কি সদস্য ${targetUser.name || targetUser.phone || ''}-এর অ্যাপ লক রিসেট আবেদন বাতিল করে নোটিশ পাঠাতে চান?`,
+      async () => {
+        setUsers(prev => prev.map(u => {
+          const match = (targetUid && (u.uid === targetUid || u.id === targetUid || (u as any).docId === targetUid)) ||
+                        (targetPhone && u.phone === targetPhone);
+          if (match) {
+            return {
+              ...u,
+              appLockResetRequested: false,
+              forgotPinRequested: false,
+              pinResetRequested: false,
+              appLockResetStatus: 'rejected',
+              appLockResetRequestedAt: null as any
+            };
+          }
+          return u;
+        }));
 
-    if (editingUser && ((targetUid && (editingUser.uid === targetUid || editingUser.id === targetUid)) || (targetPhone && editingUser.phone === targetPhone))) {
-      setEditingUser(prev => prev ? { ...prev, appLockResetRequested: false, forgotPinRequested: false, pinResetRequested: false, appLockResetStatus: 'rejected', appLockResetRequestedAt: null as any } : null);
-    }
+        if (editingUser && ((targetUid && (editingUser.uid === targetUid || editingUser.id === targetUid)) || (targetPhone && editingUser.phone === targetPhone))) {
+          setEditingUser(prev => prev ? { ...prev, appLockResetRequested: false, forgotPinRequested: false, pinResetRequested: false, appLockResetStatus: 'rejected', appLockResetRequestedAt: null as any } : null);
+        }
 
-    try {
-      if (targetUid) {
-        const userRef = doc(db, 'users', targetUid);
-        await updateDoc(userRef, {
-          appLockResetRequested: false,
-          forgotPinRequested: false,
-          pinResetRequested: false,
-          appLockResetStatus: 'rejected',
-          appLockResetRequestedAt: null as any,
-          appLockResetRejectedAt: new Date().toISOString()
-        }).catch(async (e) => {
-          if (targetPhone) {
+        try {
+          if (targetUid) {
+            const userRef = doc(db, 'users', targetUid);
+            await updateDoc(userRef, {
+              appLockResetRequested: false,
+              forgotPinRequested: false,
+              pinResetRequested: false,
+              appLockResetStatus: 'rejected',
+              appLockResetRequestedAt: null as any,
+              appLockResetRejectedAt: new Date().toISOString()
+            }).catch(async (e) => {
+              if (targetPhone) {
+                const qP = query(collection(db, 'users'), where('phone', '==', targetPhone));
+                const snap = await getDocs(qP);
+                for (const d of snap.docs) {
+                  await updateDoc(d.ref, {
+                    appLockResetRequested: false,
+                    forgotPinRequested: false,
+                    pinResetRequested: false,
+                    appLockResetStatus: 'rejected',
+                    appLockResetRequestedAt: null as any
+                  });
+                }
+              }
+            });
+
+            const reqRef = doc(db, 'app_lock_requests', targetUid);
+            await setDoc(reqRef, { status: 'rejected', rejectedAt: new Date().toISOString() }, { merge: true }).catch(() => {});
+          } else if (targetPhone) {
             const qP = query(collection(db, 'users'), where('phone', '==', targetPhone));
             const snap = await getDocs(qP);
             for (const d of snap.docs) {
@@ -5165,50 +5318,36 @@ export default function AdminPanel(props: AdminPanelProps) {
               });
             }
           }
-        });
 
-        const reqRef = doc(db, 'app_lock_requests', targetUid);
-        await setDoc(reqRef, { status: 'rejected', rejectedAt: new Date().toISOString() }, { merge: true }).catch(() => {});
-      } else if (targetPhone) {
-        const qP = query(collection(db, 'users'), where('phone', '==', targetPhone));
-        const snap = await getDocs(qP);
-        for (const d of snap.docs) {
-          await updateDoc(d.ref, {
-            appLockResetRequested: false,
-            forgotPinRequested: false,
-            pinResetRequested: false,
-            appLockResetStatus: 'rejected',
-            appLockResetRequestedAt: null as any
-          });
-        }
-      }
-
-      if (targetPhone) {
-        const qReq = query(collection(db, 'app_lock_requests'), where('phone', '==', targetPhone));
-        const snapReq = await getDocs(qReq).catch(() => null);
-        if (snapReq) {
-          for (const d of snapReq.docs) {
-            await updateDoc(d.ref, { status: 'rejected', rejectedAt: new Date().toISOString() }).catch(() => {});
+          if (targetPhone) {
+            const qReq = query(collection(db, 'app_lock_requests'), where('phone', '==', targetPhone));
+            const snapReq = await getDocs(qReq).catch(() => null);
+            if (snapReq) {
+              for (const d of snapReq.docs) {
+                await updateDoc(d.ref, { status: 'rejected', rejectedAt: new Date().toISOString() }).catch(() => {});
+              }
+            }
           }
+
+          if (targetUid) {
+            await addDoc(collection(db, 'user_notifications'), {
+              userId: targetUid,
+              title: '❌ অ্যাপ লক রিসেট বাতিল',
+              message: 'এডমিন কর্তৃক আপনার অ্যাপ লক রিসেট রিকোয়েস্ট বাতিল করা হয়েছে। প্রয়োজনে সঠিক পিন দিয়ে আনলক করুন বা হেল্পলাইনে যোগাযোগ করুন।',
+              createdAt: new Date().toISOString(),
+              read: false,
+              type: 'security'
+            }).catch(() => {});
+          }
+
+          requestAlert('সফল', `সদস্য ${targetUser.name || targetUser.phone || ''}-এর আনলক রিকোয়েস্ট সফলভাবে বাতিল করা হয়েছে।`);
+        } catch (err: any) {
+          console.error("Error rejecting app lock reset:", err);
+          requestAlert('ত্রুটি', 'স্টেটাস আপডেট করতে সমস্যা হয়েছে: ' + err.message);
         }
-      }
-
-      if (targetUid) {
-        await addDoc(collection(db, 'user_notifications'), {
-          userId: targetUid,
-          title: '❌ অ্যাপ লক রিসেট বাতিল',
-          message: 'এডমিন কর্তৃক আপনার অ্যাপ লক রিসেট রিকোয়েস্ট বাতিল করা হয়েছে। প্রয়োজনে সঠিক পিন দিয়ে আনলক করুন বা হেল্পলাইনে যোগাযোগ করুন।',
-          createdAt: new Date().toISOString(),
-          read: false,
-          type: 'security'
-        }).catch(() => {});
-      }
-
-      requestAlert('সফল', `সদস্য ${targetUser.name || targetUser.phone || ''}-এর আনলক রিকোয়েস্ট সফলভাবে বাতিল করা হয়েছে।`);
-    } catch (err: any) {
-      console.error("Error rejecting app lock reset:", err);
-      requestAlert('ত্রুটি', 'স্টেটাস আপডেট করতে সমস্যা হয়েছে: ' + err.message);
-    }
+      },
+      { isDanger: true, confirmLabel: '🔒 পিন দিয়ে বাতিল করুন', requirePin: true }
+    );
   };
 
   const handleApproveUserAccount = async (targetUser: User) => {
@@ -5218,62 +5357,66 @@ export default function AdminPanel(props: AdminPanelProps) {
       return;
     }
 
-    const mId = String(targetUser.memberId || autoGenerateMemberId() || ('BNB-' + Math.floor(100000 + Math.random() * 900000)));
+    requestConfirm(
+      '✅ সদস্য অ্যাকাউন্ট অনুমোদন',
+      `আপনি কি নিশ্চিতভাবে "${targetUser.name || targetUser.phone || 'সদস্য'}"-এর অ্যাকাউন্ট ভেরিফাই ও অনুমোদন করতে চান? (সদস্যের কাছে অটোমেটিক নোটিশ যাবে)`,
+      async () => {
+        const mId = String(targetUser.memberId || autoGenerateMemberId() || ('BNB-' + Math.floor(100000 + Math.random() * 900000)));
 
-    // Optimistically update memory state immediately (< 0.1s UI response)
-    setUsers(prev => prev.map((u, idx) => (u.uid === targetUid || u.id === targetUid) ? { 
-      ...u, 
-      approved: true, 
-      samityStatus: 'approved', 
-      status: 'active',
-      memberId: mId,
-      membershipApproved: true
-    } : u));
-    setLoading(true);
-    try {
-      const userRef = doc(db, 'users', targetUid);
-      const promises: Promise<any>[] = [];
-      
-      promises.push(updateDoc(userRef, { 
-        approved: true,
-        status: 'active',
-        samityStatus: 'approved',
-        membershipApproved: true,
-        memberId: mId
-      }));
+        setUsers(prev => prev.map((u, idx) => (u.uid === targetUid || u.id === targetUid) ? { 
+          ...u, 
+          approved: true, 
+          samityStatus: 'approved', 
+          status: 'active',
+          memberId: mId,
+          membershipApproved: true
+        } : u));
+        setLoading(true);
+        try {
+          const userRef = doc(db, 'users', targetUid);
+          const promises: Promise<any>[] = [];
+          
+          promises.push(updateDoc(userRef, { 
+            approved: true,
+            status: 'active',
+            samityStatus: 'approved',
+            membershipApproved: true,
+            memberId: mId
+          }));
 
-      // Also sync samity_applications doc so snapshot listener updates status instantly
-      promises.push(setDoc(doc(db, 'samity_applications', targetUid), {
-        status: 'approved',
-        samityStatus: 'approved',
-        approved: true,
-        memberId: mId
-      }, { merge: true }).catch(() => {}));
+          promises.push(setDoc(doc(db, 'samity_applications', targetUid), {
+            status: 'approved',
+            samityStatus: 'approved',
+            approved: true,
+            memberId: mId
+          }, { merge: true }).catch(() => {}));
 
-      // Send a welcoming user notification
-      const notifId = 'notif_' + Date.now() + '_' + Math.random().toString(36).substring(2, 9);
-      const notifRef = doc(db, 'user_notifications', notifId);
-      const newNotif: UserNotification = {
-        id: notifId,
-        userId: targetUid,
-        memberId: mId,
-        title: "🎉 অ্যাকাউন্ট ভেরিফিকেশন সফল হয়েছে!",
-        body: "অভিনন্দন! অ্যাডমিন আপনার অ্যাকাউন্টটি সফলভাবে ভেরিফাই করে অনুমোদন করেছেন। এখন আপনি অ্যাপের সকল সুবিধা ও সেবা উপভোগ করতে পারবেন।",
-        read: false,
-        createdAt: new Date().toISOString(),
-        isPersonal: true,
-        notifyType: 'info'
-      };
-      promises.push(setDoc(notifRef, newNotif));
+          const notifId = 'notif_' + Date.now() + '_' + Math.random().toString(36).substring(2, 9);
+          const notifRef = doc(db, 'user_notifications', notifId);
+          const newNotif: UserNotification = {
+            id: notifId,
+            userId: targetUid,
+            memberId: mId,
+            title: "🎉 অ্যাকাউন্ট ভেরিফিকেশন সফল হয়েছে!",
+            body: "অভিনন্দন! অ্যাডমিন আপনার অ্যাকাউন্টটি সফলভাবে ভেরিফাই করে অনুমোদন করেছেন। এখন আপনি অ্যাপের সকল সুবিধা ও সেবা উপভোগ করতে পারবেন।",
+            read: false,
+            createdAt: new Date().toISOString(),
+            isPersonal: true,
+            notifyType: 'info'
+          };
+          promises.push(setDoc(notifRef, newNotif));
 
-      await Promise.all(promises);
-      requestAlert('সফল সম্পন্ন', `"${targetUser.name}" এর অ্যাকাউন্টটি 1 সেকেন্ডে সফলভাবে অনুমোদিত হয়েছে! (মেম্বার আইডি: ${mId})`);
-    } catch (err: any) {
-      console.error(err);
-      requestAlert('ত্রুটি', `অ্যাকাউন্ট অনুমোদন করতে ব্যর্থ হয়েছে: ${err.message || err}`);
-    } finally {
-      setLoading(false);
-    }
+          await Promise.all(promises);
+          requestAlert('সফল সম্পন্ন', `"${targetUser.name}" এর অ্যাকাউন্টটি 1 সেকেন্ডে সফলভাবে অনুমোদিত হয়েছে! (মেম্বার আইডি: ${mId})`);
+        } catch (err: any) {
+          console.error(err);
+          requestAlert('ত্রুটি', `অ্যাকাউন্ট অনুমোদন করতে ব্যর্থ হয়েছে: ${err.message || err}`);
+        } finally {
+          setLoading(false);
+        }
+      },
+      { confirmLabel: '🔒 পিন দিয়ে অনুমোদন করুন', requirePin: true }
+    );
   };
 
   const handleRejectUserAccount = async (targetUser: User) => {
@@ -5309,29 +5452,41 @@ export default function AdminPanel(props: AdminPanelProps) {
         } finally {
           setLoading(false);
         }
-      }
+      },
+      { isDanger: true, confirmLabel: '🔒 পিন দিয়ে বাতিল করুন', requirePin: true }
     );
   };
 
   const handlePostNotice = async (e: React.FormEvent) => {
     e.preventDefault();
-    try {
-      const noticeId = `not-${Date.now()}`;
-      await addDoc(collection(db, 'notices'), {
-        id: noticeId,
-        title: noticeTitle,
-        content: noticeContent,
-        section: noticeSection,
-        createdAt: new Date().toISOString()
-      });
-      setNoticeTitle('');
-      setNoticeContent('');
-      setNoticeSuccess(true);
-      setTimeout(() => setNoticeSuccess(false), 3000);
-      fetchNotices();
-    } catch (err) {
-      console.error(err);
+    if (!noticeTitle.trim() || !noticeContent.trim()) {
+      requestAlert('তথ্য প্রয়োজন', 'দয়া করে নোটিশের শিরোনাম এবং বিস্তারিত বিবরণ লিখুন।');
+      return;
     }
+    requestConfirm(
+      '📢 নতুন বিজ্ঞপ্তি / নোটিশ প্রকাশ',
+      `আপনি কি "${noticeTitle.trim()}" শিরোনামে (${noticeSection}) বিজ্ঞপ্তিটি সদস্যদের জন্য প্রকাশ করতে চান?`,
+      async () => {
+        try {
+          const noticeId = `not-${Date.now()}`;
+          await addDoc(collection(db, 'notices'), {
+            id: noticeId,
+            title: noticeTitle,
+            content: noticeContent,
+            section: noticeSection,
+            createdAt: new Date().toISOString()
+          });
+          setNoticeTitle('');
+          setNoticeContent('');
+          setNoticeSuccess(true);
+          setTimeout(() => setNoticeSuccess(false), 3000);
+          fetchNotices();
+        } catch (err) {
+          console.error(err);
+        }
+      },
+      { confirmLabel: '🔒 পিন দিয়ে প্রকাশ করুন', requirePin: true }
+    );
   };
 
   const handleSendPersonalNotification = async (e: React.FormEvent) => {
@@ -5347,163 +5502,199 @@ export default function AdminPanel(props: AdminPanelProps) {
       return;
     }
 
-    try {
-      setLoading(true);
-      setPersonalNotifyError('');
-      setPersonalNotifySuccess(false);
-
-      const notifyId = `notif-${Date.now()}`;
-      
-      if (personalNotifyMemberId === 'all') {
-        // Broadcast to all users using live server balance inside transactions
-        if (personalNotifyActionType === 'bonus' && amt > 0) {
-          for (const u of users) {
-            const userRef = doc(db, 'users', u.uid);
-            await runTransaction(db, async (t) => {
-              const uSnap = await t.get(userRef);
-              if (!uSnap.exists()) return;
-              const currentB = getEffectiveBalance(uSnap.data());
-              const newBal = currentB + amt;
-              t.update(userRef, { balance: newBal, mainBalance: newBal });
-            });
-            await addDoc(collection(db, 'transactions'), {
-              id: `tx-bonus-${Date.now()}-${u.uid.slice(0, 4)}`,
-              userId: u.uid,
-              userMemberId: u.memberId || '',
-              userName: u.name,
-              userPhone: u.phone,
-              type: 'deposit',
-              amount: amt,
-              description: `🎁 বোনাস প্রদান: ${personalNotifyTitle}`,
-              date: new Date().toISOString(),
-              status: 'approved'
-            });
-          }
-        } else if (personalNotifyActionType === 'fine' && amt > 0) {
-          for (const u of users) {
-            const userRef = doc(db, 'users', u.uid);
-            await runTransaction(db, async (t) => {
-              const uSnap = await t.get(userRef);
-              if (!uSnap.exists()) return;
-              const currentB = getEffectiveBalance(uSnap.data());
-              const newBal = Math.max(0, currentB - amt);
-              t.update(userRef, { balance: newBal, mainBalance: newBal });
-            });
-            await addDoc(collection(db, 'transactions'), {
-              id: `tx-fine-${Date.now()}-${u.uid.slice(0, 4)}`,
-              userId: u.uid,
-              userMemberId: u.memberId || '',
-              userName: u.name,
-              userPhone: u.phone,
-              type: 'withdraw',
-              amount: amt,
-              description: `⚠️ জরিমানা কর্তন: ${personalNotifyTitle}`,
-              date: new Date().toISOString(),
-              status: 'approved'
-            });
-          }
-        }
-
-        await addDoc(collection(db, 'user_notifications'), {
-          id: notifyId,
-          userId: 'all',
-          memberId: 'all',
-          title: personalNotifyTitle,
-          body: personalNotifyBody,
-          read: false,
-          isPersonal: true,
-          type: personalNotifyActionType,
-          category: personalNotifyActionType === 'bonus' ? 'bonus' : personalNotifyActionType === 'fine' ? 'fine' : 'notice',
-          notifyType: personalNotifyActionType === 'bonus' ? 'credit' : personalNotifyActionType === 'fine' ? 'debit' : 'info',
-          amount: (personalNotifyActionType === 'bonus' || personalNotifyActionType === 'fine') ? amt : undefined,
-          createdAt: new Date().toISOString()
-        });
-
-      } else {
-        // Targeted single member
-        if (!personalNotifyMemberId) {
-          setPersonalNotifyError('দয়া করে মেম্বার আইডি সিলেক্ট করুন!');
-          setLoading(false);
-          return;
-        }
-        const targetUser = users.find(u => u.uid === personalNotifyMemberId || u.memberId === personalNotifyMemberId);
-        if (!targetUser) {
-          setPersonalNotifyError('নির্বাচিত মেম্বার খুঁজে পাওয়া যায়নি!');
-          setLoading(false);
-          return;
-        }
-
-        if (personalNotifyActionType === 'bonus' && amt > 0) {
-          const userRef = doc(db, 'users', targetUser.uid);
-          await runTransaction(db, async (t) => {
-            const uSnap = await t.get(userRef);
-            if (!uSnap.exists()) return;
-            const currentTargetB = getEffectiveBalance(uSnap.data());
-            const newBal = currentTargetB + amt;
-            t.update(userRef, { balance: newBal, mainBalance: newBal });
-          });
-          await addDoc(collection(db, 'transactions'), {
-            id: `tx-bonus-${Date.now()}`,
-            userId: targetUser.uid,
-            userMemberId: targetUser.memberId || '',
-            userName: targetUser.name,
-            userPhone: targetUser.phone,
-            type: 'deposit',
-            amount: amt,
-            description: `🎁 বোনাস প্রদান: ${personalNotifyTitle}`,
-            date: new Date().toISOString(),
-            status: 'approved'
-          });
-        } else if (personalNotifyActionType === 'fine' && amt > 0) {
-          const userRef = doc(db, 'users', targetUser.uid);
-          await runTransaction(db, async (t) => {
-            const uSnap = await t.get(userRef);
-            if (!uSnap.exists()) return;
-            const currentTargetB = getEffectiveBalance(uSnap.data());
-            const newBal = Math.max(0, currentTargetB - amt);
-            t.update(userRef, { balance: newBal, mainBalance: newBal });
-          });
-          await addDoc(collection(db, 'transactions'), {
-            id: `tx-fine-${Date.now()}`,
-            userId: targetUser.uid,
-            userMemberId: targetUser.memberId || '',
-            userName: targetUser.name,
-            userPhone: targetUser.phone,
-            type: 'withdraw',
-            amount: amt,
-            description: `⚠️ জরিমানা কর্তন: ${personalNotifyTitle}`,
-            date: new Date().toISOString(),
-            status: 'approved'
-          });
-        }
-
-        await addDoc(collection(db, 'user_notifications'), {
-          id: notifyId,
-          userId: targetUser.uid,
-          memberId: targetUser.memberId || '',
-          title: personalNotifyTitle,
-          body: personalNotifyBody,
-          read: false,
-          isPersonal: true,
-          type: personalNotifyActionType,
-          category: personalNotifyActionType === 'bonus' ? 'bonus' : personalNotifyActionType === 'fine' ? 'fine' : 'notice',
-          notifyType: personalNotifyActionType === 'bonus' ? 'credit' : personalNotifyActionType === 'fine' ? 'debit' : 'info',
-          amount: (personalNotifyActionType === 'bonus' || personalNotifyActionType === 'fine') ? amt : undefined,
-          createdAt: new Date().toISOString()
-        });
+    if (personalNotifyMemberId !== 'all' && personalNotifyMemberId !== 'samity_members') {
+      if (!personalNotifyMemberId) {
+        setPersonalNotifyError('দয়া করে মেম্বার আইডি সিলেক্ট করুন!');
+        return;
       }
-
-      setPersonalNotifySuccess(true);
-      setPersonalNotifyTitle('');
-      setPersonalNotifyBody('');
-      setPersonalNotifyAmount('');
-      setPersonalNotifyMemberId('');
-      fetchAdminNotifications();
-    } catch (err: any) {
-      setPersonalNotifyError('ত্রুটি: ' + err.message);
-    } finally {
-      setLoading(false);
+      const matchedTarget = users.find(u => u.uid === personalNotifyMemberId || u.memberId === personalNotifyMemberId);
+      if (!matchedTarget) {
+        setPersonalNotifyError('নির্বাচিত মেম্বার খুঁজে পাওয়া যায়নি!');
+        return;
+      }
     }
+
+    const recipientLabel =
+      personalNotifyMemberId === 'all'
+        ? 'সকল সদস্য'
+        : personalNotifyMemberId === 'samity_members'
+        ? 'সকল সমবায় সদস্য'
+        : (users.find(u => u.uid === personalNotifyMemberId || u.memberId === personalNotifyMemberId)?.name || personalNotifyMemberId);
+
+    const pTitle =
+      personalNotifyActionType === 'bonus'
+        ? '🎁 ব্যক্তিগত বোনাস ও নোটিশ পাঠান'
+        : personalNotifyActionType === 'fine'
+        ? '⚠️ জরিমানা কর্তন ও নোটিশ পাঠান'
+        : '📩 ব্যক্তিগত নোটিশ পাঠান';
+    const pBody =
+      personalNotifyActionType === 'bonus'
+        ? `${recipientLabel}-এর ওয়ালেটে ৳${amt} টাকা বোনাস দিয়ে "${personalNotifyTitle}" নোটিশটি পাঠাতে চান?`
+        : personalNotifyActionType === 'fine'
+        ? `${recipientLabel}-এর ওয়ালেট থেকে ৳${amt} টাকা কর্তন করে "${personalNotifyTitle}" নোটিশটি পাঠাতে চান?`
+        : `${recipientLabel}-এর কাছে "${personalNotifyTitle}" শিরোনামের নোটিশটি পাঠাতে চান?`;
+
+    requestConfirm(
+      pTitle,
+      pBody,
+      async () => {
+        try {
+          setLoading(true);
+          setPersonalNotifyError('');
+          setPersonalNotifySuccess(false);
+
+          const notifyId = `notif-${Date.now()}`;
+          
+          if (personalNotifyMemberId === 'all' || personalNotifyMemberId === 'samity_members') {
+            const targetUsersList = personalNotifyMemberId === 'samity_members'
+              ? users.filter(u => u.isSamityMember || u.samityStatus === 'approved' || (Number((u as any).samitySavings || 0) > 0))
+              : users;
+
+            if (personalNotifyActionType === 'bonus' && amt > 0) {
+              for (const u of targetUsersList) {
+                const userRef = doc(db, 'users', u.uid);
+                await runTransaction(db, async (t) => {
+                  const uSnap = await t.get(userRef);
+                  if (!uSnap.exists()) return;
+                  const currentB = getEffectiveBalance(uSnap.data());
+                  const newBal = currentB + amt;
+                  t.update(userRef, { balance: newBal, mainBalance: newBal });
+                });
+                await addDoc(collection(db, 'transactions'), {
+                  id: `tx-bonus-${Date.now()}-${u.uid.slice(0, 4)}`,
+                  userId: u.uid,
+                  userMemberId: u.memberId || '',
+                  userName: u.name,
+                  userPhone: u.phone,
+                  type: 'deposit',
+                  amount: amt,
+                  description: `🎁 বোনাস প্রদান: ${personalNotifyTitle}`,
+                  date: new Date().toISOString(),
+                  status: 'approved'
+                });
+              }
+            } else if (personalNotifyActionType === 'fine' && amt > 0) {
+              for (const u of targetUsersList) {
+                const userRef = doc(db, 'users', u.uid);
+                await runTransaction(db, async (t) => {
+                  const uSnap = await t.get(userRef);
+                  if (!uSnap.exists()) return;
+                  const currentB = getEffectiveBalance(uSnap.data());
+                  const newBal = Math.max(0, currentB - amt);
+                  t.update(userRef, { balance: newBal, mainBalance: newBal });
+                });
+                await addDoc(collection(db, 'transactions'), {
+                  id: `tx-fine-${Date.now()}-${u.uid.slice(0, 4)}`,
+                  userId: u.uid,
+                  userMemberId: u.memberId || '',
+                  userName: u.name,
+                  userPhone: u.phone,
+                  type: 'withdraw',
+                  amount: amt,
+                  description: `⚠️ জরিমানা কর্তন: ${personalNotifyTitle}`,
+                  date: new Date().toISOString(),
+                  status: 'approved'
+                });
+              }
+            }
+
+            await addDoc(collection(db, 'user_notifications'), {
+              id: notifyId,
+              userId: personalNotifyMemberId,
+              memberId: personalNotifyMemberId,
+              title: personalNotifyTitle,
+              body: personalNotifyBody,
+              read: false,
+              isPersonal: true,
+              type: personalNotifyActionType,
+              category: personalNotifyActionType === 'bonus' ? 'bonus' : personalNotifyActionType === 'fine' ? 'fine' : 'notice',
+              notifyType: personalNotifyActionType === 'bonus' ? 'credit' : personalNotifyActionType === 'fine' ? 'debit' : 'info',
+              amount: (personalNotifyActionType === 'bonus' || personalNotifyActionType === 'fine') ? amt : undefined,
+              createdAt: new Date().toISOString()
+            });
+
+          } else {
+            const targetUser = users.find(u => u.uid === personalNotifyMemberId || u.memberId === personalNotifyMemberId);
+            if (!targetUser) {
+              setPersonalNotifyError('নির্বাচিত মেম্বার খুঁজে পাওয়া যায়নি!');
+              setLoading(false);
+              return;
+            }
+
+            if (personalNotifyActionType === 'bonus' && amt > 0) {
+              const userRef = doc(db, 'users', targetUser.uid);
+              await runTransaction(db, async (t) => {
+                const uSnap = await t.get(userRef);
+                if (!uSnap.exists()) return;
+                const currentTargetB = getEffectiveBalance(uSnap.data());
+                const newBal = currentTargetB + amt;
+                t.update(userRef, { balance: newBal, mainBalance: newBal });
+              });
+              await addDoc(collection(db, 'transactions'), {
+                id: `tx-bonus-${Date.now()}`,
+                userId: targetUser.uid,
+                userMemberId: targetUser.memberId || '',
+                userName: targetUser.name,
+                userPhone: targetUser.phone,
+                type: 'deposit',
+                amount: amt,
+                description: `🎁 বোনাস প্রদান: ${personalNotifyTitle}`,
+                date: new Date().toISOString(),
+                status: 'approved'
+              });
+            } else if (personalNotifyActionType === 'fine' && amt > 0) {
+              const userRef = doc(db, 'users', targetUser.uid);
+              await runTransaction(db, async (t) => {
+                const uSnap = await t.get(userRef);
+                if (!uSnap.exists()) return;
+                const currentTargetB = getEffectiveBalance(uSnap.data());
+                const newBal = Math.max(0, currentTargetB - amt);
+                t.update(userRef, { balance: newBal, mainBalance: newBal });
+              });
+              await addDoc(collection(db, 'transactions'), {
+                id: `tx-fine-${Date.now()}`,
+                userId: targetUser.uid,
+                userMemberId: targetUser.memberId || '',
+                userName: targetUser.name,
+                userPhone: targetUser.phone,
+                type: 'withdraw',
+                amount: amt,
+                description: `⚠️ জরিমানা কর্তন: ${personalNotifyTitle}`,
+                date: new Date().toISOString(),
+                status: 'approved'
+              });
+            }
+
+            await addDoc(collection(db, 'user_notifications'), {
+              id: notifyId,
+              userId: targetUser.uid,
+              memberId: targetUser.memberId || '',
+              title: personalNotifyTitle,
+              body: personalNotifyBody,
+              read: false,
+              isPersonal: true,
+              type: personalNotifyActionType,
+              category: personalNotifyActionType === 'bonus' ? 'bonus' : personalNotifyActionType === 'fine' ? 'fine' : 'notice',
+              notifyType: personalNotifyActionType === 'bonus' ? 'credit' : personalNotifyActionType === 'fine' ? 'debit' : 'info',
+              amount: (personalNotifyActionType === 'bonus' || personalNotifyActionType === 'fine') ? amt : undefined,
+              createdAt: new Date().toISOString()
+            });
+          }
+
+          setPersonalNotifySuccess(true);
+          setPersonalNotifyTitle('');
+          setPersonalNotifyBody('');
+          setPersonalNotifyAmount('');
+          setPersonalNotifyMemberId('');
+          fetchAdminNotifications();
+        } catch (err: any) {
+          setPersonalNotifyError('ত্রুটি: ' + err.message);
+        } finally {
+          setLoading(false);
+        }
+      },
+      { isDanger: personalNotifyActionType === 'fine', confirmLabel: '🔒 পিন দিয়ে পাঠান', requirePin: true }
+    );
   };
 
   const handleQuickUpdateConfig = async (fieldsToUpdate: Partial<AppConfig>) => {
@@ -5526,21 +5717,21 @@ export default function AdminPanel(props: AdminPanelProps) {
       setLoading(true);
       const updatedConfig: AppConfig = {
         ...appConfig,
-        mfsBkashNumber: cfgMfsBkashNumber,
+        mfsBkashNumber: cfgMfsBkashNumber.trim(),
         mfsBkashActive: cfgMfsBkashActive,
-        mfsNagadNumber: cfgMfsNagadNumber,
+        mfsNagadNumber: cfgMfsNagadNumber.trim(),
         mfsNagadActive: cfgMfsNagadActive,
-        mfsRocketNumber: cfgMfsRocketNumber,
+        mfsRocketNumber: cfgMfsRocketNumber.trim(),
         mfsRocketActive: cfgMfsRocketActive,
-        mfsUpayNumber: cfgMfsUpayNumber,
+        mfsUpayNumber: cfgMfsUpayNumber.trim(),
         mfsUpayActive: cfgMfsUpayActive
       };
       await saveAppConfig(updatedConfig);
       onChangeConfig(updatedConfig);
-      alert('মোবাইল ব্যাংকিং (MFS) গেটওয়েসমূহ সফলভাবে সেভ হয়েছে!');
+      requestAlert('সফল সম্পন্ন ✅', 'মোবাইল ব্যাংকিং (MFS) গেটওয়েসমূহ সফলভাবে সেভ হয়েছে!');
     } catch (err: any) {
       console.error(err);
-      alert('MFS গেটওয়ে আপডেট করতে সমস্যা হয়েছে: ' + err.message);
+      requestAlert('ত্রুটি', 'MFS গেটওয়ে আপডেট করতে সমস্যা হয়েছে: ' + (err?.message || 'Error'));
     } finally {
       setLoading(false);
     }
@@ -5561,10 +5752,10 @@ export default function AdminPanel(props: AdminPanelProps) {
       };
 
       await handleQuickUpdateConfig(updatedConfig);
-      alert('ব্যাংক ট্রানজেকশন রুলস ও চার্জ সেটিংস সফলভাবে আপডেট ও সেভ হয়েছে!');
+      requestAlert('সফল সম্পন্ন ✅', 'ব্যাংক ট্রানজেকশন রুলস ও চার্জ সেটিংস সফলভাবে আপডেট ও সেভ হয়েছে!');
     } catch (err: any) {
       console.error("Error saving bank rules:", err);
-      alert('সেটিংস সেভ করতে সমস্যা হয়েছে: ' + (err.message || 'Error'));
+      requestAlert('ত্রুটি', 'সেটিংস সেভ করতে সমস্যা হয়েছে: ' + (err?.message || 'Error'));
     } finally {
       setLoading(false);
     }
@@ -5573,7 +5764,7 @@ export default function AdminPanel(props: AdminPanelProps) {
   const handleSaveRemitRate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!remitCountryName || !remitRateBDT) {
-      alert("দেশের নাম এবং রেট দেওয়া আবশ্যক।");
+      requestAlert('তথ্য অসম্পূর্ণ', "দেশের নাম এবং রেট দেওয়া আবশ্যক।");
       return;
     }
     setRemitSaving(true);
@@ -5609,7 +5800,7 @@ export default function AdminPanel(props: AdminPanelProps) {
         order: Number(remitOrder) || (remitRates.length + 1)
       };
       await setDoc(doc(db, 'remittance_rates', id), data, { merge: true });
-      alert(editingRemitId ? "রেমিট্যান্স ও এড মানি রেট সফলভাবে আপডেট করা হয়েছে!" : "নতুন দেশের রেমিট্যান্স ও এড মানি রেট যুক্ত করা হয়েছে!");
+      requestAlert('সফল সম্পন্ন ✅', editingRemitId ? "রেমিট্যান্স ও এড মানি রেট সফলভাবে আপডেট করা হয়েছে!" : "নতুন দেশের রেমিট্যান্স ও এড মানি রেট যুক্ত করা হয়েছে!");
       // Reset form
       setRemitCountryName('');
       setRemitCountryFlag('');
@@ -5620,7 +5811,7 @@ export default function AdminPanel(props: AdminPanelProps) {
       setRemitOrder('');
       setEditingRemitId(null);
     } catch (err: any) {
-      alert("ত্রুটি: " + err.message);
+      requestAlert('ত্রুটি', "ত্রুটি: " + (err?.message || 'Error'));
     } finally {
       setRemitSaving(false);
     }
@@ -5638,60 +5829,54 @@ export default function AdminPanel(props: AdminPanelProps) {
   };
 
   const handleDeleteRemitRate = async (id: string) => {
-    if (!window.confirm("আপনি কি নিশ্চিতভাবে এই দেশটির রেমিট্যান্স তথ্য মুছে ফেলতে চান?")) return;
-    try {
-      await deleteDoc(doc(db, 'remittance_rates', id));
-      alert("সফলভাবে মুছে ফেলা হয়েছে!");
-    } catch (err: any) {
-      alert("ত্রুটি: " + err.message);
-    }
+    requestConfirm(
+      'রেমিট্যান্স রেট মুছে ফেলুন',
+      'আপনি কি নিশ্চিতভাবে এই দেশটির রেমিট্যান্স তথ্য মুছে ফেলতে চান?',
+      async () => {
+        try {
+          await deleteDoc(doc(db, 'remittance_rates', id));
+          requestAlert('সফল সম্পন্ন ✅', "সফলভাবে মুছে ফেলা হয়েছে!");
+        } catch (err: any) {
+          requestAlert('ত্রুটি', "ত্রুটি: " + (err?.message || 'Error'));
+        }
+      }
+    );
   };
 
   const handleInitDefaultBanks = async () => {
-    try {
-      setLoading(true);
-      const defaultBanks = [
-        // Bangladeshi Local Banks
-        { id: 'DBBL (ডাচ-বাংলা ব্যাংক)', name: 'Dutch-Bangla Bank PLC. (DBBL)', acronym: 'DB', branch: 'হেমায়েতপুর শাখা', routingNum: '090261545', holder: 'MD SUJON MIA', accNum: '2441580395850', visaNum: '4840 6100 1036 9801', active: true, bgClass: 'bg-blue-50 hover:bg-blue-100 border-blue-150', textClass: 'text-blue-700', logoBgClass: 'bg-blue-100', isInternational: false },
-        { id: 'Islami Bank (ইসলামী ব্যাংক)', name: 'Islami Bank Bangladesh PLC', acronym: 'IB', branch: 'Feni Branch', routingNum: '125300522', holder: 'MD SAIFUL ISLAM', accNum: '20501226700344217', visaNum: '', active: true, bgClass: 'bg-teal-50 hover:bg-teal-100 border-teal-150', textClass: 'text-teal-700', logoBgClass: 'bg-teal-100', isInternational: false },
-        { id: 'Sonali (সোনালী ব্যাংক)', name: 'Sonali Bank PLC', acronym: 'SB', branch: 'লোকাল অফিস শাখা', routingNum: '200261484', holder: 'MD SUJON MIA', accNum: '01029384756', visaNum: '', active: true, bgClass: 'bg-emerald-50 hover:bg-emerald-100 border-emerald-150', textClass: 'text-emerald-700', logoBgClass: 'bg-emerald-100', isInternational: false },
-        { id: 'Brac Bank (ব্র্যাক ব্যাংক)', name: 'Brac Bank PLC', acronym: 'BB', branch: 'গুলশান শাখা', routingNum: '060261453', holder: 'MD SUJON MIA', accNum: '1501203495867001', visaNum: '', active: true, bgClass: 'bg-indigo-50 hover:bg-indigo-100 border-indigo-150', textClass: 'text-indigo-700', logoBgClass: 'bg-indigo-100', isInternational: false },
-        { id: 'City Bank (সিটি ব্যাংক)', name: 'The City Bank PLC', acronym: 'CB', branch: 'গুলশান করপোরেট', routingNum: '225261453', holder: 'MD SUJON MIA', accNum: '11029384756', visaNum: '', active: true, bgClass: 'bg-sky-50 hover:bg-sky-100 border-sky-150', textClass: 'text-sky-700', logoBgClass: 'bg-sky-100', isInternational: false },
-        { id: 'Jamuna Bank (যমুনা ব্যাংক)', name: 'Jamuna Bank PLC', acronym: 'JB', branch: 'দিলকুশা শাখা', routingNum: '115261352', holder: 'MD SUJON MIA', accNum: '00239485721', visaNum: '', active: true, bgClass: 'bg-purple-50 hover:bg-purple-100 border-purple-150', textClass: 'text-purple-700', logoBgClass: 'bg-purple-100', isInternational: false },
-        { id: 'Pubali Bank (পূবালী ব্যাংক)', name: 'Pubali Bank PLC', acronym: 'PB', branch: 'মতিঝিল শাখা', routingNum: '185261254', holder: 'MD SUJON MIA', accNum: '01923847561', visaNum: '', active: true, bgClass: 'bg-amber-50 hover:bg-amber-100 border-amber-150', textClass: 'text-amber-700', logoBgClass: 'bg-amber-100', isInternational: false },
-        { id: 'Mutual Trust Bank (মিউচুয়াল ট্রাস্ট)', name: 'Mutual Trust Bank PLC', acronym: 'MT', branch: 'তেজগাঁও শাখা', routingNum: '165261221', holder: 'MD SUJON MIA', accNum: '00349586721', visaNum: '', active: true, bgClass: 'bg-pink-50 hover:bg-pink-100 border-pink-150', textClass: 'text-pink-700', logoBgClass: 'bg-pink-100', isInternational: false },
-        { id: 'Southeast Bank (সাউথইস্ট ব্যাংক)', name: 'Southeast Bank PLC', acronym: 'SE', branch: 'বনানী শাখা', routingNum: '245261152', holder: 'MD SUJON MIA', accNum: '00129384752', visaNum: '', active: true, bgClass: 'bg-cyan-50 hover:bg-cyan-100 border-cyan-150', textClass: 'text-cyan-700', logoBgClass: 'bg-cyan-100', isInternational: false },
-        { id: 'Rupali Bank (রূপালী ব্যাংক)', name: 'Rupali Bank PLC', acronym: 'RB', branch: 'রমনী শাখা', routingNum: '215261054', holder: 'MD SUJON MIA', accNum: '01549586721', visaNum: '', active: true, bgClass: 'bg-orange-50 hover:bg-orange-100 border-orange-150', textClass: 'text-orange-700', logoBgClass: 'bg-orange-100', isInternational: false },
-        { id: 'Janata Bank (জনতা ব্যাংক)', name: 'Janata Bank PLC', acronym: 'JN', branch: 'ঢাকা বিশ্ববিদ্যালয় শাখা', routingNum: '135260124', holder: 'MD SUJON MIA', accNum: '01129384756', visaNum: '', active: true, bgClass: 'bg-rose-50 hover:bg-rose-100 border-rose-150', textClass: 'text-rose-700', logoBgClass: 'bg-rose-100', isInternational: false },
-
-        // Foreign & International Remittance Gateway Banks
-        { id: 'SNB (সৌদি ব্যাংক)', name: 'SAUDI NATIONAL BANK (SNB ALAHLI)', acronym: 'SNB', branch: 'Riyadh Main Branch', routingNum: 'NCBKSA21', holder: 'BUSINESS NETWORK BANGLADESH', accNum: '640000010006087881869', iban: 'SA50 8000 0640 6080 1788 1869', visaNum: '', active: true, bgClass: 'bg-indigo-50 hover:bg-indigo-100 border-indigo-200', textClass: 'text-indigo-800', logoBgClass: 'bg-indigo-200', isInternational: true },
-        { id: 'ENBD (দুবাই ব্যাংক)', name: 'EMIRATES NBD BANK (DUBAI)', acronym: 'ENBD', branch: 'Deira Branch, Dubai', routingNum: 'EBILAE2X', holder: 'BUSINESS NETWORK BANGLADESH', accNum: '120220000987456321458', iban: 'AE12 0220 0009 8745 6321 458', visaNum: '', active: true, bgClass: 'bg-indigo-50 hover:bg-indigo-100 border-indigo-200', textClass: 'text-indigo-800', logoBgClass: 'bg-indigo-200', isInternational: true },
-        { id: 'Western Union (ওয়েস্টার্ন ইউনিয়ন)', name: 'Western Union Remittance Gateway', acronym: 'WU', branch: 'Global Direct Wire', routingNum: 'SWIFT-WU-GLOBAL', holder: 'BNB OVERSEAS REMITTANCE', accNum: 'WU-8801965911728', iban: 'WU-8801965911728', visaNum: '', active: true, bgClass: 'bg-amber-50 hover:bg-amber-100 border-amber-200', textClass: 'text-amber-800', logoBgClass: 'bg-amber-200', isInternational: true }
-      ];
-      const updatedConfig = {
-        ...appConfig,
-        paymentBanks: defaultBanks
-      };
-      await saveAppConfig(updatedConfig);
-      onChangeConfig(updatedConfig);
-      alert('ডিফল্ট ব্যাংক পেমেন্ট মেথডগুলো সফলভাবে লোড করা হয়েছে!');
-    } catch (err: any) {
-      console.error(err);
-      alert('ডিফল্ট ব্যাংক সেটিংস লোড করতে সমস্যা হয়েছে: ' + err.message);
-    } finally {
-      setLoading(false);
-    }
+    requestConfirm(
+      'ডিফল্ট ব্যাংক লোড করুন',
+      'আপনি কি ডিফল্ট ব্যাংক অ্যাকাউন্টগুলো (DBBL, Bank Asia, Cellfin, SNB, ENBD) লোড করতে চান?',
+      async () => {
+        try {
+          setLoading(true);
+          const defaultBanks = DEFAULT_REAL_PAYMENT_BANKS.map(b => ({ ...b }));
+          const updatedConfig: AppConfig = {
+            ...appConfig,
+            paymentBanks: defaultBanks,
+            paymentBanksCustomized: true
+          };
+          await saveAppConfig(updatedConfig);
+          onChangeConfig(updatedConfig);
+          requestAlert('সফল সম্পন্ন ✅', 'ব্যাংক পেমেন্ট মেথডগুলো সফলভাবে লোড করা হয়েছে!');
+        } catch (err: any) {
+          console.error(err);
+          requestAlert('ত্রুটি', 'ডিফল্ট ব্যাংক সেটিংস লোড করতে সমস্যা হয়েছে: ' + (err?.message || 'Error'));
+        } finally {
+          setLoading(false);
+        }
+      }
+    );
   };
 
   const handleInitDefaultIntlBanks = async () => {
     try {
       setLoading(true);
       const defaultIntl = [
-        { id: 'SNB (সৌদি ব্যাংক)', name: 'SAUDI NATIONAL BANK (SNB ALAHLI)', acronym: 'SNB', branch: 'Riyadh Main Branch', routingNum: 'NCBKSA21', holder: 'BUSINESS NETWORK BANGLADESH', accNum: '640000010006087881869', iban: 'SA50 8000 0640 6080 1788 1869', visaNum: '', active: true, bgClass: 'bg-indigo-50 hover:bg-indigo-100 border-indigo-200', textClass: 'text-indigo-800', logoBgClass: 'bg-indigo-200', isInternational: true },
-        { id: 'ENBD (দুবাই ব্যাংক)', name: 'EMIRATES NBD BANK (DUBAI)', acronym: 'ENBD', branch: 'Deira Branch, Dubai', routingNum: 'EBILAE2X', holder: 'BUSINESS NETWORK BANGLADESH', accNum: '120220000987456321458', iban: 'AE12 0220 0009 8745 6321 458', visaNum: '', active: true, bgClass: 'bg-indigo-50 hover:bg-indigo-100 border-indigo-200', textClass: 'text-indigo-800', logoBgClass: 'bg-indigo-200', isInternational: true }
+        { id: 'SNB (সৌদি ব্যাংক)', name: 'SAUDI NATIONAL BANK (SNB ALAHLI)', acronym: 'SNB', branch: 'Riyadh Main Branch', routingNum: 'NCBKSA21', holder: 'BUSINESS NETWORK BANGLADESH', accNum: '640000010006087881869', iban: 'SA50 8000 0640 6080 1788 1869', visaNum: '', active: true, bgClass: 'bg-indigo-50 hover:bg-indigo-100 border-indigo-200', textClass: 'text-indigo-800', logoBgClass: 'bg-indigo-200', isInternational: true, isMobileBank: false },
+        { id: 'ENBD (দুবাই ব্যাংক)', name: 'EMIRATES NBD BANK (DUBAI)', acronym: 'ENBD', branch: 'Deira Branch, Dubai', routingNum: 'EBILAE2X', holder: 'BUSINESS NETWORK BANGLADESH', accNum: '120220000987456321458', iban: 'AE12 0220 0009 8745 6321 458', visaNum: '', active: true, bgClass: 'bg-indigo-50 hover:bg-indigo-100 border-indigo-200', textClass: 'text-indigo-800', logoBgClass: 'bg-indigo-200', isInternational: true, isMobileBank: false }
       ];
-      const currentBanks = appConfig.paymentBanks ? [...appConfig.paymentBanks] : [];
+      const currentBanks = Array.isArray(appConfig.paymentBanks) ? [...appConfig.paymentBanks] : [];
       const nonIntl = currentBanks.filter(b => !b.isInternational);
       const existingIntl = currentBanks.filter(b => b.isInternational === true);
       
@@ -5702,16 +5887,17 @@ export default function AdminPanel(props: AdminPanelProps) {
         }
       });
 
-      const updatedConfig = {
+      const updatedConfig: AppConfig = {
         ...appConfig,
-        paymentBanks: [...nonIntl, ...newIntlList]
+        paymentBanks: [...nonIntl, ...newIntlList],
+        paymentBanksCustomized: true
       };
       await saveAppConfig(updatedConfig);
       onChangeConfig(updatedConfig);
-      alert('সৌদি ন্যাশনাল ব্যাংক ও দুবাই ব্যাংকসহ প্রবাসী ব্যাংকসমূহ এডমিন প্যানেলে লোড হয়েছে!');
+      requestAlert('সফল সম্পন্ন ✅', 'সৌদি ন্যাশনাল ব্যাংক ও দুবাই ব্যাংক এডমিন প্যানেলে লোড হয়েছে!');
     } catch (err: any) {
       console.error(err);
-      alert('প্রবাসী ব্যাংক সেটিংস লোড করতে সমস্যা হয়েছে: ' + err.message);
+      requestAlert('ত্রুটি', 'প্রবাসী ব্যাংক সেটিংস লোড করতে সমস্যা হয়েছে: ' + (err?.message || 'Error'));
     } finally {
       setLoading(false);
     }
@@ -5724,41 +5910,42 @@ export default function AdminPanel(props: AdminPanelProps) {
     const cleanAcc = ebAccNum.trim();
 
     if (!cleanName) {
-      alert('দয়া করে ব্যাংকিং মেথড বা ওয়ালেটের নাম লিখুন!');
+      requestAlert('তথ্য দিন', 'দয়া করে ব্যাংক বা মোবাইল ওয়ালেটের নাম লিখুন!');
       return;
     }
     if (!cleanHolder) {
-      alert('দয়া করে হিসাবধারীর নাম (Holder Name) লিখুন!');
+      requestAlert('তথ্য দিন', 'দয়া করে হিসাবধারীর নাম (Account Holder Name) লিখুন!');
       return;
     }
     if (!cleanAcc) {
-      alert('দয়া করে অ্যাকাউন্ট বা মোবাইল ওয়ালেট নম্বর লিখুন!');
+      requestAlert('তথ্য দিন', 'দয়া করে অ্যাকাউন্ট বা মোবাইল ওয়ালেট নম্বর লিখুন!');
       return;
     }
 
     try {
       setLoading(true);
-      const currentBanks = appConfig.paymentBanks ? [...appConfig.paymentBanks] : [];
-      const isMob = ebAccountType === 'mobile_bank' || ebIsMobileBank;
-      const isIntl = ebAccountType === 'foreign_bank' || (ebAccountType !== 'mobile_bank' && ebIsInternational);
+      const currentBanks = Array.isArray(appConfig.paymentBanks) ? [...appConfig.paymentBanks] : [];
+      const isMob = ebAccountType === 'mobile_bank';
+      const isIntl = ebAccountType === 'foreign_bank';
+      const fallbackAcronym = cleanName.replace(/[^A-Za-z0-9]/g, '').slice(0, 4).toUpperCase() || (isMob ? 'MFS' : isIntl ? 'INTL' : 'BK');
 
       const newBankObj: any = {
-        id: editingBank ? editingBank.id : `${cleanName}-${Date.now()}`,
+        id: editingBank?.id || `bank_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         name: cleanName,
-        acronym: ebAcronym.trim() || (isMob ? 'MFS' : isIntl ? 'INTL' : 'BD'),
-        branch: ebBranch.trim() || (isMob ? 'মোবাইল ওয়ালেট' : isIntl ? 'প্রবাসী ওয়ালেট' : 'প্রধান শাখা / অনলাইন'),
+        acronym: ebAcronym.trim() || fallbackAcronym,
+        branch: ebBranch.trim(),
         routingNum: ebRoutingNum.trim(),
         holder: cleanHolder,
         accNum: cleanAcc,
-        iban: ebIban.trim() || cleanAcc,
-        visaNum: ebVisaNum.trim(),
+        iban: isIntl ? ebIban.trim() : '',
+        visaNum: (!isMob && !isIntl) ? ebVisaNum.trim() : '',
         active: ebActive,
         bgClass: ebBgClass,
         textClass: ebTextClass,
         logoBgClass: ebLogoBgClass,
         isInternational: isIntl,
         isMobileBank: isMob,
-        qrCodeUrl: ebQrCodeUrl
+        qrCodeUrl: ebQrCodeUrl || ''
       };
 
       if (isIntl) {
@@ -5773,21 +5960,27 @@ export default function AdminPanel(props: AdminPanelProps) {
 
       let updatedBanks;
       if (editingBank) {
-        updatedBanks = currentBanks.map(b => b.id === editingBank.id ? newBankObj : b);
+        const matchIdx = currentBanks.findIndex(b => b.id === editingBank.id);
+        if (matchIdx >= 0) {
+          updatedBanks = currentBanks.map((b, i) => (i === matchIdx ? newBankObj : b));
+        } else {
+          updatedBanks = [...currentBanks, newBankObj];
+        }
       } else {
         updatedBanks = [...currentBanks, newBankObj];
       }
 
-      const updatedConfig = {
+      const updatedConfig: AppConfig = {
         ...appConfig,
-        paymentBanks: updatedBanks
+        paymentBanks: updatedBanks,
+        paymentBanksCustomized: true
       };
       await saveAppConfig(updatedConfig);
       onChangeConfig(updatedConfig);
 
-      alert(editingBank ? 'পেমেন্ট মেথড তথ্য সফলভাবে আপডেট হয়েছে!' : 'নতুন ব্যাংক/পেমেন্ট মেথড অ্যাকাউন্ট যুক্ত করা হয়েছে!');
+      const wasEditing = Boolean(editingBank);
 
-      // Reset form fields
+      // Reset form fields & close modal
       setEditingBank(null);
       setShowAddBank(false);
       setEbName('');
@@ -5807,9 +6000,16 @@ export default function AdminPanel(props: AdminPanelProps) {
       setEbIsMobileBank(false);
       setEbIsInternational(false);
       setEbAccountType('local_bank');
+
+      requestAlert(
+        'সফলভাবে সংরক্ষিত হয়েছে ✅',
+        wasEditing
+          ? `"${cleanName}" অ্যাকাউন্টের তথ্য সফলভাবে আপডেট হয়েছে এবং সদস্যদের অ্যাপে সিঙ্ক হয়েছে।`
+          : `নতুন "${cleanName}" অ্যাকাউন্ট সফলভাবে যোগ করা হয়েছে এবং সদস্যদের অ্যাপে সিঙ্ক হয়েছে।`
+      );
     } catch (err: any) {
       console.error(err);
-      alert('ব্যাংক অ্যাকাউন্ট তথ্য সেভ করতে সমস্যা হয়েছে: ' + err.message);
+      requestAlert('ত্রুটি', 'ব্যাংক অ্যাকাউন্ট তথ্য সেভ করতে সমস্যা হয়েছে: ' + (err?.message || 'Error'));
     } finally {
       setLoading(false);
     }
@@ -5896,24 +6096,105 @@ export default function AdminPanel(props: AdminPanelProps) {
     }
   };
 
-  const handleDeleteBank = async (id: string) => {
-    if (!window.confirm('আপনি কি নিশ্চিত যে এই ব্যাংক অ্যাকাউন্ট পেমেন্ট মেথডটি সম্পূর্ণ মুছে ফেলতে চান?')) return;
+  const handleDeleteBank = (id: string, bankName?: string) => {
+    const label = bankName ? `"${bankName}"` : 'এই ব্যাংক অ্যাকাউন্টটি';
+    requestConfirm(
+      'অ্যাকাউন্ট মুছে ফেলুন',
+      `আপনি কি নিশ্চিত যে ${label} সম্পূর্ণ মুছে ফেলতে চান? মুছে ফেললে এটি আর সদস্যদের অ্যাপে দেখাবে না।`,
+      async () => {
+        const prevConfig = appConfig;
+        const currentBanks = Array.isArray(appConfig.paymentBanks) ? [...appConfig.paymentBanks] : [];
+        const updatedBanks = currentBanks.filter(b => b.id !== id);
+        const updatedConfig: AppConfig = {
+          ...appConfig,
+          paymentBanks: updatedBanks,
+          paymentBanksCustomized: true
+        };
+        // Optimistic high-speed UI update
+        onChangeConfig(updatedConfig);
+        if (editingBank && editingBank.id === id) {
+          setEditingBank(null);
+          setShowAddBank(false);
+        }
+        try {
+          await saveAppConfig(updatedConfig);
+        } catch (err: any) {
+          console.error(err);
+          onChangeConfig(prevConfig);
+          requestAlert('ত্রুটি', 'মুছে ফেলতে সমস্যা হয়েছে: ' + (err?.message || 'Error'));
+        }
+      },
+      undefined,
+      { isDanger: true, confirmLabel: 'হ্যাঁ, মুছে ফেলুন' }
+    );
+  };
+
+  const handleToggleBankActive = async (id: string) => {
+    const prevConfig = appConfig;
+    const currentBanks = Array.isArray(appConfig.paymentBanks) ? [...appConfig.paymentBanks] : [];
+    const updatedBanks = currentBanks.map(item =>
+      item.id === id ? { ...item, active: item.active === false } : item
+    );
+    const updatedConfig: AppConfig = {
+      ...appConfig,
+      paymentBanks: updatedBanks,
+      paymentBanksCustomized: true
+    };
+    // High-speed instant optimistic toggle
+    onChangeConfig(updatedConfig);
     try {
-      setLoading(true);
-      const currentBanks = appConfig.paymentBanks ? [...appConfig.paymentBanks] : [];
-      const updatedBanks = currentBanks.filter(b => b.id !== id);
-      const updatedConfig = {
-        ...appConfig,
-        paymentBanks: updatedBanks
-      };
       await saveAppConfig(updatedConfig);
-      onChangeConfig(updatedConfig);
-      alert('ব্যাংক মেথডটি সফলভাবে মুছে ফেলা হয়েছে!');
     } catch (err: any) {
       console.error(err);
-      alert('মুছে ফেলতে সমস্যা হয়েছে: ' + err.message);
-    } finally {
-      setLoading(false);
+      onChangeConfig(prevConfig);
+      requestAlert('ত্রুটি', 'স্ট্যাটাস পরিবর্তন করতে সমস্যা হয়েছে: ' + (err?.message || 'Error'));
+    }
+  };
+
+  const handleMoveBank = async (
+    id: string,
+    direction: 'up' | 'down',
+    category: 'mobile_bank' | 'local_bank' | 'foreign_bank'
+  ) => {
+    const prevConfig = appConfig;
+    const currentBanks = Array.isArray(appConfig.paymentBanks) ? [...appConfig.paymentBanks] : [];
+    const matchesCategory = (b: any) => {
+      if (category === 'mobile_bank') return b.isMobileBank === true;
+      if (category === 'foreign_bank') return b.isInternational === true;
+      return !b.isInternational && !b.isMobileBank;
+    };
+
+    const categoryIndices: number[] = [];
+    currentBanks.forEach((b, idx) => {
+      if (matchesCategory(b)) categoryIndices.push(idx);
+    });
+
+    const posInCategory = categoryIndices.findIndex((globalIdx) => currentBanks[globalIdx].id === id);
+    if (posInCategory === -1) return;
+
+    const targetPos = direction === 'up' ? posInCategory - 1 : posInCategory + 1;
+    if (targetPos < 0 || targetPos >= categoryIndices.length) return;
+
+    const idxA = categoryIndices[posInCategory];
+    const idxB = categoryIndices[targetPos];
+    const reordered = [...currentBanks];
+    const temp = reordered[idxA];
+    reordered[idxA] = reordered[idxB];
+    reordered[idxB] = temp;
+
+    const updatedConfig: AppConfig = {
+      ...appConfig,
+      paymentBanks: reordered,
+      paymentBanksCustomized: true
+    };
+    // High-speed instant optimistic reorder
+    onChangeConfig(updatedConfig);
+    try {
+      await saveAppConfig(updatedConfig);
+    } catch (err: any) {
+      console.error(err);
+      onChangeConfig(prevConfig);
+      requestAlert('ত্রুটি', 'ব্যাংকের ক্রম পরিবর্তন করতে সমস্যা হয়েছে: ' + (err?.message || 'Error'));
     }
   };
 
@@ -6689,7 +6970,25 @@ export default function AdminPanel(props: AdminPanelProps) {
       uList.forEach(u => {
         const uid = u.uid || (u as any).id;
         if (!uid) return;
-        usersMap.set(uid, { ...u, uid });
+        const isLegacyDuplicateAdmin =
+          uid === 'admin_master' ||
+          u.phone === '+8801111222233' ||
+          u.normalizedPhone === '+8801111222233' ||
+          u.name === 'Bangladesh BNB Administrator' ||
+          (u as any).isArchivedDuplicate === true ||
+          (u as any).status === 'archived_duplicate';
+        if (isLegacyDuplicateAdmin) return;
+
+        const isOfficial = isOfficialAdminEmail(u.email) && !u.isAdminBanned;
+        const normalizedUser: User = isOfficial
+          ? { ...u, uid, role: 'admin', memberId: 'MAIN_ADMIN' }
+          : {
+              ...u,
+              uid,
+              role: u.role === 'agent' ? 'agent' : (u.role === 'sub_admin' ? 'sub_admin' : 'user'),
+              ...(u.memberId === 'MAIN_ADMIN' ? { memberId: 'BNB00000000' } : {})
+            };
+        usersMap.set(uid, normalizedUser);
 
         const rawDigits = cleanPhoneDigits(u.phone);
         if (rawDigits) {
@@ -6761,7 +7060,7 @@ export default function AdminPanel(props: AdminPanelProps) {
             name: app.name || 'সদস্য আবেদনকারী',
             phone: app.phone || '',
             memberId: app.memberId || '',
-            pin: app.pin || '1234',
+            pin: app.pin || '',
             role: 'user',
             balance: app.balance || 0,
             lockedBalance: app.lockedBalance || 0,
@@ -6792,23 +7091,20 @@ export default function AdminPanel(props: AdminPanelProps) {
       });
 
       const sortedUsers = Array.from(usersMap.values()).sort((a, b) => {
-        const isOwnerA = a.uid === 'usr_1790067417377_2an4i' || a.email === 'free122055@gmail.com' || a.phone === '+8801665402586';
-        const isOwnerB = b.uid === 'usr_1790067417377_2an4i' || b.email === 'free122055@gmail.com' || b.phone === '+8801665402586';
-        if (isOwnerA) return -1;
-        if (isOwnerB) return 1;
-
-        const isAdminA = a.uid === 'admin_master' || a.role === 'admin' || a.memberId === 'MAIN_ADMIN';
-        const isAdminB = b.uid === 'admin_master' || b.role === 'admin' || b.memberId === 'MAIN_ADMIN';
-        if (isAdminA && !isAdminB) return 1;
-        if (!isAdminA && isAdminB) return -1;
+        const isAdminA = isOfficialAdminEmail(a.email);
+        const isAdminB = isOfficialAdminEmail(b.email);
+        if (isAdminA && !isAdminB) return -1;
+        if (!isAdminA && isAdminB) return 1;
 
         const numA = parseInt((a.memberId || '').replace(/\D/g, ''), 10) || 99999999;
         const numB = parseInt((b.memberId || '').replace(/\D/g, ''), 10) || 99999999;
         if (numA !== numB) return numA - numB;
 
-        const timeA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
-        const timeB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
-        return timeA - timeB;
+        const timeA = getUserCreationTimestampMs(a, a.uid);
+        const timeB = getUserCreationTimestampMs(b, b.uid);
+        if (timeA !== timeB) return timeA - timeB;
+
+        return String(a.uid || '').localeCompare(String(b.uid || ''));
       });
 
       setUsers(sortedUsers);
@@ -7951,29 +8247,34 @@ export default function AdminPanel(props: AdminPanelProps) {
   // Helper method to automatically calculate a unique Member ID based on sequential serials
   const autoGenerateMemberId = () => {
     let maxSerial = 0;
-    const totalCount = Array.isArray(users) ? users.length : 0;
+    let regularCount = 0;
     if (Array.isArray(users)) {
       users.forEach((u) => {
+        if (isOfficialAdminEmail(u.email) || u.uid === 'admin_master' || u.memberId === 'MAIN_ADMIN') return;
+        regularCount += 1;
         if (u.memberId && u.memberId.startsWith('BNB')) {
-          const serialPart = u.memberId.replace('BNB', '');
+          const serialPart = u.memberId.replace(/\D/g, '');
           const serialNum = parseInt(serialPart, 10);
-          if (!isNaN(serialNum) && serialNum > maxSerial) {
+          if (!isNaN(serialNum) && serialNum > maxSerial && serialNum < 100000) {
             maxSerial = serialNum;
           }
         }
       });
     }
-    const nextSerial = Math.max(maxSerial, totalCount) + 1;
+    const nextSerial = Math.max(maxSerial, regularCount) + 1;
     const nextId = `BNB${String(nextSerial).padStart(8, '0')}`;
     setNewMemberId(nextId);
     return nextId;
   };
 
-  // Re-sequence all existing member IDs to start cleanly from 1..N (BNB00000001, BNB00000002...)
+  // Re-sequence all existing member IDs strictly in account creation order (oldest = 1, next = 2, 3... N)
   const handleResequenceAllMemberIds = async () => {
+    const regularCountEstimate = users.filter(
+      u => !(isOfficialAdminEmail(u.email) || u.uid === 'admin_master' || u.memberId === 'MAIN_ADMIN')
+    ).length;
     requestConfirm(
       '🔢 সদস্য সিরিয়াল 1 থেকে ঠিক ও সাজিয়ে দিন',
-      `আপনি কি বর্তমান সকল ${users.length} জন সদস্যের সিরিয়াল আইডি 1 থেকে পরপর (BNB00000001, BNB00000002... BNB${String(users.length).padStart(8, '0')}) নতুন করে সাজাতে চান?\n\nএটি সম্পন্ন হলে সমস্ত সদস্যের সিরিয়াল আইডি 1 থেকে 1,00,000 পর্যন্ত সঠিকভাবে বিন্যস্ত থাকবে এবং এলোমেলো নম্বরগুলো সংশোধন হয়ে যাবে।`,
+      `আপনি কি সকল ${regularCountEstimate} জন সদস্যের সিরিয়াল আইডি অ্যাকাউন্ট খোলার সময় অনুযায়ী ১ থেকে পরপর (যে আগে অ্যাকাউন্ট করেছে সে BNB00000001, এরপর BNB00000002, BNB00000003... BNB${String(regularCountEstimate).padStart(8, '0')}) নতুন করে সাজাতে চান?\n\nএটি সম্পন্ন হলে কোনো ডুপ্লিকেট বা এলোমেলো আইডি থাকবে না এবং নতুন সদস্যরা পরের সিরিয়াল থেকে স্বয়ংক্রিয়ভাবে আইডি পাবে।`,
       async () => {
         setIsResequencing(true);
         try {
@@ -7981,15 +8282,17 @@ export default function AdminPanel(props: AdminPanelProps) {
           const allUserDocs: { id: string; data: User }[] = [];
           
           snap.forEach(d => {
-            allUserDocs.push({ id: d.id, data: d.data() as User });
+            const data = d.data() as User;
+            if ((data as any)?.isArchivedDuplicate || (data as any)?.status === 'archived_duplicate' || d.id === 'admin_master') return;
+            allUserDocs.push({ id: d.id, data });
           });
 
-          // Separate main admins (who do NOT have a serial number) from regular members
+          // Separate single Official Admin Gmail from regular members
           const regularMembers: { id: string; data: User }[] = [];
           const adminMembers: { id: string; data: User }[] = [];
 
           allUserDocs.forEach(u => {
-            const isMainAdmin = u.id === 'admin_master' || u.data.phone === '+8801111222233' || u.data.memberId === 'MAIN_ADMIN';
+            const isMainAdmin = isOfficialAdminEmail(u.data.email);
             if (isMainAdmin) {
               adminMembers.push(u);
             } else {
@@ -7997,69 +8300,85 @@ export default function AdminPanel(props: AdminPanelProps) {
             }
           });
 
-          // Sort regular members: Owner account (Rajibul Islam) is ALWAYS #1 at index 0!
+          // Sort strictly by earliest account creation time ascending (oldest member = #1, next = #2, #3...)
           regularMembers.sort((a, b) => {
-            const isOwnerA = a.id === 'usr_1790067417377_2an4i' || a.data.email === 'free122055@gmail.com' || a.data.phone === '+8801665402586';
-            const isOwnerB = b.id === 'usr_1790067417377_2an4i' || b.data.email === 'free122055@gmail.com' || b.data.phone === '+8801665402586';
-            if (isOwnerA) return -1;
-            if (isOwnerB) return 1;
+            const timeA = getUserCreationTimestampMs(a.data, a.id);
+            const timeB = getUserCreationTimestampMs(b.data, b.id);
+            if (timeA !== timeB) {
+              return timeA - timeB;
+            }
 
-            const numA = parseInt((a.data.memberId || '').replace(/\D/g, ''), 10) || 99999999;
-            const numB = parseInt((b.data.memberId || '').replace(/\D/g, ''), 10) || 99999999;
+            // Tie-breaker if two accounts have identical/missing timestamps: valid existing serial ascending
+            const rawNumA = parseInt((a.data.memberId || '').replace(/\D/g, ''), 10);
+            const rawNumB = parseInt((b.data.memberId || '').replace(/\D/g, ''), 10);
+            const numA = !isNaN(rawNumA) && rawNumA > 0 && rawNumA < 100000 ? rawNumA : 99999999;
+            const numB = !isNaN(rawNumB) && rawNumB > 0 && rawNumB < 100000 ? rawNumB : 99999999;
             if (numA !== numB) {
               return numA - numB;
             }
 
-            const timeA = a.data.createdAt ? new Date(a.data.createdAt).getTime() : 0;
-            const timeB = b.data.createdAt ? new Date(b.data.createdAt).getTime() : 0;
-            if (timeA && timeB && timeA !== timeB) {
-              return timeA - timeB;
-            }
-
-            return (a.data.phone || a.id).localeCompare(b.data.phone || b.id);
+            return (a.id || '').localeCompare(b.id || '');
           });
 
-          const updatePromises: Promise<void>[] = [];
-          const updatedUserMap: Record<string, string> = {};
+          const updatedUserMap: Record<string, { memberId: string; serialNumber?: number }> = {};
+          const ops: (() => Promise<void>)[] = [];
 
           // Set Main Admins to 'MAIN_ADMIN'
           adminMembers.forEach(uObj => {
-            updatedUserMap[uObj.id] = 'MAIN_ADMIN';
-            updatePromises.push(
-              updateDoc(doc(db, 'users', uObj.id), {
-                memberId: 'MAIN_ADMIN'
-              }).catch(err => console.error(`Error updating main admin memberId for ${uObj.id}:`, err))
-            );
+            updatedUserMap[uObj.id] = { memberId: 'MAIN_ADMIN' };
+            if (uObj.data.memberId !== 'MAIN_ADMIN') {
+              ops.push(() =>
+                updateDoc(doc(db, 'users', uObj.id), {
+                  memberId: 'MAIN_ADMIN'
+                }).catch(err => console.error(`Error updating main admin memberId for ${uObj.id}:`, err))
+              );
+            }
           });
 
-          // Assign serial numbers strictly 1..N for regular members
+          // Assign unique sequential serial numbers strictly 1..N in creation order
           regularMembers.forEach((uObj, idx) => {
             const serialNum = idx + 1;
             const newMemberId = `BNB${String(serialNum).padStart(8, '0')}`;
-            updatedUserMap[uObj.id] = newMemberId;
+            updatedUserMap[uObj.id] = { memberId: newMemberId, serialNumber: serialNum };
 
-            updatePromises.push(
-              updateDoc(doc(db, 'users', uObj.id), {
-                memberId: newMemberId
-              }).catch(err => console.error(`Error updating memberId for ${uObj.id}:`, err))
-            );
+            if (uObj.data.memberId !== newMemberId || (uObj.data as any).serialNumber !== serialNum) {
+              ops.push(() =>
+                updateDoc(doc(db, 'users', uObj.id), {
+                  memberId: newMemberId,
+                  serialNumber: serialNum
+                }).catch(err => console.error(`Error updating memberId for ${uObj.id}:`, err))
+              );
+            }
           });
 
-          await Promise.all(updatePromises);
+          // Execute updates in clean chunks of 25 to avoid overwhelming Firestore write streams
+          for (let i = 0; i < ops.length; i += 25) {
+            await Promise.all(ops.slice(i, i + 25).map(fn => fn()));
+          }
 
-          // Sync atomic member_counter document in app_config
-          await setDoc(doc(db, 'app_config', 'member_counter'), {
+          // Sync BOTH atomic member_counter documents so new registrations continue from N+1
+          const counterPayload = {
             lastSerial: regularMembers.length,
+            lastAssignedId: `BNB${String(regularMembers.length).padStart(8, '0')}`,
             updatedAt: new Date().toISOString()
-          }, { merge: true }).catch(() => {});
+          };
+          await Promise.all([
+            setDoc(doc(db, 'app_config', 'member_counter'), counterPayload, { merge: true }).catch(() => {}),
+            setDoc(doc(db, 'system_settings', 'member_counter'), counterPayload, { merge: true }).catch(() => {})
+          ]);
 
-          // Update local state
-          setUsers(prev => prev.map(u => ({
-            ...u,
-            memberId: updatedUserMap[u.uid] || u.memberId
-          })));
+          // Update local state immediately
+          setUsers(prev => prev.map(u => {
+            const mapped = updatedUserMap[u.uid];
+            if (!mapped) return u;
+            return {
+              ...u,
+              memberId: mapped.memberId,
+              ...(mapped.serialNumber !== undefined ? { serialNumber: mapped.serialNumber } : {})
+            };
+          }));
 
-          const successMsg = `🎉 সফলভাবে ${regularMembers.length} জন সাধারণ সদস্যের সিরিয়াল নম্বর 1 থেকে পরপর পুনরায় সাজানো হয়েছে!\nপ্রারম্ভিক আইডি: BNB00000001\nশেষের আইডি: BNB${String(regularMembers.length).padStart(8, '0')}\n(মেইন এডমিন একাউন্টে কোনো সিরিয়াল নম্বর রাখা হয়নি)`;
+          const successMsg = `🎉 সফলভাবে ${regularMembers.length} জন সদস্যের সিরিয়াল নম্বর অ্যাকাউন্ট খোলার ক্রমানুসারে 1 থেকে পরপর সাজানো হয়েছে!\nপ্রথম আইডি: BNB00000001\nসর্বশেষ আইডি: BNB${String(regularMembers.length).padStart(8, '0')}\nএখন থেকে নতুন সদস্যরা BNB${String(regularMembers.length + 1).padStart(8, '0')} থেকে ধারাবাহিকভাবে আইডি পাবে।`;
           requestAlert('সিরিয়াল আইডি সংশোধন সম্পন্ন', successMsg);
         } catch (err: any) {
           console.error("Resequence error:", err);
@@ -8281,66 +8600,95 @@ export default function AdminPanel(props: AdminPanelProps) {
         return;
       }
 
-      const userDocId = 'user_' + (normP || cleanNewDigits || Date.now().toString());
-      const finalMemberId = newMemberId.trim() || await getNextSequentialMemberId();
+      const cleanNewMemberPin = convertBengaliToEnglishDigits(newMemberPin.trim()).replace(/\D/g, '').slice(0, 4);
+      if (cleanNewMemberPin.length !== 4) {
+        setRegError('অনুগ্রহ করে সদস্যের জন্য ৪ ডিজিটের একটি সঠিক পিন লিখুন।');
+        setLoading(false);
+        return;
+      }
 
-      const cleanNewMemberPin = convertBengaliToEnglishDigits(newMemberPin.trim() || '1234').replace(/\D/g, '').slice(0, 4) || '1234';
-      const newMemberPinHash = await hashPinClientAsync(cleanNewMemberPin);
+      setLoading(false);
+      requestConfirm(
+        '👤 নতুন সদস্য নিবন্ধন নিশ্চিতকরণ',
+        `আপনি কি "${newMemberName.trim()}" (${newMemberPhone.trim()}, আইডি: ${newMemberId.trim()}) কে নতুন সদস্য হিসেবে নিবন্ধন করতে চান?`,
+        async () => {
+          setLoading(true);
+          try {
+            const userDocId = 'user_' + Date.now() + '_' + (normP || cleanNewDigits || Math.random().toString(36).slice(2, 6));
+            const finalMemberId = newMemberId.trim() || await getNextSequentialMemberId();
+            const parsedSerial = parseInt(finalMemberId.replace(/\D/g, ''), 10);
+            const newMemberPinHash = await hashPinClientAsync(cleanNewMemberPin);
+            const nowIso = new Date().toISOString();
 
-      const newUser: any = {
-        uid: userDocId,
-        name: newMemberName.trim(),
-        phone: newMemberPhone.trim(),
-        normalizedPhone: normP,
-        memberId: finalMemberId,
-        pin: cleanNewMemberPin,
-        pinHash: newMemberPinHash,
-        pinSet: true,
-        role: newRole,
-        balance: Number(newMainsBal) || 0,
-        telecomBalance: Number(newTelBal) || 0,
-        superShopBalance: Number(newShopBal) || 0,
-        savings: Number(newSavings) || 0,
-        dueLoan: Number(newDueLoan) || 0,
-        lockedBalance: 0,
-        pendingBalance: 0,
-        memberGroup: newMemberGroup,
-        status: 'active',
-        approved: true,
-        createdAt: new Date().toISOString()
-      };
+            const newUser: any = {
+              uid: userDocId,
+              name: newMemberName.trim(),
+              phone: newMemberPhone.trim(),
+              normalizedPhone: normP,
+              memberId: finalMemberId,
+              ...(Number.isFinite(parsedSerial) && parsedSerial > 0 && parsedSerial < 100000 ? { serialNumber: parsedSerial } : {}),
+              pin: cleanNewMemberPin,
+              appLockCode: cleanNewMemberPin,
+              pinHash: newMemberPinHash,
+              pinSet: true,
+              pinUpdatedAt: nowIso,
+              role: newRole,
+              balance: Number(newMainsBal) || 0,
+              telecomBalance: Number(newTelBal) || 0,
+              superShopBalance: Number(newShopBal) || 0,
+              savings: Number(newSavings) || 0,
+              dueLoan: Number(newDueLoan) || 0,
+              lockedBalance: 0,
+              pendingBalance: 0,
+              memberGroup: newMemberGroup,
+              status: 'active',
+              approved: true,
+              createdAt: nowIso
+            };
 
-      await setDoc(doc(db, 'users', userDocId), newUser, { merge: true });
-      
-      // Post an audit transaction log as record
-      await addDoc(collection(db, 'transactions'), {
-        id: `tx-reg-${Date.now()}`,
-        userId: userDocId,
-        userName: newUser.name,
-        memberId: newUser.memberId,
-        type: 'deposit',
-        typeLabel: 'ম্যানুয়াল রেজিষ্ট্রেশন',
-        amount: Number(newMainsBal) || 0,
-        status: 'success',
-        createdAt: new Date().toISOString(),
-        paymentMethod: 'Office Set',
-        description: `এডমিন কর্তৃক নতুন সদস্যের ম্যানুয়াল ডিরেক্টরি নিবন্ধন সম্পন্ন। প্রারম্ভিক শেয়ার সঞ্চয়ঃ ৳${newUser.savings}, প্রারম্ভিক ঋণঃ ৳${newUser.dueLoan}।`
-      });
+            await setDoc(doc(db, 'users', userDocId), newUser, { merge: true });
+            if (Number.isFinite(parsedSerial) && parsedSerial > 0 && parsedSerial < 100000) {
+              const cPayload = { lastSerial: parsedSerial, lastAssignedId: finalMemberId, updatedAt: nowIso };
+              setDoc(doc(db, 'app_config', 'member_counter'), cPayload, { merge: true }).catch(() => {});
+              setDoc(doc(db, 'system_settings', 'member_counter'), cPayload, { merge: true }).catch(() => {});
+            }
+            
+            await addDoc(collection(db, 'transactions'), {
+              id: `tx-reg-${Date.now()}`,
+              userId: userDocId,
+              userName: newUser.name,
+              memberId: newUser.memberId,
+              type: 'deposit',
+              typeLabel: 'ম্যানুয়াল রেজিষ্ট্রেশন',
+              amount: Number(newMainsBal) || 0,
+              status: 'success',
+              createdAt: new Date().toISOString(),
+              paymentMethod: 'Office Set',
+              description: `এডমিন কর্তৃক নতুন সদস্যের ম্যানুয়াল ডিরেক্টরি নিবন্ধন সম্পন্ন। প্রারম্ভিক শেয়ার সঞ্চয়ঃ ৳${newUser.savings}, প্রারম্ভিক ঋণঃ ৳${newUser.dueLoan}।`
+            });
 
-      // Clear Form Fields
-      setNewMemberName('');
-      setNewMemberPhone('');
-      setNewMemberPin('');
-      setNewMemberId('');
-      setNewMainsBal('0');
-      setNewSavings('0');
-      setNewDueLoan('0');
+            setNewMemberName('');
+            setNewMemberPhone('');
+            setNewMemberPin('');
+            setNewMemberId('');
+            setNewMainsBal('0');
+            setNewSavings('0');
+            setNewDueLoan('0');
 
-      setRegSuccess(`অপূর্ব! নতুন সমবায় সদস্য (আইডি: ${newUser.memberId}) সফলভাবে সিস্টেমে নিবন্ধিত হয়েছে।`);
+            setRegSuccess(`অপূর্ব! নতুন সমবায় সদস্য (আইডি: ${newUser.memberId}) সফলভাবে সিস্টেমে নিবন্ধিত হয়েছে।`);
+          } catch (err: any) {
+            console.error(err);
+            setRegError('সদস্য নিবন্ধন করার সময় সমস্যা হয়েছে।');
+          } finally {
+            setLoading(false);
+          }
+        },
+        { confirmLabel: '🔒 পিন দিয়ে নিবন্ধন করুন', requirePin: true }
+      );
+      return;
     } catch (err: any) {
       console.error(err);
       setRegError('সদস্য নিবন্ধন করার সময় সমস্যা হয়েছে।');
-    } finally {
       setLoading(false);
     }
   };
@@ -9433,13 +9781,19 @@ export default function AdminPanel(props: AdminPanelProps) {
   };
 
   const handleDeleteNotice = async (noticeId: string) => {
-    if (!window.confirm('আপনি কি এই বিজ্ঞপ্তি বা ব্যানারটি মুছে ফেলতে চান?')) return;
-    try {
-      await deleteDoc(doc(db, 'notices', noticeId));
-      alert('বিজ্ঞপ্তি মুছে ফেলা হয়েছে!');
-    } catch (err) {
-      console.error(err);
-    }
+    requestConfirm(
+      '🗑️ বিজ্ঞপ্তি মুছে ফেলুন',
+      'আপনি কি নিশ্চিতভাবে এই বিজ্ঞপ্তি বা ব্যানারটি মুছে ফেলতে চান?',
+      async () => {
+        try {
+          await deleteDoc(doc(db, 'notices', noticeId));
+          alert('বিজ্ঞপ্তি মুছে ফেলা হয়েছে!');
+        } catch (err) {
+          console.error(err);
+        }
+      },
+      { isDanger: true, confirmLabel: '🔒 পিন দিয়ে মুছুন', requirePin: true }
+    );
   };
 
   const handleApproveBapGroup = async (groupId: string) => {
@@ -9475,6 +9829,21 @@ export default function AdminPanel(props: AdminPanelProps) {
       }
     }
 
+    const memberDisplayName = editUserName?.trim() || editingUser.name || editingUser.phone || 'সদস্য';
+    const memberDisplayId = editUserMemberId?.trim() || editingUser.memberId || '';
+    requestConfirm(
+      '💾 সদস্যের প্রোফাইল ও তথ্য সংরক্ষণ',
+      `আপনি কি "${memberDisplayName}"${memberDisplayId ? ` (${memberDisplayId})` : ''}-এর প্রোফাইল, ব্যালেন্স ও সেটিংস পরিবর্তন সংরক্ষণ করতে চান?${customNoticeText?.trim() ? '\n\n📢 সাথে একটি ব্যক্তিগত নোটিশও পাঠানো হবে।' : ''}`,
+      () => {
+        void executeSaveEditUser();
+      },
+      { confirmLabel: '🔒 পিন দিয়ে সংরক্ষণ করুন', requirePin: true }
+    );
+  };
+
+  const executeSaveEditUser = async () => {
+    if (!editingUser || isSavingUser) return;
+    const delta = Number(adjAmount) || 0;
     setIsSavingUser(true);
 
     try {
@@ -9507,8 +9876,8 @@ export default function AdminPanel(props: AdminPanelProps) {
       const baseMainBal = didAdminDirectlyChangeMainBal ? typedMainBal : liveServerBal;
       let currentMainBalance = baseMainBal;
 
-      if (adjType === 'bonus' && delta > 0) {
-        currentMainBalance = baseMainBal + delta;
+      if (adjType === 'bonus' || adjType === 'cashback') {
+        if (delta > 0) currentMainBalance = baseMainBal + delta;
       } else if (adjType === 'deduct' && delta > 0) {
         currentMainBalance = Math.max(0, baseMainBal - delta);
       }
@@ -9519,7 +9888,9 @@ export default function AdminPanel(props: AdminPanelProps) {
       };
 
       const rawEditedPin = convertBengaliToEnglishDigits(safeTrim(editPin)).replace(/\D/g, '');
-      const editedPinHash = rawEditedPin.length === 4 ? await hashPinClientAsync(rawEditedPin) : undefined;
+      const existingPinClean = convertBengaliToEnglishDigits(safeTrim(editingUser.pin)).replace(/\D/g, '');
+      const didAdminChangePin = rawEditedPin.length === 4 && rawEditedPin !== existingPinClean;
+      const editedPinHash = didAdminChangePin ? await hashPinClientAsync(rawEditedPin) : undefined;
 
       const updatedFields: Record<string, any> = {
         name: safeTrim(editUserName) || editingUser.name || 'সদস্য',
@@ -9533,14 +9904,29 @@ export default function AdminPanel(props: AdminPanelProps) {
         savings: parseBal(editSavings),
         dpsBalance: parseBal(editSavings),
         dueLoan: parseBal(editDueLoan),
-        pin: rawEditedPin || editingUser.pin || '1234',
-        ...(editedPinHash ? { pinHash: editedPinHash, pinSet: true, forcePinResetOnNextLogin: false, pinFailedAttempts: 0, pinLockedUntil: 0 } : {}),
+        // NEVER overwrite a member's existing PIN with '1234'. Only update PIN/pinHash if Admin explicitly sets a new 4-digit PIN.
+        ...(didAdminChangePin && editedPinHash
+          ? {
+              pin: rawEditedPin,
+              appLockCode: rawEditedPin,
+              pinHash: editedPinHash,
+              walletPin: '',
+              securityPin: '',
+              pinSet: true,
+              pinUpdatedAt: new Date().toISOString(),
+              forcePinResetOnNextLogin: false,
+              pinFailedAttempts: 0,
+              pinLockedUntil: 0
+            }
+          : {}),
         status: editUserStatus || 'active',
         role: editingUser.isAdminBanned ? 'user' : (isSuperAdmin ? (editRole || 'user') : (editingUser.role || 'user')),
         subAdminPermissions: editingUser.isAdminBanned ? [] : (isSuperAdmin ? (editSubAdminPermissions || []) : (editingUser.subAdminPermissions || [])),
         memberGroup: editMemberGroup || 'general',
-        samityStatus: editSamityStatus || 'none',
-        samityApproved: editSamityStatus === 'approved',
+        samityStatus: editMemberCategory === 'regular' ? 'none' : (editSamityStatus === 'approved' ? 'approved' : 'approved'),
+        samityApproved: editMemberCategory !== 'regular',
+        isSamityMember: editMemberCategory !== 'regular',
+        samityRole: editMemberCategory || 'regular',
         nid: safeTrim(editNid),
         nidNumber: safeTrim(editNid),
         country: safeTrim(editCountry) || 'Bangladesh',
@@ -9556,10 +9942,10 @@ export default function AdminPanel(props: AdminPanelProps) {
         occupation: safeTrim(editOccupation),
         alternatePhone: safeTrim(editAlternatePhone),
         emergencyPhone: safeTrim(editAlternatePhone),
-        nomineeName: safeTrim(editNomineeName) || (editNominees[0]?.name ? safeTrim(editNominees[0].name) : ''),
-        nomineeRelation: safeTrim(editNomineeRelation) || (editNominees[0]?.relation ? safeTrim(editNominees[0].relation) : ''),
-        nomineePhone: safeTrim(editNomineePhone) || (editNominees[0]?.phone ? safeTrim(editNominees[0].phone) : ''),
-        nomineeNid: safeTrim(editNomineeNid) || (editNominees[0]?.nid ? safeTrim(editNominees[0].nid) : ''),
+        nomineeName: (editNominees[0]?.name ? safeTrim(editNominees[0].name) : safeTrim(editNomineeName)),
+        nomineeRelation: (editNominees[0]?.relation ? safeTrim(editNominees[0].relation) : safeTrim(editNomineeRelation)),
+        nomineePhone: (editNominees[0]?.phone ? safeTrim(editNominees[0].phone) : safeTrim(editNomineePhone)),
+        nomineeNid: (editNominees[0]?.nid ? safeTrim(editNominees[0].nid) : safeTrim(editNomineeNid)),
         memberCategory: editMemberCategory || 'regular',
         nominees: editNominees || [],
         samityAutoSavingsActive: Boolean(editSamityAutoSavingsActive),
@@ -9575,15 +9961,41 @@ export default function AdminPanel(props: AdminPanelProps) {
         kycStatus: editKycStatus || 'none',
         hasSetProfile: Boolean(editHasSetProfile),
         customTelecomPercent: Number(editCustomTelecomPercent) || 0,
-        monthlySavingsTarget: Number(editMonthlySavingsTarget) || 1000,
+        monthlySavingsTarget: editMemberCategory === 'regular'
+          ? (Number(editMonthlySavingsTarget) || 0)
+          : (Number(editMonthlySavingsTarget) || (editMemberCategory === 'owner' ? 5000 : editMemberCategory === 'shareholder' ? 3000 : editMemberCategory === 'investor' ? 2000 : 1000)),
         samityPaidMonths: normalizePaidMonthsArray(editSamityPaidMonths, Number(editSavings) || 0, Number(editMonthlySavingsTarget) || 1000),
-        samitySchemeActive: editSamitySchemeActive !== false,
+        ...(() => {
+          const cleanExtraList = Array.isArray(editSamityExtraInvestments) ? editSamityExtraInvestments : [];
+          const qPaidSet = new Set<string>(Array.isArray(editingUser.samityQuarterlyPaidMonths) ? editingUser.samityQuarterlyPaidMonths : []);
+          const qAmounts: Record<string, number> = { ...(editingUser.samityQuarterlyPaidAmounts || {}) };
+          const qSectors: Record<string, string> = { ...(editingUser.samityQuarterlyPaidSectors || {}) };
+          cleanExtraList.forEach((entry) => {
+            if (!entry || !entry.quarterKey) return;
+            if (entry.status === 'unpaid') {
+              qPaidSet.delete(entry.quarterKey);
+              delete qAmounts[entry.quarterKey];
+              if (entry.sector) qSectors[entry.quarterKey] = entry.sector;
+            } else if ((Number(entry.amount) || 0) > 0) {
+              qPaidSet.add(entry.quarterKey);
+              qAmounts[entry.quarterKey] = Number(entry.amount) || 0;
+              if (entry.sector) qSectors[entry.quarterKey] = entry.sector;
+            }
+          });
+          return {
+            samityExtraInvestments: cleanExtraList,
+            samityQuarterlyPaidMonths: Array.from(qPaidSet),
+            samityQuarterlyPaidAmounts: qAmounts,
+            samityQuarterlyPaidSectors: qSectors
+          };
+        })(),
+        samitySchemeActive: editMemberCategory === 'regular' ? false : (editSamitySchemeActive !== false),
         canDisableAutoSavings: Boolean(editCanDisableAutoSavings),
         allowAutoSavingsToggle: Boolean(editCanDisableAutoSavings),
         currentDeviceId: safeTrim(editCurrentDeviceId),
         deviceLockBypassed: Boolean(editDeviceLockBypassed),
         deviceChangeRequested: Boolean(editDeviceChangeRequested),
-        appLockCode: safeTrim(editAppLockCode),
+        appLockCode: didAdminChangePin ? rawEditedPin : safeTrim(editAppLockCode || rawEditedPin),
         isAppLocked: Boolean(editIsAppLocked),
         appLockResetRequested: editIsAppLocked ? Boolean(editingUser.appLockResetRequested) : false,
         appLockResetStatus: editIsAppLocked ? (editingUser.appLockResetStatus || '') : 'approved',
@@ -9716,7 +10128,9 @@ export default function AdminPanel(props: AdminPanelProps) {
       const logUserId = targetUserId || Array.from(targetDocIds)[0] || 'user';
 
       if (adjType !== 'none' && delta > 0) {
-        const finalReason = adjReason.trim() || (adjType === 'bonus' ? 'এডমিন প্যানেল থেকে ওয়ালেট বোনাস' : 'এডমিন প্যানেল থেকে চার্জ কর্তন');
+        const finalReason = adjReason.trim() || (adjType === 'bonus' ? 'এডমিন প্যানেল থেকে ওয়ালেট বোনাস' : adjType === 'cashback' ? 'এডমিন প্যানেল থেকে ক্যাশব্যাক প্রদান' : 'এডমিন প্যানেল থেকে চার্জ কর্তন');
+        const txType = adjType === 'bonus' ? 'bonus' : adjType === 'cashback' ? 'cashback' : 'deduct';
+        const txLabel = adjType === 'bonus' ? 'এডমিন বোনাস জমা' : adjType === 'cashback' ? 'এডমিন ক্যাশব্যাক প্রদান' : 'এডমিন চার্জ কর্তন';
 
         await addDoc(collection(db, 'transactions'), {
           id: `tx-adj-${Date.now()}`,
@@ -9725,8 +10139,8 @@ export default function AdminPanel(props: AdminPanelProps) {
           userName: editUserName || editingUser.name || '',
           memberId: editUserMemberId || editingUser.memberId || '',
           amount: delta,
-          type: adjType === 'bonus' ? 'bonus' : 'deduct',
-          typeLabel: adjType === 'bonus' ? 'এডমিন বোনাস জমা' : 'এডমিন চার্জ কর্তন',
+          type: txType,
+          typeLabel: txLabel,
           method: 'Admin_Adjustment',
           paymentMethod: 'Admin Panel',
           status: 'approved',
@@ -9739,9 +10153,11 @@ export default function AdminPanel(props: AdminPanelProps) {
           receiptNo: `REC-ADM-${Math.floor(100000 + Math.random() * 900000)}`
         });
 
-        const notifTitle = adjType === 'bonus' ? '🎁 ওয়ালেট বোনাস জমা হয়েছে' : '💸 ওয়ালেট চার্জ/কর্তন করা হয়েছে';
+        const notifTitle = adjType === 'bonus' ? '🎁 ওয়ালেট বোনাস জমা হয়েছে' : adjType === 'cashback' ? '🎁 ওয়ালেট ক্যাশব্যাক জমা হয়েছে' : '💸 ওয়ালেট চার্জ/কর্তন করা হয়েছে';
         const notifMessage = adjType === 'bonus' 
           ? `এডমিন প্যানেল থেকে আপনার ওয়ালেটে ৳${delta} টাকা যোগ করা হয়েছে। কারণঃ ${finalReason}`
+          : adjType === 'cashback'
+          ? `এডমিন প্যানেল থেকে আপনার ওয়ালেটে ৳${delta} টাকা ক্যাশব্যাক প্রদান করা হয়েছে। কারণঃ ${finalReason}`
           : `এডমিন প্যানেল থেকে আপনার ওয়ালেট থেকে ৳${delta} টাকা কর্তন করা হয়েছে। কারণঃ ${finalReason}`;
 
         await addDoc(collection(db, 'user_notifications'), {
@@ -9753,16 +10169,41 @@ export default function AdminPanel(props: AdminPanelProps) {
           title: notifTitle,
           body: notifMessage,
           message: notifMessage,
-          type: adjType === 'bonus' ? 'bonus' : 'fine',
-          category: adjType === 'bonus' ? 'bonus' : 'fine',
-          notifyType: adjType === 'bonus' ? 'credit' : 'debit',
+          type: adjType === 'bonus' || adjType === 'cashback' ? 'bonus' : 'fine',
+          category: adjType === 'bonus' || adjType === 'cashback' ? 'bonus' : 'fine',
+          notifyType: adjType === 'deduct' ? 'debit' : 'credit',
           amount: delta,
+          isPersonal: true,
+          isBroadcastAll: false,
           read: false,
           createdAt: new Date().toISOString(),
           timestamp: Date.now(),
           date: banglaTime
         });
-      } else if (adjType === 'none' && Math.abs(directMainDiff) > 0) {
+      }
+
+      if (customNoticeText && customNoticeText.trim()) {
+        await addDoc(collection(db, 'user_notifications'), {
+          id: `notif-custom-${Date.now()}`,
+          userId: logUserId,
+          memberId: editUserMemberId || editingUser.memberId || '',
+          phone: editUserPhone || editingUser.phone || '',
+          userPhone: editUserPhone || editingUser.phone || '',
+          title: '📢 জরুরি প্রশাসনিক নোটিশ',
+          body: customNoticeText.trim(),
+          message: customNoticeText.trim(),
+          type: 'notice',
+          category: 'notice',
+          isPersonal: true,
+          isBroadcastAll: false,
+          read: false,
+          createdAt: new Date().toISOString(),
+          timestamp: Date.now(),
+          date: banglaTime
+        });
+      }
+
+      if (adjType === 'none' && Math.abs(directMainDiff) > 0) {
         const isIncrease = directMainDiff > 0;
         const diffAmount = Math.abs(directMainDiff);
         const actionLabel = isIncrease ? 'মূল ব্যালেন্স বৃদ্ধি/সমন্বয়' : 'মূল ব্যালেন্স কর্তন/সমন্বয়';
@@ -9797,8 +10238,11 @@ export default function AdminPanel(props: AdminPanelProps) {
           phone: editUserPhone || editingUser.phone || '',
           userPhone: editUserPhone || editingUser.phone || '',
           title: isIncrease ? '💰 মূল ব্যালেন্স আপডেট (জমা)' : 'ℹ️ মূল ব্যালেন্স সমন্বয় (কর্তন)',
+          body: desc,
           message: desc,
           type: 'balance_update',
+          isPersonal: true,
+          isBroadcastAll: false,
           read: false,
           createdAt: new Date().toISOString(),
           timestamp: Date.now(),
@@ -9837,24 +10281,6 @@ export default function AdminPanel(props: AdminPanelProps) {
         });
       }
 
-      // Handle standalone direct Notice to Member if entered
-      if (customNoticeText.trim()) {
-        await addDoc(collection(db, 'user_notifications'), {
-          id: `notif-direct-${Date.now()}`,
-          userId: logUserId,
-          memberId: editUserMemberId || editingUser.memberId || '',
-          phone: editUserPhone || editingUser.phone || '',
-          userPhone: editUserPhone || editingUser.phone || '',
-          title: '📢 এডমিন থেকে বিশেষ বার্তা/নোটিশ',
-          message: customNoticeText.trim(),
-          type: 'admin_notice',
-          read: false,
-          createdAt: serverTimestamp(),
-          timestamp: Date.now(),
-          date: banglaTime
-        });
-      }
-
       // Ration card sync
       if (editRationEnabled) {
         await setDoc(doc(db, 'ration_cards', logUserId), {
@@ -9880,14 +10306,10 @@ export default function AdminPanel(props: AdminPanelProps) {
         }, { merge: true });
       }
 
-      // ⚡ 5. Update local state for all matching user records
+      // ⚡ 5. Update local state strictly for the exact target user UID
       const updateFn = (prev: any[]) => prev.map(u => {
         const uTargetId = u.uid || u.id || (u as any).docId;
-        const uPhoneDigits = (u.phone || '').replace(/\D/g, '');
-        const isMatched = targetDocIds.has(uTargetId) || 
-                          (cleanDigits && uPhoneDigits && (uPhoneDigits === cleanDigits || uPhoneDigits.endsWith(cleanDigits.slice(-9)))) ||
-                          (editUserMemberId.trim() && u.memberId && u.memberId.trim().toUpperCase() === editUserMemberId.trim().toUpperCase());
-        if (isMatched) {
+        if (targetDocIds.has(uTargetId)) {
           return { ...u, ...cleanUpdatedFields };
         }
         return u;
@@ -9950,8 +10372,9 @@ export default function AdminPanel(props: AdminPanelProps) {
   });
 
   // Admin Push Notification, Bonus & Fine States
-  const [notifyTargetType, setNotifyTargetType] = useState<'all' | 'single'>('all');
+  const [notifyTargetType, setNotifyTargetType] = useState<'all' | 'samity' | 'general' | 'agent' | 'single' | 'multi'>('all');
   const [notifySelectedUserId, setNotifySelectedUserId] = useState<string>('');
+  const [notifySelectedUserIds, setNotifySelectedUserIds] = useState<string[]>([]);
   const [notifyActionType, setNotifyActionType] = useState<'bonus' | 'fine' | 'notice'>('notice');
   const [notifyAmount, setNotifyAmount] = useState<string>('10');
   const [notifyTitle, setNotifyTitle] = useState<string>('');
@@ -10113,12 +10536,32 @@ export default function AdminPanel(props: AdminPanelProps) {
 
       targetUsersList = matchedUsers;
     } else {
-      if (users.length > 0) {
-        targetUsersList = users;
-      } else {
+      let rawList = users;
+      if (rawList.length === 0) {
         const allUsersSnap = await getDocs(collection(db, 'users'));
-        targetUsersList = allUsersSnap.docs.map(d => ({ uid: d.id, ...d.data() } as User));
+        rawList = allUsersSnap.docs.map(d => ({ uid: d.id, ...d.data() } as User));
       }
+
+      if (notifyTargetType === 'samity') {
+        targetUsersList = rawList.filter((u: any) => u.isSamityMember || u.samityStatus === 'approved' || u.samityApproved || (u.samityRole && u.samityRole !== 'regular') || (u.savings || 0) > 0);
+      } else if (notifyTargetType === 'general') {
+        targetUsersList = rawList.filter((u: any) => !u.isAgent && u.role !== 'agent' && !u.isAdmin && u.role !== 'admin' && (!u.samityStatus || u.samityStatus === 'none' || u.samityRole === 'regular'));
+      } else if (notifyTargetType === 'agent') {
+        targetUsersList = rawList.filter((u: any) => u.isAgent || u.role === 'agent' || u.isAdmin || u.role === 'admin' || u.isRepresentative);
+      } else if (notifyTargetType === 'multi') {
+        targetUsersList = rawList.filter((u: any) => {
+          const uid = u.uid || u.id || u.docId;
+          return uid && notifySelectedUserIds.includes(uid);
+        });
+      } else {
+        targetUsersList = rawList;
+      }
+    }
+
+    if (notifyTargetType === 'multi' && notifySelectedUserIds.length === 0) {
+      isSubmittingNotifyRef.current = false;
+      requestAlert('সদস্য নির্বাচন প্রয়োজন', 'অনুগ্রহ করে বহু-নির্বাচন তালিকা থেকে অন্তত একজন বা একাধিক সদস্য সিলেক্ট করুন বা টিক দিন');
+      return;
     }
 
     if (targetUsersList.length === 0) {
@@ -10128,7 +10571,15 @@ export default function AdminPanel(props: AdminPanelProps) {
     }
 
     const logTargetName = notifyTargetType === 'all'
-      ? `👥 সকল সদস্য (${targetUsersList.length} জন)`
+      ? `👥 সকল নিবন্ধিত সদস্য (${targetUsersList.length} জন)`
+      : notifyTargetType === 'samity'
+      ? `🏛️ সকল সমবায় সমিতি সদস্য (${targetUsersList.length} জন)`
+      : notifyTargetType === 'general'
+      ? `👥 সাধারণ সদস্য (${targetUsersList.length} জন)`
+      : notifyTargetType === 'agent'
+      ? `👑 এডমিন ও প্রতিনিধিগণ (${targetUsersList.length} জন)`
+      : notifyTargetType === 'multi'
+      ? `☑️ নির্বাচিত বহু সদস্য (${targetUsersList.length} জন)`
       : `${targetUsersList[0]?.name || 'সদস্য'} (${targetUsersList[0]?.phone || targetUsersList[0]?.memberId || targetUsersList[0]?.uid})`;
 
     const confirmTitle = notifyActionType === 'bonus'
@@ -10234,52 +10685,41 @@ export default function AdminPanel(props: AdminPanelProps) {
             }));
           }
         } else {
-          // --- ALL MEMBERS TARGET (SUPER FAST <0.1s BROADCAST) ---
-          let globalBody = effectiveMessage;
+          // --- GROUP / MULTI / ALL MEMBERS TARGET (STRICT PER-USER INDIVIDUAL DELIVERY — bKash / Nagad / Rocket Model) ---
+          // NEVER create a shared userId:'all' doc that leaks to unselected members or causes shared read/delete conflicts!
+          const isAllBroadcast = notifyTargetType === 'all';
+
+          let globalNoticeBoardBody = effectiveMessage;
           if (notifyActionType === 'bonus') {
-            globalBody = `সকল সদস্যকে ৳${amtNum.toLocaleString('en-US')} টাকা ওয়ালেট বোনাস প্রদান করা হলো।${effectiveMessage.trim() ? `\n\nবিবরণ: ${effectiveMessage.trim()}` : ''}`;
+            globalNoticeBoardBody = `সকল সদস্যকে ৳${amtNum.toLocaleString('en-US')} টাকা ওয়ালেট বোনাস প্রদান করা হলো।${effectiveMessage.trim() ? `\n\nবিবরণ: ${effectiveMessage.trim()}` : ''}`;
           } else if (notifyActionType === 'fine') {
-            globalBody = `সকল সদস্যের অ্যাকাউন্ট হতে ৳${amtNum.toLocaleString('en-US')} টাকা চার্জ/জরিমানা কর্তন করা হয়েছে।${effectiveMessage.trim() ? `\n\nবিবরণ: ${effectiveMessage.trim()}` : ''}`;
+            globalNoticeBoardBody = `সকল সদস্যের অ্যাকাউন্ট হতে ৳${amtNum.toLocaleString('en-US')} টাকা চার্জ/জরিমানা কর্তন করা হয়েছে।${effectiveMessage.trim() ? `\n\nবিবরণ: ${effectiveMessage.trim()}` : ''}`;
           }
 
-          // 1. Instant global notification
-          promises.push(addDoc(collection(db, 'user_notifications'), {
-            id: `notif-all-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
-            userId: 'all',
-            title: effectiveTitle,
-            body: globalBody,
-            message: globalBody,
-            category: notifyActionType,
-            type: notifyActionType,
-            amount: amtNum,
-            isPersonal: true,
-            isAdminBroadcast: true,
-            read: false,
-            createdAt: timestamp
-          }));
+          // Only publish to the public notices board when Admin explicitly sends a notice to ALL members
+          if (isAllBroadcast && notifyActionType === 'notice') {
+            promises.push(addDoc(collection(db, 'notices'), {
+              id: `not-${Date.now()}`,
+              title: effectiveTitle,
+              content: globalNoticeBoardBody,
+              section: 'all',
+              createdAt: timestamp
+            }));
+          }
 
-          // 2. Instant global notice board document
-          promises.push(addDoc(collection(db, 'notices'), {
-            id: `not-${Date.now()}`,
-            title: effectiveTitle,
-            content: globalBody,
-            section: 'all',
-            createdAt: timestamp
-          }));
-
-          // Balance updates & targeted user notification dispatch using atomic transactions
+          // Deliver a separate, private, personalized notification (and atomic wallet tx if bonus/fine) strictly to EACH targeted user
           for (const u of targetUsersList) {
             const targetUid = u.uid || (u as any).id || (u as any).docId;
             if (!targetUid) continue;
 
-            let personalSummary = globalBody;
+            let personalSummary = effectiveMessage;
 
             if (notifyActionType === 'bonus' && amtNum > 0) {
               const currentBal = getEffectiveBalance(u);
               const newBal = currentBal + amtNum;
               updatedUserBalances[targetUid] = newBal;
 
-              personalSummary = `আপনার পূর্বে ওয়ালেট ব্যালেন্স ছিল ৳${currentBal.toLocaleString('en-US')} টাকা। বর্তমান +৳${amtNum.toLocaleString('en-US')} টাকা বোনাস জমা হওয়ায় আপনার সর্বমোট নতুন ব্যালেন্স ৳${newBal.toLocaleString('en-US')} টাকা।`;
+              personalSummary = `আপনার পূর্বে ওয়ালেট ব্যালেন্স ছিল ৳${currentBal.toLocaleString('en-US')} টাকা। বর্তমান +৳${amtNum.toLocaleString('en-US')} টাকা বোনাস জমা হওয়ায় আপনার সর্বমোট নতুন ব্যালেন্স ৳${newBal.toLocaleString('en-US')} টাকা।${effectiveMessage.trim() ? `\n\nবিবরণ: ${effectiveMessage.trim()}` : ''}`;
 
               const userRef = doc(db, 'users', targetUid);
               promises.push(runTransaction(db, async (t) => {
@@ -10313,7 +10753,7 @@ export default function AdminPanel(props: AdminPanelProps) {
               const newBal = Math.max(0, currentBal - amtNum);
               updatedUserBalances[targetUid] = newBal;
 
-              personalSummary = `আপনার পূর্বে ওয়ালেট ব্যালেন্স ছিল ৳${currentBal.toLocaleString('en-US')} টাকা। বর্তমান -৳${amtNum.toLocaleString('en-US')} টাকা জরিমানা/চার্জ কর্তন করায় আপনার সর্বমোট নতুন ব্যালেন্স ৳${newBal.toLocaleString('en-US')} টাকা।`;
+              personalSummary = `আপনার পূর্বে ওয়ালেট ব্যালেন্স ছিল ৳${currentBal.toLocaleString('en-US')} টাকা। বর্তমান -৳${amtNum.toLocaleString('en-US')} টাকা জরিমানা/চার্জ কর্তন করায় আপনার সর্বমোট নতুন ব্যালেন্স ৳${newBal.toLocaleString('en-US')} টাকা।${effectiveMessage.trim() ? `\n\nবিবরণ: ${effectiveMessage.trim()}` : ''}`;
 
               const userRef = doc(db, 'users', targetUid);
               promises.push(runTransaction(db, async (t) => {
@@ -10344,6 +10784,24 @@ export default function AdminPanel(props: AdminPanelProps) {
               }));
             }
 
+            // Individual private inbox copy for this exact recipient UID
+            promises.push(addDoc(collection(db, 'user_notifications'), {
+              id: `notif-${notifyActionType}-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+              userId: targetUid,
+              memberId: u.memberId || '',
+              title: effectiveTitle,
+              body: personalSummary,
+              message: personalSummary,
+              category: notifyActionType,
+              type: notifyActionType,
+              amount: amtNum,
+              isPersonal: true,
+              isAdminBroadcast: true,
+              isBroadcastAll: isAllBroadcast,
+              targetType: notifyTargetType,
+              read: false,
+              createdAt: timestamp
+            }));
           }
         }
 
@@ -10796,6 +11254,14 @@ export default function AdminPanel(props: AdminPanelProps) {
 
     const adminScopeProps: Record<string, any> = {
     ...props,
+    notifyTargetType,
+    setNotifyTargetType,
+    notifySelectedUserId,
+    setNotifySelectedUserId,
+    notifySelectedUserIds,
+    setNotifySelectedUserIds,
+    notifyUserSearch,
+    setNotifyUserSearch,
     valFineFund,
     fineHistoryItems,
     users,
@@ -11162,6 +11628,7 @@ export default function AdminPanel(props: AdminPanelProps) {
     setCfgRemittanceFeePercent,
     handleInitDefaultBanks,
     openAddBankModal,
+    requestConfirm,
     adminAddMoneySubTab,
     setAdminAddMoneySubTab,
     showAddBank,
@@ -11227,6 +11694,8 @@ export default function AdminPanel(props: AdminPanelProps) {
     setCfgMfsUpayNumber,
     openEditBankModal,
     handleDeleteBank,
+    handleToggleBankActive,
+    handleMoveBank,
     handleInitDefaultIntlBanks,
     adminSendMoneySubTab,
     setAdminSendMoneySubTab,
@@ -11771,6 +12240,8 @@ export default function AdminPanel(props: AdminPanelProps) {
     customNoticeText,
     setCustomNoticeText,
     editSamityPaidMonths,
+    editSamityExtraInvestments,
+    setEditSamityExtraInvestments,
     editTrackerSelectedYear,
     setEditTrackerSelectedYear,
     setEditSamityPaidMonths,
@@ -11884,6 +12355,53 @@ export default function AdminPanel(props: AdminPanelProps) {
 
     return (
     <div className="w-full min-h-screen bg-slate-50 flex flex-col relative font-sans text-left overflow-x-hidden" id="admin-panel-root">
+      {adminPreviewAsUser ? (
+        <div className="flex-1 min-h-screen relative font-sans">
+          <div className="bg-amber-500 text-slate-950 px-4 py-2 text-xs font-black flex items-center justify-between shadow-md z-50 sticky top-0">
+            <div className="flex items-center gap-2">
+              <span>👁️ মেইন এডমিন ইউজার প্রিভিউ মোড — ইউজার ড্যাশবোর্ড ও সমিতি সেকশন সরাসরি পরীক্ষা করুন</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setAdminPreviewAsUser(false)}
+              className="px-3 py-1 bg-slate-950 text-white rounded-lg text-xs font-black shadow-xs cursor-pointer hover:bg-slate-900 transition shrink-0"
+            >
+              ↩️ এডমিন প্যানেলে ফিরুন
+            </button>
+          </div>
+          <Dashboard
+            user={currentUser}
+            onLogout={() => setAdminPreviewAsUser(false)}
+            onOpenDrawer={() => setPreviewDrawerOpen(true)}
+            activeTab={previewActiveTab}
+            setActiveTab={setPreviewActiveTab}
+            selectedAction={previewSelectedAction}
+            setSelectedAction={setPreviewSelectedAction}
+            appConfig={appConfig}
+            onTriggerDemoAuth={() => {}}
+            appLanguage={appLanguage}
+            onLanguageChange={() => {}}
+            darkMode={darkMode}
+            onThemeToggle={() => {}}
+          />
+          <DrawerMenu
+            isOpen={previewDrawerOpen}
+            onClose={() => setPreviewDrawerOpen(false)}
+            user={currentUser}
+            onLogout={() => setAdminPreviewAsUser(false)}
+            onSelectTab={(tab) => { setPreviewActiveTab(tab); setPreviewDrawerOpen(false); }}
+            onSelectAction={(actionName) => { setPreviewSelectedAction(actionName); setPreviewDrawerOpen(false); }}
+            onTriggerDemoAuth={() => {}}
+            onLock={() => {}}
+            appLanguage={appLanguage}
+            onLanguageChange={() => {}}
+            darkMode={darkMode}
+            onThemeToggle={() => {}}
+            appConfig={appConfig}
+          />
+        </div>
+      ) : (
+        <>
       {/* 1. Unified Safe-Area Sticky Top Header Bar (Matches User Dashboard Status-Bar Clearance) */}
       <header className="bg-[#0b6623] text-white sticky top-0 z-40 shadow-md font-sans select-none w-full max-w-full overflow-x-hidden box-border pt-safe">
         <div className="px-2 sm:px-3.5 pt-2 pb-2">
@@ -11929,26 +12447,16 @@ export default function AdminPanel(props: AdminPanelProps) {
             </div>
           </div>
 
-          {/* Right Side: Super Admin Team Monitor, Standalone Software Button, Bell Icon, Refresh, Logout */}
+          {/* Right Side: Standalone Software Button, User Mode Button & Bell Icon */}
           <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
-            {isSuperAdmin && (() => {
-              const adminTeamUsers = users.filter((u) => isAdminAccountRole(u) && !u.isAdminBanned);
-              const onlineAdminCount = adminTeamUsers.filter((u) => isUserAdminCurrentlyOnline(u, adminSessions)).length;
-              return (
-                <button
-                  type="button"
-                  onClick={() => setShowAdminTeamModal(true)}
-                  className="px-2 sm:px-2.5 py-1 bg-indigo-950/90 hover:bg-indigo-900 text-amber-300 font-black rounded-full text-[9.5px] sm:text-[11px] flex items-center gap-1 shadow-xs transition active:scale-95 cursor-pointer shrink-0 border border-amber-400/50"
-                  title="সুপার এডমিন: সকল এডমিন তালিকা, কে লগইন আছে ও স্থায়ী ব্যান কন্ট্রোল"
-                >
-                  <Crown className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-amber-400 shrink-0" />
-                  <span className="whitespace-nowrap">এডমিন {onlineAdminCount}/{adminTeamUsers.length || 1}</span>
-                  {onlineAdminCount > 0 && (
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
-                  )}
-                </button>
-              );
-            })()}
+            <button
+              type="button"
+              onClick={() => setAdminPreviewAsUser(true)}
+              className="px-2.5 py-1 bg-amber-500 hover:bg-amber-600 text-white font-black rounded-full text-[10px] sm:text-xs flex items-center gap-1 shadow-xs transition active:scale-95 cursor-pointer shrink-0 border border-amber-300"
+              title="ইউজার মোডে যান"
+            >
+              <span>👤 ইউজার মোড</span>
+            </button>
             <button
               type="button"
               onClick={() => setShowStandaloneSoftwareModal(true)}
@@ -11970,17 +12478,6 @@ export default function AdminPanel(props: AdminPanelProps) {
                   {pendingRequests.length}
                 </span>
               )}
-            </button>
-            <button 
-              type="button"
-              onClick={() => {
-                fetchBapReportsAndGroups();
-                requestAlert('ডাটাবেজ রিফ্রেশ', 'ডাটাবেজ সফলভাবে রিফ্রেশ করা হয়েছে!');
-              }}
-              className="w-7 h-7 sm:w-8 sm:h-8 rounded-full bg-white/20 hover:bg-white/30 text-white flex items-center justify-center cursor-pointer transition shadow-2xs shrink-0 active:scale-95"
-              title="পেজ রিফ্রেশ করুন"
-            >
-              <RefreshCw className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-white" />
             </button>
           </div>
         </div>
@@ -12102,13 +12599,15 @@ export default function AdminPanel(props: AdminPanelProps) {
         {/* SUB-SECTIONS: Only mount when viewingGrid is false for instantaneous <16ms initial render */}
         {!viewingGrid && (
           <>
-            {/* DEDICATED PER-SECTION AUDIT & EXPENSE BAR (Strictly inside Admin Panel for all 12 core sections) */}
-            <AdminSectionAuditBar
-              adminTab={adminTab}
-              sectionAuditEngine={sectionAuditEngine}
-              openSectionAuditModal={openSectionAuditModal}
-              requestAlert={requestAlert}
-            />
+            {/* DEDICATED PER-SECTION AUDIT & EXPENSE BAR (Samity embeds it inside its unified master frame) */}
+            {adminTab !== 'samity' && adminTab !== 'auto_recharge_admin' && (
+              <AdminSectionAuditBar
+                adminTab={adminTab}
+                sectionAuditEngine={sectionAuditEngine}
+                openSectionAuditModal={openSectionAuditModal}
+                requestAlert={requestAlert}
+              />
+            )}
 
             {/* 1. SAMITY SECTION */}
             <AdminSamitySection {...adminScopeProps} />
@@ -12146,11 +12645,26 @@ export default function AdminPanel(props: AdminPanelProps) {
               isMasterAdmin={isMasterAdmin}
             />
 
+            {/* BNB TELECOM ADMIN SECTION */}
+            {adminTab === 'telecom' && (
+              <TelecomAdmin
+                appConfig={appConfig}
+                user={currentUser}
+                onClose={() => setViewingGrid(true)}
+                users={users}
+                transactions={transactions}
+                handleApproveTransaction={handleApproveTransaction}
+                handleRejectTransaction={handleRejectTransaction}
+              />
+            )}
+
             {/* 2. APPROVALS SECTION */}
             <AdminApprovalsSection {...adminScopeProps} />
 
-            {/* NOTICES & BAP SECTION */}
-            <AdminNoticesBapSection {...adminScopeProps} />
+            {/* NOTICES & TARGETS SECTION */}
+            {adminTab === 'notices' && (
+              <AdminNoticesBapSection {...adminScopeProps} />
+            )}
             
             {/* 3. CONFIG SECTION */}
             <AdminConfigSection {...adminScopeProps} />
@@ -12227,7 +12741,177 @@ export default function AdminPanel(props: AdminPanelProps) {
             requestConfirm={requestConfirm}
           />
         )}
+        {/* 19. GLOBAL ADMIN CONFIRM / ALERT / PROMPT MODAL (4-DIGIT PIN ENFORCED) */}
+        {confirmState && confirmState.isOpen && (() => {
+          const needsPin = !confirmState.isAlert && confirmState.requirePin !== false;
+          const handleConfirmSubmit = async () => {
+            if (confirmState.isVerifyingPin) return;
+            if (confirmState.isAlert) {
+              const cb = confirmState.onConfirm;
+              setConfirmState(null);
+              cb();
+              return;
+            }
+            if (needsPin) {
+              const cleanPin = String(confirmState.pinValue || '')
+                .replace(/[০-৯]/g, (d) => String('০১২৩৪৫৬৭৮৯'.indexOf(d)))
+                .replace(/\D/g, '');
+              if (cleanPin.length !== 4) {
+                setConfirmState((prev) =>
+                  prev ? { ...prev, pinError: '⚠️ নিশ্চিত করতে আপনার ৪ সংখ্যার এডমিন সিকিউরিটি পিন দিন।' } : null
+                );
+                return;
+              }
+              setConfirmState((prev) => (prev ? { ...prev, isVerifyingPin: true, pinError: '' } : null));
+              const pinRes = await verifyServerAdminActionPin(cleanPin);
+              if (!pinRes.success) {
+                setConfirmState((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        isVerifyingPin: false,
+                        pinError: pinRes.message || '❌ ভুল ৪ সংখ্যার এডমিন পিন! আবার চেষ্টা করুন।'
+                      }
+                    : null
+                );
+                return;
+              }
+            }
+            const val = confirmState.inputValue;
+            const cb = confirmState.onConfirm;
+            setConfirmState(null);
+            cb(val);
+          };
+
+          return (
+            <div
+              className="fixed inset-0 z-[200000] bg-slate-900/75 backdrop-blur-xs flex items-center justify-center p-4"
+              onClick={(e) => {
+                if (e.target === e.currentTarget && !confirmState.isVerifyingPin) {
+                  if (confirmState.onCancel) confirmState.onCancel();
+                  setConfirmState(null);
+                }
+              }}
+            >
+              <div className="bg-white border-2 border-emerald-500 rounded-3xl shadow-2xl w-full max-w-sm overflow-hidden text-left animate-fade-in">
+                <div className={`px-5 py-4 flex items-center justify-between ${
+                  confirmState.isDanger
+                    ? 'bg-gradient-to-r from-rose-600 to-red-600 text-white'
+                    : 'bg-gradient-to-r from-emerald-600 to-teal-600 text-white'
+                }`}>
+                  <h4 className="text-sm font-black flex items-center gap-2">
+                    <span>{confirmState.isDanger ? '🗑️' : confirmState.isAlert ? 'ℹ️' : '🔐'}</span>
+                    <span>{confirmState.title}</span>
+                  </h4>
+                  <button
+                    type="button"
+                    disabled={Boolean(confirmState.isVerifyingPin)}
+                    onClick={() => {
+                      if (confirmState.onCancel) confirmState.onCancel();
+                      setConfirmState(null);
+                    }}
+                    className="w-7 h-7 rounded-full bg-white/20 hover:bg-white/30 text-white font-black flex items-center justify-center cursor-pointer disabled:opacity-50"
+                  >
+                    ✕
+                  </button>
+                </div>
+
+                <div className="p-5 space-y-4">
+                  <p className="text-xs sm:text-sm font-bold text-slate-700 leading-relaxed whitespace-pre-line">
+                    {confirmState.description}
+                  </p>
+
+                  {confirmState.requireInput && (
+                    <input
+                      type="text"
+                      autoFocus={!needsPin}
+                      value={confirmState.inputValue || ''}
+                      onChange={(e) =>
+                        setConfirmState((prev) => (prev ? { ...prev, inputValue: e.target.value } : null))
+                      }
+                      placeholder={confirmState.inputPlaceholder || 'লিখুন...'}
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 bg-white"
+                    />
+                  )}
+
+                  {needsPin && (
+                    <div className="bg-emerald-50/90 border-2 border-emerald-300 rounded-2xl p-3.5 space-y-2">
+                      <label className="block text-[11px] font-black text-emerald-950">
+                        🔐 সুরক্ষা যাচাই: পরিবর্তন বা নোটিশ পাঠাতে ৪ সংখ্যার এডমিন পিন দিন <span className="text-rose-600">*</span>
+                      </label>
+                      <input
+                        type="password"
+                        inputMode="numeric"
+                        maxLength={4}
+                        autoFocus={!confirmState.requireInput}
+                        disabled={Boolean(confirmState.isVerifyingPin)}
+                        value={confirmState.pinValue || ''}
+                        onChange={(e) => {
+                          const v = e.target.value
+                            .replace(/[০-৯]/g, (d) => String('০১২৩৪৫৬৭৮৯'.indexOf(d)))
+                            .replace(/\D/g, '')
+                            .slice(0, 4);
+                          setConfirmState((prev) =>
+                            prev ? { ...prev, pinValue: v, pinError: '' } : null
+                          );
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void handleConfirmSubmit();
+                          }
+                        }}
+                        placeholder="• • • •"
+                        className="w-full px-4 py-2.5 rounded-xl border-2 border-emerald-400 focus:border-emerald-700 text-center font-mono text-xl font-black tracking-[0.6em] text-emerald-950 bg-white focus:outline-none"
+                      />
+                      {confirmState.pinError && (
+                        <div className="text-[11px] font-black text-rose-700 bg-rose-100 border border-rose-300 rounded-xl px-3 py-1.5 text-center">
+                          {confirmState.pinError}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-end gap-2.5 pt-1">
+                    {!confirmState.isAlert && (
+                      <button
+                        type="button"
+                        disabled={Boolean(confirmState.isVerifyingPin)}
+                        onClick={() => {
+                          if (confirmState.onCancel) confirmState.onCancel();
+                          setConfirmState(null);
+                        }}
+                        className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 border border-slate-300 text-slate-700 text-xs font-extrabold rounded-xl cursor-pointer transition disabled:opacity-50"
+                      >
+                        বাতিল
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={
+                        Boolean(confirmState.isVerifyingPin) ||
+                        (needsPin && String(confirmState.pinValue || '').length !== 4)
+                      }
+                      onClick={() => void handleConfirmSubmit()}
+                      className={`px-5 py-2.5 text-white text-xs font-black rounded-xl cursor-pointer transition active:scale-95 shadow-md disabled:opacity-50 ${
+                        confirmState.isDanger
+                          ? 'bg-red-600 hover:bg-red-700'
+                          : 'bg-emerald-600 hover:bg-emerald-700'
+                      }`}
+                    >
+                      {confirmState.isVerifyingPin
+                        ? '⏳ পিন যাচাই হচ্ছে...'
+                        : (confirmState.confirmLabel || (confirmState.isAlert ? 'ঠিক আছে' : 'হ্যাঁ, নিশ্চিত করুন'))}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
       </div>
+        </>
+      )}
     </div>
   );
 }

@@ -9,7 +9,7 @@ import {
 import { User as UserType, AppConfig, getEffectiveBalance } from '../types';
 import { db } from '../lib/firebase';
 import { useBackHandler } from '../lib/navigationManager';
-import { isStandaloneAdminRoute } from '../lib/adminRoute';
+import { isOfficialAdminUser } from '../lib/adminAccessControl';
 import { collection, addDoc, doc, updateDoc, onSnapshot, setDoc, deleteDoc, runTransaction } from 'firebase/firestore';
 import SafiProductDetailsModal from './SafiProductDetailsModal';
 import SafiAdminProductModal from './SafiAdminProductModal';
@@ -72,8 +72,8 @@ export const SafiPremiumShop = React.memo(function SafiPremiumShop({
   syncLiveProfile,
   isAdminMode = false
 }: SafiPremiumShopProps) {
-  // Session Admin permissions (Only active when opened inside Standalone Admin Panel via isAdminMode prop)
-  const isAdmin = Boolean(isAdminMode) && isStandaloneAdminRoute();
+  // Session Admin permissions (Strictly verified Official Admin Gmail only)
+  const isAdmin = Boolean(isAdminMode) && isOfficialAdminUser(user);
 
   // Navigation tabs: 'home' | 'shop' | 'vacation_sale' | 'cart' | 'account' | 'favorites'
   const [activeTab, setActiveTab] = useState<'home' | 'shop' | 'vacation_sale' | 'cart' | 'account' | 'favorites'>('home');
@@ -857,24 +857,6 @@ export const SafiPremiumShop = React.memo(function SafiPremiumShop({
       <div className="bg-gradient-to-b from-[#0b6623] via-[#005a36] to-[#004d1a] text-white px-3.5 pt-2.5 pb-2.5 rounded-b-[28px] shadow-sm border-b border-emerald-700/60 relative overflow-hidden shrink-0 space-y-2.5">
         <div className="flex items-center justify-between gap-1">
           <div className="flex items-center gap-2">
-            <button 
-              type="button"
-              onClick={() => {
-                if (selectedProductDetails) { setSelectedProductDetails(null); return; }
-                if (showCheckoutModal) { setShowCheckoutModal(false); return; }
-                if (showProductModal) { setShowProductModal(false); return; }
-                if (showCategoryModal) { setShowCategoryModal(false); return; }
-                if (safiSelectedCategory) { setSafiSelectedCategory(null); return; }
-                if (activeTab !== 'home') {
-                  setActiveTab('home');
-                  return;
-                }
-                onClose();
-              }}
-              className="p-1.5 bg-white/20 hover:bg-white/30 text-white rounded-lg border border-white/20 active:scale-95 transition text-xs font-black cursor-pointer flex items-center gap-1"
-            >
-              <span>← ব্যাক</span>
-            </button>
             <div className="flex items-center gap-1.5">
               <span className="text-lg">🛍️</span>
               <div>

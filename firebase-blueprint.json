@@ -66,6 +66,25 @@
         "birthReg": { "type": "string", "description": "Birth registration number" },
         "nomineeName": { "type": "string", "description": "Nominee name" },
         "nomineeRelation": { "type": "string", "description": "Nominee relationship" },
+        "activeSessionToken": { "type": "string", "description": "Single active session token" },
+        "activeSessionCount": { "type": "number", "description": "Active device session count (0 or 1)" },
+        "deviceName": { "type": "string" },
+        "deviceModel": { "type": "string" },
+        "androidVersion": { "type": "string" },
+        "lastLoginIP": { "type": "string" },
+        "gpsCountry": { "type": "string" },
+        "gpsDivision": { "type": "string" },
+        "gpsDistrict": { "type": "string" },
+        "gpsUpazila": { "type": "string" },
+        "gpsVillage": { "type": "string" },
+        "twoStepEnabled": { "type": "boolean" },
+        "biometricsEnabled": { "type": "boolean" },
+        "notificationsEnabled": { "type": "boolean" },
+        "notificationsMuted": { "type": "boolean" },
+        "preferredLanguage": { "type": "string", "enum": ["bn", "en"] },
+        "preferredTheme": { "type": "string", "enum": ["light", "dark"] },
+        "accountDeleted": { "type": "boolean" },
+        "sessionRevokedAt": { "type": "number" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "name", "phone", "memberId", "pin", "role", "balance", "savings", "dueLoan"]
@@ -356,6 +375,31 @@
         "isUsed": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" }
       }
+    },
+    "UserSession": {
+      "title": "UserSession",
+      "description": "Single active login session, device hardware telemetry, and mandatory GPS location per member (latest only, overwritten per login)",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "activeSessionToken": { "type": "string" },
+        "activeSessionCount": { "type": "number" },
+        "deviceId": { "type": "string" },
+        "deviceName": { "type": "string" },
+        "phoneModel": { "type": "string" },
+        "androidVersion": { "type": "string" },
+        "ipAddress": { "type": "string" },
+        "latitude": { "type": "number" },
+        "longitude": { "type": "number" },
+        "country": { "type": "string" },
+        "division": { "type": "string" },
+        "district": { "type": "string" },
+        "upazila": { "type": "string" },
+        "village": { "type": "string" },
+        "fullAddress": { "type": "string" },
+        "loginAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "activeSessionToken", "activeSessionCount", "loginAt"]
     },
     "ServiceRecord": {
       "title": "ServiceRecord",
@@ -712,6 +756,10 @@
     "section_audits/{auditId}": {
       "schema": "SectionAudit",
       "description": "Admin-only per-section expense, profit, loss, and revenue audit entries"
+    },
+    "user_sessions/{uid}": {
+      "schema": "UserSession",
+      "description": "Latest single-device active session and mandatory GPS login telemetry per user"
     }
   }
 }

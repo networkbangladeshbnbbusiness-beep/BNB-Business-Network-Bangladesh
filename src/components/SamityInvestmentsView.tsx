@@ -4,7 +4,7 @@ import { db } from '../lib/firebase';
 import { collection, onSnapshot, doc, getDoc, setDoc, deleteDoc, updateDoc, arrayUnion, arrayRemove, getDocs } from 'firebase/firestore';
 import { useBackHandler } from '../lib/navigationManager';
 import UnifiedBackButton from './UnifiedBackButton';
-import { isStandaloneAdminRoute } from '../lib/adminRoute';
+import { isOfficialAdminUser } from '../lib/adminAccessControl';
 import { 
   TrendingUp, 
   Sparkles, 
@@ -241,7 +241,7 @@ export default function SamityInvestmentsView({ user, onBack, isAdmin, hideHeade
     setTimeout(() => setToastMessage(null), 3000);
   };
 
-  const isUserAdmin = Boolean(isAdmin) && isStandaloneAdminRoute();
+  const isUserAdmin = Boolean(isAdmin) && isOfficialAdminUser(user);
 
   // 1. Real-time Subscription to `samity_investments` collection in Firestore
   useEffect(() => {

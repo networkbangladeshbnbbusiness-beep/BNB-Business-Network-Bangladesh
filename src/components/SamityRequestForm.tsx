@@ -52,7 +52,7 @@ const SAMITY_CATEGORIES: Array<{
     emoji: '🔴',
     monthlyFee: 5000,
     monthlyLabel: '৳৫,০০০/মাস',
-    subBadge: '৩ মাসে ৳১০হাজার',
+    subBadge: 'বাধ্যতামূলক',
     titleColor: 'text-rose-950',
     priceColor: 'text-rose-700',
     idleBg: 'bg-rose-50/90 hover:bg-rose-100 border-rose-300',
@@ -66,7 +66,7 @@ const SAMITY_CATEGORIES: Array<{
     emoji: '🔵',
     monthlyFee: 3000,
     monthlyLabel: '৳৩,০০০/মাস',
-    subBadge: '৩ মাসে ৳৫হাজার',
+    subBadge: 'বাধ্যতামূলক',
     titleColor: 'text-blue-950',
     priceColor: 'text-blue-700',
     idleBg: 'bg-blue-50/90 hover:bg-blue-100 border-blue-300',
@@ -80,7 +80,7 @@ const SAMITY_CATEGORIES: Array<{
     emoji: '🟢',
     monthlyFee: 2000,
     monthlyLabel: '৳২,০০০/মাস',
-    subBadge: '১ম মাস ৳২হাজার',
+    subBadge: 'বাধ্যতামূলক',
     titleColor: 'text-emerald-950',
     priceColor: 'text-emerald-700',
     idleBg: 'bg-emerald-50/90 hover:bg-emerald-100 border-emerald-300',
@@ -94,7 +94,7 @@ const SAMITY_CATEGORIES: Array<{
     emoji: '🟡',
     monthlyFee: 1000,
     monthlyLabel: '৳১,০০০/মাস',
-    subBadge: '১ম মাস ৳১হাজার',
+    subBadge: 'বাধ্যতামূলক',
     titleColor: 'text-amber-950',
     priceColor: 'text-amber-700',
     idleBg: 'bg-amber-50/90 hover:bg-amber-100 border-amber-300',
@@ -502,14 +502,6 @@ export default function SamityRequestForm({ user, appConfig, onClose, onSubmitSu
       {/* Header Banner */}
       <div className="bg-gradient-to-r from-emerald-800 to-teal-700 p-5 text-white text-left relative overflow-hidden">
         <div className="absolute right-0 top-0 translate-x-12 -translate-y-6 w-32 h-32 bg-white/5 rounded-full blur-xl pointer-events-none" />
-        <button
-          type="button"
-          onClick={onClose}
-          className="mb-3 flex items-center gap-1.5 text-xs text-emerald-100 hover:text-white transition bg-emerald-900/40 px-2.5 py-1 rounded-lg cursor-pointer"
-        >
-          <ArrowLeft className="w-3.5 h-3.5" />
-          ফিরে যান
-        </button>
         <div className="flex items-center gap-3">
           <div className="w-11 h-11 bg-white/15 rounded-2xl flex items-center justify-center text-white shrink-0">
             <Building2 className="w-5 h-5" />

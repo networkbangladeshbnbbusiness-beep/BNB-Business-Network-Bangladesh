@@ -231,7 +231,7 @@ export interface DispatchReport {
   id: string;
   timestamp: string;
   actionType: 'bonus' | 'fine' | 'notice';
-  targetType: 'all' | 'single';
+  targetType: 'all' | 'samity' | 'general' | 'agent' | 'single' | 'multi';
   targetName: string;
   targetCount: number;
   amount: number;

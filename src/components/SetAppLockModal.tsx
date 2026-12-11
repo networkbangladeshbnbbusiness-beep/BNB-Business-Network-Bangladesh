@@ -52,22 +52,38 @@ export default function SetAppLockModal({
 
     setLoading(true);
 
-    // Save hashed PIN to Firestore
+    // Save PIN permanently to Firestore and invalidate any previous PIN
     if (user?.uid) {
       try {
         const pinHash = await hashPinClientAsync(cleanCode);
+        const nowIso = new Date().toISOString();
         const userRef = doc(db, 'users', user.uid);
         await updateDoc(userRef, {
+          pin: cleanCode,
+          appLockCode: cleanCode,
           pinHash,
+          walletPin: '',
+          securityPin: '',
           pinSet: true,
           isAppLocked: true,
           pinFailedAttempts: 0,
           pinLockedUntil: 0,
+          forcePinResetOnNextLogin: false,
           appLockResetRequested: false,
           appLockResetStatus: '',
-          appLockUpdatedAt: new Date().toISOString()
+          pinUpdatedAt: nowIso,
+          appLockUpdatedAt: nowIso,
+          updatedAt: nowIso
         });
+        try {
+          sessionStorage.setItem('amb_verified_pin', cleanCode);
+          localStorage.setItem('amb_user_pin', cleanCode);
+          localStorage.setItem('amb_user_pin_uid', user.uid);
+          localStorage.setItem('amb_user_pin_hash', pinHash);
+        } catch (e) {}
         if (user) {
+          user.pin = cleanCode;
+          user.appLockCode = cleanCode;
           user.pinSet = true;
         }
       } catch (err) {

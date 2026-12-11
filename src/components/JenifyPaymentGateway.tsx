@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { ChevronRight, ShieldCheck, AlertCircle, RefreshCw, ExternalLink, ArrowLeft, Loader2, Check, Smartphone, Lock } from 'lucide-react';
 import { apiUrl, getReturnOrigin, isStrictNative } from '../config/api';
+import { getSessionAuthHeaders, emitSessionInvalidated } from '../lib/sessionGuard';
 import { useBackHandler } from '../lib/navigationManager';
 import UnifiedBackButton from './UnifiedBackButton';
 import { Browser } from '@capacitor/browser';
@@ -417,7 +418,8 @@ export const JenifyPaymentGateway: React.FC<JenifyPaymentGatewayProps> = ({
         method: 'POST',
         headers: { 
           'Content-Type': 'application/json',
-          'Accept': 'application/json'
+          'Accept': 'application/json',
+          ...getSessionAuthHeaders()
         },
         signal: controller.signal,
         body: JSON.stringify({
@@ -438,6 +440,10 @@ export const JenifyPaymentGateway: React.FC<JenifyPaymentGatewayProps> = ({
         data = JSON.parse(responseText);
       } catch (parseErr) {
         throw new Error('পেমেন্ট সার্ভার থেকে সঠিক উত্তর পাওয়া যায়নি। অনুগ্রহ করে ইন্টারনেট সংযোগ চেক করে আবার চেষ্টা করুন।');
+      }
+
+      if (res.status === 401 || data?.code === 'session_invalidated' || data?.code === 'logged_out') {
+        emitSessionInvalidated(data?.error);
       }
 
       if (!res.ok) {

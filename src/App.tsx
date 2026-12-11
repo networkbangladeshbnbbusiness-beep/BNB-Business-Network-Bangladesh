@@ -5,7 +5,8 @@ import { doc, getDoc, getDocFromCache, collection, query, where, getDocs, update
 import { User, AppConfig, getEffectiveBalance } from './types';
 import { processUserSamitySavingsAutoDeduction, getUnpaidSamityMonths } from './lib/samitySavingsEngine';
 import { loadAppConfig, DEFAULT_CONFIG } from './lib/config';
-import { getStoredLanguage, setStoredLanguage } from './lib/i18n';
+import { getStoredLanguage, setStoredLanguage, t as i18nT, Language } from './lib/i18n';
+import { checkLocationStatus } from './lib/nativeLocation';
 import { normalizeMemberId, findUserInFirestoreByPhone, convertBengaliToEnglishDigits, getClientDeviceId, getDeviceFingerprint, isSameDevice, getNextSequentialMemberId, getDeviceBoundUser, saveUserToLocalBackup, verifyPinUniversal } from './lib/memberUtils';
 import { restoreAndSeedDatabase } from './lib/databaseSeeder';
 import { executeHistoryRetentionCleanup } from './lib/retentionCleanup';
@@ -22,11 +23,18 @@ import {
 import {
   clearStoredAdminToken,
   getOrCreateAdminSessionId,
+  getStoredAdminToken,
+  isOfficialAdminUser,
   markAdminSessionOffline,
   recordAdminLoginSession,
   registerServerAdminSession,
   revokeServerAdminSession
 } from './lib/adminAccessControl';
+import {
+  SESSION_INVALIDATED_EVENT,
+  validateActiveServerSession,
+  getSessionAuthHeaders
+} from './lib/sessionGuard';
 
 export { isStandaloneAdminRoute };
 
@@ -61,6 +69,7 @@ function isFakeOrTemporaryUid(uid?: string | null): boolean {
   const trimmed = String(uid).trim();
   return (
     !trimmed ||
+    trimmed === 'admin_master' ||
     trimmed === 'admin_master_100' ||
     trimmed.startsWith('user_member_') ||
     trimmed.startsWith('user_fallback_')
@@ -74,30 +83,17 @@ function isCorruptedFallbackUser(u: any): boolean {
   const hasIdentity = Boolean(
     (u.phone && String(u.phone).trim().length >= 5) ||
     (u.email && String(u.email).includes('@')) ||
-    u.role === 'admin' ||
-    u.uid === 'admin_master' ||
-    (u.memberId && u.memberId !== 'BNB00000000' && u.memberId !== 'BNB000000' && u.memberId !== 'N/A')
+    isOfficialAdminUser(u) ||
+    (u.memberId && u.memberId !== 'BNB00000000' && u.memberId !== 'BNB000000' && u.memberId !== 'N/A' && u.memberId !== 'MAIN_ADMIN')
   );
   return !hasIdentity;
 }
 
 function getStoredLocalUser(): User | null {
   if (typeof window === 'undefined') return null;
-  const onAdminRoute = isAdminBuildVariant();
-  if (!onAdminRoute) {
-    try {
-      localStorage.removeItem('amb_standalone_admin_software');
-      localStorage.removeItem('amb_admin_mode');
-      localStorage.removeItem('amb_standalone_admin_user');
-      localStorage.removeItem('bnb_admin_api_token');
-      sessionStorage.removeItem('amb_admin_active_view');
-      sessionStorage.removeItem('bnb_studio_user_preview');
-      sessionStorage.removeItem('bnb_admin_api_token');
-    } catch (e) {}
-  }
 
   const rawRememberedUid = localStorage.getItem('amb_user_uid');
-  const rememberedUid = !isFakeOrTemporaryUid(rawRememberedUid) && (onAdminRoute || rawRememberedUid !== 'admin_master') ? rawRememberedUid : null;
+  const rememberedUid = !isFakeOrTemporaryUid(rawRememberedUid) ? rawRememberedUid : null;
 
   // Clean up any previously corrupted fake UID in localStorage
   if (rawRememberedUid && isFakeOrTemporaryUid(rawRememberedUid)) {
@@ -110,13 +106,26 @@ function getStoredLocalUser(): User | null {
       const parsed = JSON.parse(lastUserRaw);
       if (parsed && !isCorruptedFallbackUser(parsed)) {
         const effectiveUid = !isFakeOrTemporaryUid(parsed.uid) ? parsed.uid : rememberedUid;
-        if (effectiveUid && (onAdminRoute || effectiveUid !== 'admin_master')) {
+        if (effectiveUid) {
+          const isOfficial = isOfficialAdminUser(parsed);
+          if (!isOfficial) {
+            try {
+              localStorage.removeItem('amb_standalone_admin_software');
+              localStorage.removeItem('amb_admin_mode');
+              localStorage.removeItem('amb_standalone_admin_user');
+              localStorage.removeItem('bnb_admin_api_token');
+              sessionStorage.removeItem('amb_admin_active_view');
+              sessionStorage.removeItem('bnb_studio_user_preview');
+              sessionStorage.removeItem('bnb_admin_api_token');
+            } catch (e) {}
+          }
           const storedBal = Number(localStorage.getItem('amb_user_balance') || '0');
           const parsedBal = getEffectiveBalance(parsed);
           const finalBal = parsedBal > 0 ? parsedBal : (storedBal > 0 ? storedBal : 0);
           return {
             ...parsed,
             uid: effectiveUid,
+            role: isOfficial ? 'admin' : (parsed.role === 'agent' ? 'agent' : 'user'),
             balance: finalBal,
             mainBalance: finalBal
           };
@@ -136,7 +145,7 @@ function getStoredLocalUser(): User | null {
       phone: rememberedPhone,
       memberId: localStorage.getItem('bnb_user_member_id') || localStorage.getItem('amb_user_member_id') || 'BNB00000000',
       pin: localStorage.getItem('amb_user_pin') || '',
-      role: onAdminRoute ? ((localStorage.getItem('amb_user_role') as any) || 'user') : 'user',
+      role: 'user',
       balance: storedBal,
       mainBalance: storedBal,
       savings: Number(localStorage.getItem('amb_user_savings') || '0'),
@@ -189,66 +198,11 @@ function getStoredLocalUser(): User | null {
 }
 
 export function isAuthorizedAdminUser(u?: User | null): boolean {
-  if (!u || u.isAdminBanned === true) return false;
-  const cleanPhone = u.phone?.replace(/\D/g, '') || '';
-  const email = (u.email || '').trim().toLowerCase();
-  const role = (u.role as string) || '';
-  return (
-    role === 'admin' ||
-    role === 'sub_admin' ||
-    role === 'super_admin' ||
-    u.uid === 'admin_master' ||
-    cleanPhone.endsWith('01111222233') ||
-    cleanPhone.endsWith('1111222233') ||
-    u.phone === '+8801111222233' ||
-    email === 'networkbangladeshbnbbusiness@gmail.com' ||
-    email === 'networkbangladeshambbusiness@gmail.com'
-  );
+  return isOfficialAdminUser(u);
 }
 
 export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(() => {
-    if (typeof window !== 'undefined' && isStandaloneAdminRoute()) {
-      try {
-        const savedAdminRaw = localStorage.getItem('amb_standalone_admin_user');
-        if (savedAdminRaw) {
-          const parsedAdmin = JSON.parse(savedAdminRaw);
-          if (parsedAdmin && !parsedAdmin.isAdminBanned && isAuthorizedAdminUser(parsedAdmin)) {
-            return parsedAdmin;
-          }
-          if (parsedAdmin?.isAdminBanned) {
-            localStorage.removeItem('amb_admin_mode');
-            localStorage.removeItem('amb_standalone_admin_user');
-            sessionStorage.removeItem('amb_admin_active_view');
-            return null;
-          }
-        }
-      } catch (e) {}
-      const stored = getStoredLocalUser();
-      if (stored && !stored.isAdminBanned && isAuthorizedAdminUser(stored)) {
-        return stored;
-      }
-      if (localStorage.getItem('amb_admin_mode') === 'true') {
-        return {
-          uid: 'admin_master',
-          name: 'Bangladesh BNB Administrator',
-          phone: '+8801111222233',
-          memberId: 'BNB00000000',
-          pin: '0008',
-          role: 'admin',
-          balance: Number(localStorage.getItem('amb_user_balance') || '0'),
-          mainBalance: Number(localStorage.getItem('amb_user_balance') || '0'),
-          savings: Number(localStorage.getItem('amb_user_savings') || '0'),
-          telecomBalance: 0,
-          superShopBalance: 0,
-          dueLoan: 0,
-          createdAt: new Date().toISOString(),
-          status: 'active',
-          samityStatus: 'approved'
-        } as User;
-      }
-      return null;
-    }
     const stored = getStoredLocalUser();
     if (stored) return stored;
     return null;
@@ -258,16 +212,6 @@ export default function App() {
       if (typeof window !== 'undefined') {
         const path = window.location.pathname.toLowerCase();
         const search = window.location.search.toLowerCase();
-        if (isStandaloneAdminRoute()) {
-          if (localStorage.getItem('amb_admin_mode') === 'true') {
-            sessionStorage.setItem('amb_session_unlocked', 'true');
-            return false;
-          }
-          const storedForAdmin = getStoredLocalUser();
-          if (!storedForAdmin || !isAuthorizedAdminUser(storedForAdmin)) {
-            return false;
-          }
-        }
         const hasPendingInvoice = Boolean(localStorage.getItem('amb_pending_zinipay_invoice'));
         if (
           search.includes('status=') ||
@@ -1284,44 +1228,122 @@ export default function App() {
   }, [darkMode]);
 
   const handleLanguageChange = (lang: string) => {
-    const nextLang = (lang === 'en' ? 'en' : 'bn') as any;
+    const nextLang = (lang === 'en' ? 'en' : 'bn') as Language;
     setStoredLanguage(nextLang);
     setAppLanguage(nextLang);
+    if (currentUser?.uid) {
+      setCurrentUser(prev => prev ? { ...prev, preferredLanguage: nextLang } : null);
+      updateDoc(doc(db, 'users', currentUser.uid), {
+        preferredLanguage: nextLang,
+        updatedAt: new Date().toISOString()
+      }).catch(() => {});
+    }
   };
 
   const handleThemeToggle = () => {
     const nextVal = !darkMode;
     setDarkMode(nextVal);
     localStorage.setItem('amb_dark_mode', String(nextVal));
+    if (currentUser?.uid) {
+      const nextTheme = nextVal ? 'dark' : 'light';
+      setCurrentUser(prev => prev ? { ...prev, preferredTheme: nextTheme } : null);
+      updateDoc(doc(db, 'users', currentUser.uid), {
+        preferredTheme: nextTheme,
+        updatedAt: new Date().toISOString()
+      }).catch(() => {});
+    }
   };
 
   const [drawerOpen, setDrawerOpen] = useState(false);
   const handleOpenDrawer = useCallback(() => setDrawerOpen(true), []);
   const handleCloseDrawer = useCallback(() => setDrawerOpen(false), []);
   const [adminOpen, setAdminOpen] = useState<boolean>(() => {
-    if (typeof window === 'undefined' || !isStandaloneAdminRoute()) return false;
-    try {
-      const savedAdminRaw = localStorage.getItem('amb_standalone_admin_user');
-      if (savedAdminRaw) {
-        const parsedAdmin = JSON.parse(savedAdminRaw);
-        if (parsedAdmin?.isAdminBanned) return false;
-        if (parsedAdmin && isAuthorizedAdminUser(parsedAdmin)) return true;
-      }
-    } catch (e) {}
+    if (typeof window === 'undefined') return false;
     const storedUser = getStoredLocalUser();
-    const isAdminSaved = (storedUser && !storedUser.isAdminBanned && isAuthorizedAdminUser(storedUser)) || localStorage.getItem('amb_admin_mode') === 'true';
-    return Boolean(isAdminSaved);
+    return Boolean(
+      storedUser &&
+      isAuthorizedAdminUser(storedUser) &&
+      sessionStorage.getItem('amb_session_unlocked') === 'true'
+    );
   });
-  const [standaloneAdminPhone, setStandaloneAdminPhone] = useState('');
-  const [standaloneAdminPin, setStandaloneAdminPin] = useState('');
-  const [standaloneAdminShowPin, setStandaloneAdminShowPin] = useState(false);
-  const [standaloneAdminLoading, setStandaloneAdminLoading] = useState(false);
-  const [standaloneAdminError, setStandaloneAdminError] = useState('');
   const lastForceAdminLogoutRef = useRef<string>('');
+  const lastForceLogoutAtRef = useRef<string>('');
+  const [sessionKickedMessage, setSessionKickedMessage] = useState<string>('');
 
-  // Automated Configurable History Retention Cleanup (Admin software build only)
+  const forceInvalidateAndLogout = useCallback((reasonMessage?: string) => {
+    try {
+      const keysToClear = [
+        'amb_user_phone',
+        'amb_user_uid',
+        'amb_user_name',
+        'amb_user_role',
+        'amb_user_member_id',
+        'amb_user_balance',
+        'amb_user_savings',
+        'amb_user_telecom_balance',
+        'amb_user_super_shop_balance',
+        'amb_user_due_loan',
+        'amb_user_samity_status',
+        'amb_user_pin',
+        'amb_user_pin_uid',
+        'amb_user_pin_hash',
+        'amb_registered_members',
+        'amb_all_users_backup',
+        'amb_last_user',
+        'amb_active_session_token',
+        'amb_admin_mode',
+        'amb_standalone_admin_user',
+        'amb_standalone_admin_software',
+        'bnb_pending_otp_code',
+        'bnb_pending_otp_user'
+      ];
+      keysToClear.forEach((k) => localStorage.removeItem(k));
+      for (let i = localStorage.length - 1; i >= 0; i--) {
+        const key = localStorage.key(i);
+        if (key && key.startsWith('amb_tx_cache_')) {
+          localStorage.removeItem(key);
+        }
+      }
+      sessionStorage.removeItem('amb_session_unlocked');
+      sessionStorage.removeItem('amb_admin_active_view');
+      sessionStorage.removeItem('amb_verified_pin');
+      sessionStorage.removeItem('amb_fresh_login_location_needed');
+      sessionStorage.removeItem('bnb_pending_otp_code');
+      sessionStorage.removeItem('bnb_pending_otp_user');
+      sessionStorage.removeItem('bnb_studio_user_preview');
+    } catch {}
+
+    clearStoredAdminToken();
+    revokeServerAdminSession(auth.currentUser?.uid).catch(() => {});
+
+    setCurrentUser(null);
+    setIsLocked(false);
+    setAdminOpen(false);
+    setDrawerOpen(false);
+    setShowLocationModal(false);
+    setTabHistory(['home']);
+    setSessionKickedMessage(
+      reasonMessage ||
+        'অন্য একটি ডিভাইসে লগইন হওয়ার কারণে আপনার এই ফোনের সেশন বাতিল ও স্বয়ংক্রিয়ভাবে লগআউট করা হয়েছে।'
+    );
+
+    if (auth.currentUser) {
+      signOut(auth).catch(() => {});
+    }
+  }, []);
+
   useEffect(() => {
-    if (!isAdminBuildVariant() || !adminOpen) return;
+    const onSessionInvalidated = (e: any) => {
+      const msg = e?.detail?.message;
+      forceInvalidateAndLogout(msg);
+    };
+    window.addEventListener(SESSION_INVALIDATED_EVENT, onSessionInvalidated);
+    return () => window.removeEventListener(SESSION_INVALIDATED_EVENT, onSessionInvalidated);
+  }, [forceInvalidateAndLogout]);
+
+  // Automated Configurable History Retention Cleanup (Official Admin session only)
+  useEffect(() => {
+    if (!adminOpen || !isAuthorizedAdminUser(currentUser)) return;
     const retentionDays = appConfig?.historyRetentionDays ?? 365;
     const lastRunRaw = localStorage.getItem('amb_last_retention_cleanup');
     let shouldRun = true;
@@ -1347,11 +1369,11 @@ export default function App() {
         console.warn("[RetentionSystem] Background retention cleanup error:", err);
       });
     }
-  }, [appConfig?.historyRetentionDays, adminOpen]);
+  }, [appConfig?.historyRetentionDays, adminOpen, currentUser?.email]);
 
-  // Pre-warm Admin Panel caches ONLY on the Standalone Admin Software (/admin), NEVER on User Software (/)
+  // Pre-warm Admin Panel caches ONLY when the verified Official Admin session is active
   useEffect(() => {
-    if (typeof window === 'undefined' || !isStandaloneAdminRoute()) return;
+    if (typeof window === 'undefined' || !adminOpen || !isAuthorizedAdminUser(currentUser)) return;
 
     // 1. Hydrate in-memory cache from localStorage immediately if not yet populated
     if (!Array.isArray((window as any).__bnbAdminUsersCache)) {
@@ -1413,13 +1435,22 @@ export default function App() {
   const [showDemoAuthPrompt, setShowDemoAuthPrompt] = useState(false);
   const [foregroundNotification, setForegroundNotification] = useState<{title: string, body: string} | null>(null);
   const [showExitConfirmModal, setShowExitConfirmModal] = useState(false);
+  const [showExitToast, setShowExitToast] = useState(false);
   const [showLocationModal, setShowLocationModal] = useState(() => {
     return sessionStorage.getItem('amb_fresh_login_location_needed') === 'true';
   });
+  const [logoutConfirmModal, setLogoutConfirmModal] = useState<{ open: boolean; toRegister: boolean }>({ open: false, toRegister: false });
+  const [logoutTwoStepCode, setLogoutTwoStepCode] = useState('');
+  const [logoutTwoStepError, setLogoutTwoStepError] = useState('');
+  const [logoutVerifying, setLogoutVerifying] = useState(false);
 
-  // Connect NavigationManager exit confirmation callback
+  // Connect NavigationManager Home double-back exit toast callback (1-second window)
   useEffect(() => {
-    navigationManager.setExitConfirmCallback(setShowExitConfirmModal);
+    navigationManager.setExitToastCallback(setShowExitToast);
+    navigationManager.setExitConfirmCallback(null);
+    return () => {
+      navigationManager.setExitToastCallback(null);
+    };
   }, []);
 
   // Block back navigation while payment session is restoring or verifying
@@ -1452,11 +1483,22 @@ export default function App() {
   useBackHandler(() => {
     if (showLocationModal) {
       sessionStorage.removeItem('amb_fresh_login_location_needed');
+      sessionStorage.setItem('bnb_location_prompt_dismissed', 'true');
       setShowLocationModal(false);
       return true;
     }
     return false;
   }, showLocationModal, 90);
+
+  useBackHandler(() => {
+    if (logoutConfirmModal.open) {
+      setLogoutConfirmModal({ open: false, toRegister: false });
+      setLogoutTwoStepCode('');
+      setLogoutTwoStepError('');
+      return true;
+    }
+    return false;
+  }, logoutConfirmModal.open, 88);
 
   useBackHandler(() => {
     if (showDemoAuthPrompt) {
@@ -1504,12 +1546,8 @@ export default function App() {
           return true;
         }
       }
-      // In standalone admin mode (/admin or ?app=admin), never bounce out to the member app on root back
-      if (isStandaloneAdminRoute()) {
-        return false;
-      }
-      setAdminOpen(false);
-      return true;
+      // Keep official admin inside AdminPanel until explicit logout
+      return false;
     }
     return false;
   }, adminOpen, 50);
@@ -1673,13 +1711,20 @@ export default function App() {
     let changed = false;
     const updatedUser = { ...user };
 
-    // Lock & Guarantee permanent immutable memberId
-    if (updatedUser.role === 'admin' || updatedUser.uid === 'admin_master') {
+    // Lock & Guarantee permanent immutable memberId:
+    // ONLY the single Official Gmail account gets MAIN_ADMIN; regular users can never obtain MAIN_ADMIN
+    if (isOfficialAdminUser(updatedUser)) {
       if (updatedUser.memberId !== 'MAIN_ADMIN') {
         updatedUser.memberId = 'MAIN_ADMIN';
         changed = true;
       }
-    } else if (!updatedUser.memberId || updatedUser.memberId === 'BNB00000000' || updatedUser.memberId === 'BNB00000000' || updatedUser.memberId === 'N/A' || updatedUser.memberId === '') {
+    } else if (
+      !updatedUser.memberId ||
+      updatedUser.memberId === 'MAIN_ADMIN' ||
+      updatedUser.memberId === 'BNB00000000' ||
+      updatedUser.memberId === 'N/A' ||
+      updatedUser.memberId === ''
+    ) {
       try {
         const nextId = await getNextSequentialMemberId();
         updatedUser.memberId = nextId;
@@ -1688,7 +1733,7 @@ export default function App() {
     } else {
       // Normalize padding only (e.g. BNB00000013), never alter serial numbers
       const normalizedId = normalizeMemberId(updatedUser.memberId);
-      if (updatedUser.memberId !== normalizedId && normalizedId !== 'BNB00000000' && normalizedId !== 'BNB00000000') {
+      if (updatedUser.memberId !== normalizedId && normalizedId !== 'BNB00000000') {
         updatedUser.memberId = normalizedId;
         changed = true;
       }
@@ -1712,11 +1757,10 @@ export default function App() {
     if (updatedUser.profitsBalance === undefined || updatedUser.profitsBalance === null || isNaN(Number(updatedUser.profitsBalance))) { updatedUser.profitsBalance = 0; }
     if (updatedUser.dueLoan === undefined || updatedUser.dueLoan === null || isNaN(Number(updatedUser.dueLoan))) { updatedUser.dueLoan = 0; }
 
-    const cleanPhone = updatedUser.phone?.replace(/\D/g, '') || '';
-    const isDeveloper = cleanPhone.endsWith('01111222233') || cleanPhone.endsWith('1111222233') || updatedUser.phone === '+8801111222233' || updatedUser.uid === 'admin_master';
-    if (isAdminBuildVariant() && isDeveloper && updatedUser.role !== 'admin') {
+    if (isAuthorizedAdminUser(updatedUser)) {
       updatedUser.role = 'admin';
-      changed = true;
+    } else if (updatedUser.role !== 'agent') {
+      updatedUser.role = 'user';
     }
 
     const isRealUser = updatedUser.phone && 
@@ -1864,35 +1908,59 @@ export default function App() {
             if (resolvedUserData) {
               const finalUserData = await autoPromoteAndReturnUser(resolvedUserData);
 
-              // Multi-environment session support (Website Chrome Browser + Play Store App can run simultaneously)
-              if (finalUserData.activeSessionToken) {
+              // Strict Single-Device Session Validation on Startup
+              const localSessionToken = localStorage.getItem('amb_active_session_token') || '';
+              const remoteSessionToken = String(finalUserData.activeSessionToken || '').trim();
+              if (
+                finalUserData.isLoggedIn === false ||
+                finalUserData.activeSessionCount === 0 ||
+                (localSessionToken && remoteSessionToken && localSessionToken !== remoteSessionToken)
+              ) {
+                forceInvalidateAndLogout(
+                  'অন্য একটি ডিভাইসে লগইন হওয়ার কারণে বা লগআউট হওয়ায় আপনার সেশন বাতিল করা হয়েছে। পুনরায় লগইন করুন।'
+                );
+                return;
+              }
+              if (localSessionToken) {
+                const serverSessionCheck = await validateActiveServerSession(finalUserData.uid);
+                if (!serverSessionCheck.valid) {
+                  forceInvalidateAndLogout(serverSessionCheck.message);
+                  return;
+                }
+              } else if (finalUserData.activeSessionToken) {
                 localStorage.setItem('amb_active_session_token', finalUserData.activeSessionToken);
               }
+              lastForceLogoutAtRef.current = String((finalUserData as any).forceLogoutAt || '');
 
-              if (isAdminBuildVariant()) {
-                const hasSavedAdminSession =
-                  localStorage.getItem('amb_admin_mode') === 'true' ||
-                  Boolean(localStorage.getItem('amb_standalone_admin_user'));
-                if (hasSavedAdminSession && isAuthorizedAdminUser(finalUserData) && !finalUserData.isAdminBanned) {
-                  localStorage.setItem('amb_admin_mode', 'true');
-                  localStorage.setItem('amb_standalone_admin_user', JSON.stringify(finalUserData));
-                  const cachedAdminPin = sessionStorage.getItem('amb_verified_pin') || localStorage.getItem('amb_user_pin') || '';
-                  if (cachedAdminPin) {
-                    registerServerAdminSession(finalUserData, cachedAdminPin, authUser.uid).catch(() => {});
-                  }
-                  setCurrentUser(finalUserData);
+              if (finalUserData.pin && /^\d{4}$/.test(String(finalUserData.pin).trim()) && !isAuthorizedAdminUser(finalUserData)) {
+                localStorage.setItem('amb_user_pin', String(finalUserData.pin).trim());
+                localStorage.setItem('amb_user_pin_uid', finalUserData.uid);
+              }
+              localStorage.setItem('amb_user_uid', finalUserData.uid);
+              localStorage.setItem('amb_last_user', JSON.stringify(finalUserData));
+              saveUserToLocalBackup(finalUserData);
+
+              const isOfficialAdmin = isAuthorizedAdminUser(finalUserData);
+              if (isOfficialAdmin) {
+                const adminProfile: User = { ...finalUserData, role: 'admin' };
+                localStorage.removeItem('amb_user_pin');
+                localStorage.removeItem('amb_user_pin_uid');
+                sessionStorage.removeItem('amb_verified_pin');
+                setCurrentUser(adminProfile);
+                if (getStoredAdminToken()) {
                   setIsLocked(false);
                   setAdminOpen(true);
+                } else {
+                  setIsLocked(true);
+                  setAdminOpen(false);
                 }
               } else {
-                if (finalUserData.pin && /^\d{4}$/.test(String(finalUserData.pin).trim())) {
-                  localStorage.setItem('amb_user_pin', String(finalUserData.pin).trim());
-                  localStorage.setItem('amb_user_pin_uid', finalUserData.uid);
-                }
-                localStorage.setItem('amb_user_uid', finalUserData.uid);
-                localStorage.setItem('amb_last_user', JSON.stringify(finalUserData));
-                saveUserToLocalBackup(finalUserData);
-                setCurrentUser(finalUserData);
+                clearStoredAdminToken();
+                localStorage.removeItem('amb_admin_mode');
+                localStorage.removeItem('amb_standalone_admin_user');
+                sessionStorage.removeItem('amb_admin_active_view');
+                setAdminOpen(false);
+                setCurrentUser({ ...finalUserData, role: finalUserData.role === 'agent' ? 'agent' : 'user' });
                 const isReturningFromPayment = 
                   window.location.pathname.toLowerCase().includes('/payment/result') ||
                   window.location.pathname.toLowerCase().includes('/dashboard') ||
@@ -1929,8 +1997,9 @@ export default function App() {
   useEffect(() => {
     if (!currentUser?.uid) return;
     
-    // Setup FCM
+    // Setup FCM (respecting user notification on/off preference)
     setupFCM(currentUser.uid, (notification) => {
+      if (localStorage.getItem('amb_notify_enabled') === 'false') return;
       setForegroundNotification(notification);
       setTimeout(() => setForegroundNotification(null), 5000);
     });
@@ -1944,8 +2013,38 @@ export default function App() {
           uData.memberId = normalized;
         }
 
-        if (uData.activeSessionToken) {
-          localStorage.setItem('amb_active_session_token', uData.activeSessionToken);
+        const localToken = typeof window !== 'undefined' ? (localStorage.getItem('amb_active_session_token') || '') : '';
+        const remoteToken = String(uData.activeSessionToken || '').trim();
+        const incomingForceLogoutAt = String((uData as any).forceLogoutAt || '');
+        const prevForceLogoutAt = lastForceLogoutAtRef.current;
+        const isFreshForceLogout =
+          Boolean(incomingForceLogoutAt) &&
+          ((Boolean(prevForceLogoutAt) && incomingForceLogoutAt !== prevForceLogoutAt) ||
+            (!prevForceLogoutAt && Math.abs(Date.now() - new Date(incomingForceLogoutAt).getTime()) < 30000));
+        if (incomingForceLogoutAt) {
+          lastForceLogoutAtRef.current = incomingForceLogoutAt;
+        }
+
+        if (uData.accountDeleted === true || String(uData.status || '') === 'deleted') {
+          forceInvalidateAndLogout(
+            appLanguage === 'en'
+              ? 'This account has been permanently deleted.'
+              : 'এই অ্যাকাউন্টটি স্থায়ীভাবে মুছে ফেলা হয়েছে।'
+          );
+          return;
+        }
+
+        if (
+          (localToken && remoteToken && remoteToken !== localToken) ||
+          (localToken && (uData.isLoggedIn === false || (uData as any).activeSessionCount === 0)) ||
+          isFreshForceLogout
+        ) {
+          forceInvalidateAndLogout(
+            isFreshForceLogout && (uData.isLoggedIn === false || (uData as any).activeSessionCount === 0)
+              ? 'নিরাপত্তা বা এডমিন নির্দেশে এই ফোনের সেশন বাতিল ও লগআউট করা হয়েছে। অনুগ্রহ করে পুনরায় লগইন করুন।'
+              : 'অন্য একটি ডিভাইসে লগইন হওয়ার কারণে আপনার এই ফোনের সেশন স্বয়ংক্রিয়ভাবে লগআউট করা হয়েছে।'
+          );
+          return;
         }
 
         const effectiveBal = getEffectiveBalance(uData);
@@ -1960,40 +2059,42 @@ export default function App() {
           uData.pin = sessionPin;
         }
 
-        // Real-time Ban & Instant Kickout Enforcement for Standalone Admin Software
-        if (isAdminBuildVariant() && adminOpen) {
-          const isRevoked = uData.isAdminBanned === true || !isAuthorizedAdminUser({ ...uData, uid: snap.id });
-          const incomingForceLogout = String(uData.forceAdminLogoutAt || '');
-          const prevForceLogout = lastForceAdminLogoutRef.current;
-          const wasFreshlyKicked =
-            Boolean(incomingForceLogout) &&
-            ((Boolean(prevForceLogout) && incomingForceLogout !== prevForceLogout) ||
-              (!prevForceLogout && Math.abs(Date.now() - new Date(incomingForceLogout).getTime()) < 25000));
-
-          if (incomingForceLogout) {
-            lastForceAdminLogoutRef.current = incomingForceLogout;
-          }
-
-          if (isRevoked || wasFreshlyKicked) {
+        // Real-time Official Admin Authorization & Ban Enforcement
+        const hydratedCandidate = { ...uData, uid: snap.id } as User;
+        const isStillOfficialAdmin = isAuthorizedAdminUser(hydratedCandidate);
+        if (!isStillOfficialAdmin) {
+          if (adminOpen) {
             revokeServerAdminSession(auth.currentUser?.uid).catch(() => {});
             localStorage.removeItem('amb_admin_mode');
             localStorage.removeItem('amb_standalone_admin_user');
             sessionStorage.removeItem('amb_admin_active_view');
             setAdminOpen(false);
-            setCurrentUser(null);
-            setStandaloneAdminError(
-              uData.isAdminBanned === true
-                ? '⛔ আপনার আইডি সুপার এডমিন কর্তৃক স্থায়ীভাবে ব্যান করা হয়েছে! আপনি আর কখনোই এডমিন প্যানেলে প্রবেশ করতে পারবেন না।'
-                : wasFreshlyKicked
-                  ? '⛔ সুপার এডমিন আপনার চলমান এডমিন সেশনটি তাৎক্ষণিক লগআউট করে দিয়েছেন।'
-                  : '⛔ আপনার এডমিন অ্যাক্সেস বাতিল করা হয়েছে।'
-            );
-            return;
           }
+          uData.role = uData.role === 'agent' ? 'agent' : 'user';
+        } else {
+          uData.role = 'admin';
+          if (adminOpen) {
+            const incomingForceLogout = String(uData.forceAdminLogoutAt || '');
+            const prevForceLogout = lastForceAdminLogoutRef.current;
+            const wasFreshlyKicked =
+              Boolean(incomingForceLogout) &&
+              ((Boolean(prevForceLogout) && incomingForceLogout !== prevForceLogout) ||
+                (!prevForceLogout && Math.abs(Date.now() - new Date(incomingForceLogout).getTime()) < 25000));
 
-          try {
-            localStorage.setItem('amb_standalone_admin_user', JSON.stringify({ ...uData, uid: snap.id }));
-          } catch {}
+            if (incomingForceLogout) {
+              lastForceAdminLogoutRef.current = incomingForceLogout;
+            }
+
+            if (wasFreshlyKicked) {
+              revokeServerAdminSession(auth.currentUser?.uid).catch(() => {});
+              localStorage.removeItem('amb_admin_mode');
+              localStorage.removeItem('amb_standalone_admin_user');
+              sessionStorage.removeItem('amb_admin_active_view');
+              setAdminOpen(false);
+              setCurrentUser(null);
+              return;
+            }
+          }
         }
 
         setCurrentUser((prev) => {
@@ -2007,6 +2108,7 @@ export default function App() {
             prev.telecomBalance === uData.telecomBalance &&
             prev.superShopBalance === uData.superShopBalance &&
             prev.role === uData.role &&
+            prev.email === uData.email &&
             prev.status === uData.status &&
             prev.samityStatus === uData.samityStatus &&
             prev.isAdminBanned === uData.isAdminBanned &&
@@ -2025,11 +2127,36 @@ export default function App() {
     });
 
     return () => unsub();
-  }, [currentUser?.uid, adminOpen]);
+  }, [currentUser?.uid, adminOpen, forceInvalidateAndLogout]);
+
+  // Periodically validate active single session against server on app focus / resume
+  useEffect(() => {
+    if (!currentUser?.uid) return;
+    let lastCheckedAt = 0;
+    const checkNow = () => {
+      const now = Date.now();
+      if (now - lastCheckedAt < 15000) return;
+      lastCheckedAt = now;
+      validateActiveServerSession(currentUser.uid).then((res) => {
+        if (!res.valid) {
+          forceInvalidateAndLogout(res.message);
+        }
+      }).catch(() => {});
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') checkNow();
+    };
+    window.addEventListener('focus', checkNow);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('focus', checkNow);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [currentUser?.uid, forceInvalidateAndLogout]);
 
   // Real-time Session Kickout / Ban Listener for the active admin_sessions doc
   useEffect(() => {
-    if (!isAdminBuildVariant() || !adminOpen || !currentUser?.uid) return;
+    if (!adminOpen || !isAuthorizedAdminUser(currentUser) || !currentUser?.uid) return;
     const activeSessionId = getOrCreateAdminSessionId();
     const sessRef = doc(db, 'admin_sessions', activeSessionId);
     const unsubSess = onSnapshot(sessRef, (snap) => {
@@ -2042,15 +2169,10 @@ export default function App() {
         sessionStorage.removeItem('amb_admin_active_view');
         setAdminOpen(false);
         setCurrentUser(null);
-        setStandaloneAdminError(
-          sessData.status === 'banned_kicked'
-            ? '⛔ আপনার আইডি সুপার এডমিন কর্তৃক স্থায়ীভাবে ব্যান করা হয়েছে! আপনি আর কখনোই এডমিন প্যানেলে প্রবেশ করতে পারবেন না।'
-            : '⛔ সুপার এডমিন আপনার চলমান এডমিন সেশনটি তাৎক্ষণিক লগআউট করে দিয়েছেন।'
-        );
       }
     }, () => {});
     return () => unsubSess();
-  }, [adminOpen, currentUser?.uid]);
+  }, [adminOpen, currentUser?.uid, currentUser?.email]);
 
   // Real-time Agent Live Geolocation Auto-Update (Throttled to at most once every 3 minutes to prevent UI & Firestore lag)
   useEffect(() => {
@@ -2058,6 +2180,7 @@ export default function App() {
 
     let watchId: number | null = null;
     let lastLocationSyncTime = 0;
+    let bestSyncedAccuracy = Infinity;
 
     const startLocationTracking = () => {
       if (!navigator.geolocation) return;
@@ -2065,26 +2188,71 @@ export default function App() {
       watchId = navigator.geolocation.watchPosition(
         async (position) => {
           const now = Date.now();
-          if (now - lastLocationSyncTime < 180000) return;
-          lastLocationSyncTime = now;
+          const { latitude, longitude, accuracy } = position.coords;
+          const accNum = Number.isFinite(accuracy) ? Math.round(accuracy) : 9999;
 
-          const { latitude, longitude } = position.coords;
+          // Sync immediately whenever GPS sharpens significantly (e.g., from 800m cell to 12m satellite),
+          // otherwise throttle periodic movement updates to every 90 seconds.
+          const isMuchSharper = accNum < bestSyncedAccuracy * 0.6 && accNum <= 100;
+          if (!isMuchSharper && now - lastLocationSyncTime < 90000) return;
+
+          lastLocationSyncTime = now;
+          if (accNum < bestSyncedAccuracy) {
+            bestSyncedAccuracy = accNum;
+          }
+
           try {
-            const updateObj = {
+            let structured: any = null;
+            try {
+              const { reverseGeocodeStructured } = await import('./lib/deviceSecurity');
+              structured = await reverseGeocodeStructured(latitude, longitude);
+            } catch {}
+
+            const updateObj: Record<string, any> = {
               latitude,
               longitude,
               lat: latitude,
               lng: longitude,
               realLat: latitude,
               realLng: longitude,
+              gpsAccuracy: accNum,
               hasRealGPS: true,
+              locationSource: accNum <= 35 ? 'gps_exact' : 'web_geolocation',
               lastSeen: 'Active Now',
               lastSeenAt: new Date().toISOString(),
               isOnline: true
             };
+            if (structured?.fullAddress) {
+              updateObj.fullAddress = structured.fullAddress;
+              updateObj.lastLocation = structured.fullAddress;
+              updateObj.lastLocationAddress = structured.fullAddress;
+              updateObj.gpsCountry = structured.country;
+              updateObj.gpsDivision = structured.division;
+              updateObj.gpsDistrict = structured.district;
+              updateObj.gpsUpazila = structured.upazila;
+              updateObj.gpsVillage = structured.village;
+            }
 
             const userRef = doc(db, 'users', currentUser.uid);
             updateDoc(userRef, updateObj).catch(() => {});
+
+            // Also sync to loginSecurityInfo & user_sessions so Admin Panel always sees exact satellite coordinates
+            fetch(apiUrl('/api/session/update-gps'), {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                ...getSessionAuthHeaders()
+              },
+              body: JSON.stringify({
+                uid: currentUser.uid,
+                latitude,
+                longitude,
+                accuracy: accNum,
+                isRealGPS: true,
+                source: accNum <= 35 ? 'gps_exact' : 'web_geolocation',
+                location: structured || undefined
+              })
+            }).catch(() => {});
 
             if (currentUser.role === 'agent' || (currentUser as any).isAgent) {
               const agentRef = doc(db, 'agents', currentUser.uid);
@@ -2099,7 +2267,7 @@ export default function App() {
         (error) => {
           console.warn("Continuous geolocation tracking failed:", error);
         },
-        { enableHighAccuracy: false, maximumAge: 60000, timeout: 15000 }
+        { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 }
       );
     };
 
@@ -2121,7 +2289,7 @@ export default function App() {
       const isDeviceAuth = isSameDevice(currentUser.currentDeviceId, currentUser.deviceFingerprint, deviceId, deviceFingerprint, currentUser.activeDeviceTokens);
       const isFirstBinding = !currentUser.currentDeviceId || currentUser.deviceLockBypassed;
 
-      // Only perform registration if this is the first binding, bypass enabled, or already authorized
+      // Keep single active device record (never grow activeDeviceTokens array unboundedly)
       if (isFirstBinding || isDeviceAuth) {
         const registerDevice = async () => {
           try {
@@ -2132,9 +2300,8 @@ export default function App() {
             if (!currentUser.deviceFingerprint) {
               updates.deviceFingerprint = deviceFingerprint;
             }
-            const existingTokens = Array.isArray(currentUser.activeDeviceTokens) ? currentUser.activeDeviceTokens : [];
-            if (!existingTokens.includes(deviceId) || !existingTokens.includes(deviceFingerprint)) {
-              updates.activeDeviceTokens = Array.from(new Set([...existingTokens, deviceId, deviceFingerprint].filter(Boolean)));
+            if (!Array.isArray(currentUser.activeDeviceTokens) || currentUser.activeDeviceTokens.length !== 1 || currentUser.activeDeviceTokens[0] !== deviceId) {
+              updates.activeDeviceTokens = [deviceId];
             }
             if (Object.keys(updates).length > 0) {
               await updateDoc(doc(db, 'users', currentUser.uid), updates);
@@ -2178,12 +2345,36 @@ export default function App() {
     };
   }, [currentUser?.uid, isLocked]);
 
-  // Periodic background location auto-update (Last Location System - Overwrites previous record)
+  // Startup GPS / Location Check: prompt user cleanly ONLY when GPS or Location permission is OFF
+  useEffect(() => {
+    if (!currentUser?.uid || loading || isLocked || isAuthorizedAdminUser(currentUser)) return;
+    if (sessionStorage.getItem('bnb_location_prompt_dismissed') === 'true') return;
+
+    let cancelled = false;
+    checkLocationStatus()
+      .then((status) => {
+        if (cancelled) return;
+        if (!status.gpsEnabled || !status.permissionGranted) {
+          setShowLocationModal(true);
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser?.uid, loading, isLocked]);
+
+  // Periodic background location auto-update (only runs silently when GPS + permission are already enabled)
   useEffect(() => {
     if (!currentUser?.uid || isLocked) return;
 
     const runLocationUpdate = async () => {
       try {
+        const status = await checkLocationStatus();
+        if (!status.gpsEnabled || !status.permissionGranted) {
+          return;
+        }
         const locRes = await syncUserLocationNow(currentUser.uid);
         localStorage.setItem('amb_location_permission_granted', 'true');
         if (locRes && locRes.address) {
@@ -2228,7 +2419,7 @@ export default function App() {
       localStorage.setItem('amb_user_telecom_balance', String(currentUser.telecomBalance || 0));
       localStorage.setItem('amb_user_super_shop_balance', String(currentUser.superShopBalance || 0));
       localStorage.setItem('amb_user_due_loan', String(currentUser.dueLoan || 0));
-      if (currentUser.pin) {
+      if (currentUser.pin && !isAuthorizedAdminUser(currentUser)) {
         localStorage.setItem('amb_user_pin', String(currentUser.pin));
       }
       localStorage.setItem('amb_last_user', JSON.stringify({ ...currentUser, balance: effectiveBal, mainBalance: effectiveBal }));
@@ -2237,41 +2428,78 @@ export default function App() {
   }, [currentUser]);
 
   const handleLoginSuccess = (userData: User) => {
-    // 1. Immediately switch screen in 0ms
-    setCurrentUser(userData);
-    setPreferRegister(false);
-    localStorage.setItem('amb_user_phone', userData.phone || '');
-    localStorage.setItem('amb_user_uid', userData.uid);
-    if (userData.pin) {
-      localStorage.setItem('amb_user_pin', String(userData.pin));
+    const isOfficialAdmin = isAuthorizedAdminUser(userData);
+    const sanitizedUser: User = {
+      ...userData,
+      role: isOfficialAdmin ? 'admin' : (userData.role === 'agent' ? 'agent' : 'user')
+    };
+
+    // 1. Clear previous kickout notices & immediately switch screen in 0ms
+    setSessionKickedMessage('');
+    sessionStorage.removeItem('bnb_location_prompt_dismissed');
+    if (typeof sanitizedUser.notificationsEnabled === 'boolean') {
+      localStorage.setItem('amb_notify_enabled', String(sanitizedUser.notificationsEnabled));
     }
-    saveUserToLocalBackup(userData);
+    if (typeof sanitizedUser.notificationsMuted === 'boolean') {
+      localStorage.setItem('amb_notify_muted', String(sanitizedUser.notificationsMuted));
+    }
+    lastForceLogoutAtRef.current = String((sanitizedUser as any).forceLogoutAt || '');
+    setCurrentUser(sanitizedUser);
+    setPreferRegister(false);
+    localStorage.setItem('amb_user_phone', sanitizedUser.phone || '');
+    localStorage.setItem('amb_user_uid', sanitizedUser.uid);
+    if (sanitizedUser.activeSessionToken) {
+      localStorage.setItem('amb_active_session_token', sanitizedUser.activeSessionToken);
+    }
+    if (sanitizedUser.pin && !isOfficialAdmin) {
+      localStorage.setItem('amb_user_pin', String(sanitizedUser.pin));
+    } else if (isOfficialAdmin) {
+      localStorage.removeItem('amb_user_pin');
+      localStorage.removeItem('amb_user_pin_uid');
+      sessionStorage.removeItem('amb_verified_pin');
+    }
+    saveUserToLocalBackup(sanitizedUser);
 
-    const isLockedToOther = false;
-
-    if (!isLockedToOther) {
-      // User rule: "একবার লগ আউট করলে তাহলে লগইন চাইবে তারপর পিন চাইবে"
-      // Immediately lock and require PIN after successful login
-      setIsLocked(true);
-      sessionStorage.removeItem('amb_session_unlocked');
-      if (isAdminBuildVariant() && isAuthorizedAdminUser(userData)) {
-        localStorage.setItem('amb_admin_mode', 'true');
-        localStorage.setItem('amb_standalone_admin_user', JSON.stringify(userData));
+    if (isOfficialAdmin) {
+      // Main Admin Gmail: open Admin Panel ONLY when both Gmail OTP AND 4-digit PIN have been verified on server (in-memory adminToken issued)
+      lastForceAdminLogoutRef.current = String(sanitizedUser.forceAdminLogoutAt || '');
+      if (getStoredAdminToken()) {
         sessionStorage.setItem('amb_session_unlocked', 'true');
         sessionStorage.setItem('amb_admin_active_view', 'true');
         setIsLocked(false);
         setAdminOpen(true);
+        setShowLocationModal(false);
+        recordAdminLoginSession(sanitizedUser).catch(() => {});
+      } else {
+        sessionStorage.removeItem('amb_session_unlocked');
+        sessionStorage.removeItem('amb_admin_active_view');
+        setAdminOpen(false);
+        setIsLocked(true);
+        setShowLocationModal(false);
       }
-      setShowLocationModal(false);
     } else {
-      setIsLocked(false);
+      // Every other Gmail -> strictly regular User ID / Member Dashboard
+      // If 4-digit PIN + GPS were just verified during Login/ForgotPIN, unlock directly without redundant second PIN screen
+      clearStoredAdminToken();
+      localStorage.removeItem('amb_admin_mode');
+      localStorage.removeItem('amb_standalone_admin_user');
+      sessionStorage.removeItem('amb_admin_active_view');
+      setAdminOpen(false);
+      const alreadyUnlockedAfterLoginPin = sessionStorage.getItem('amb_session_unlocked') === 'true';
+      setIsLocked(!alreadyUnlockedAfterLoginPin);
       setShowLocationModal(false);
     }
 
     // 2. Run autoPromote in the background asynchronously without blocking UI render
-    autoPromoteAndReturnUser(userData).then(finalUserData => {
-      setCurrentUser(finalUserData);
-      saveUserToLocalBackup(finalUserData);
+    autoPromoteAndReturnUser(sanitizedUser).then(finalUserData => {
+      const finalSanitized: User = {
+        ...finalUserData,
+        activeSessionToken: finalUserData.activeSessionToken || sanitizedUser.activeSessionToken,
+        activeSessionCount: finalUserData.activeSessionCount ?? sanitizedUser.activeSessionCount ?? 1,
+        role: isAuthorizedAdminUser(finalUserData) ? 'admin' : (finalUserData.role === 'agent' ? 'agent' : 'user')
+      };
+      setCurrentUser(finalSanitized);
+      saveUserToLocalBackup(finalSanitized);
     }).catch(err => console.warn('Background autoPromote error:', err));
   };
 
@@ -2279,14 +2507,76 @@ export default function App() {
   const [isLoggingOutLock, setIsLoggingOutLock] = useState(false);
   const [logoutTargetToRegister, setLogoutTargetToRegister] = useState(false);
 
-  const handleLogout = (toRegister = false) => {
+  const handleLogout = (toRegister = false, skipConfirm = false) => {
     setDrawerOpen(false);
-    handleDirectLogout(toRegister);
+    if (skipConfirm || !currentUser || isAuthorizedAdminUser(currentUser)) {
+      handleDirectLogout(toRegister);
+      return;
+    }
+    setLogoutTwoStepCode('');
+    setLogoutTwoStepError('');
+    setLogoutConfirmModal({ open: true, toRegister });
+  };
+
+  const handleConfirmLogoutSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentUser) {
+      setLogoutConfirmModal({ open: false, toRegister: false });
+      return;
+    }
+    if (currentUser.twoStepEnabled) {
+      const cleanCode = convertBengaliToEnglishDigits(logoutTwoStepCode).replace(/\D/g, '').trim();
+      if (cleanCode.length !== 6 || !/^\d{6}$/.test(cleanCode)) {
+        setLogoutTwoStepError(
+          appLanguage === 'en'
+            ? 'Please enter your valid 6-digit Two-Step passcode.'
+            : 'অনুগ্রহ করে আপনার সঠিক 6 সংখ্যার টু-স্টেপ পাসকোড দিন।'
+        );
+        return;
+      }
+      setLogoutVerifying(true);
+      setLogoutTwoStepError('');
+      try {
+        const resp = await fetch(apiUrl('/api/auth/two-step'), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...getSessionAuthHeaders()
+          },
+          body: JSON.stringify({
+            uid: currentUser.uid,
+            action: 'verify',
+            passcode: cleanCode
+          })
+        });
+        const data = await resp.json().catch(() => null);
+        if (!resp.ok || !data?.verified) {
+          setLogoutTwoStepError(
+            data?.error ||
+              (appLanguage === 'en' ? 'Incorrect 6-digit passcode.' : '6 সংখ্যার পাসকোড সঠিক নয়।')
+          );
+          setLogoutVerifying(false);
+          return;
+        }
+      } catch {
+        setLogoutTwoStepError(
+          appLanguage === 'en' ? 'Unable to verify passcode. Check internet connection.' : 'পাসকোড যাচাই করা যায়নি।'
+        );
+        setLogoutVerifying(false);
+        return;
+      } finally {
+        setLogoutVerifying(false);
+      }
+    }
+    const targetReg = logoutConfirmModal.toRegister;
+    setLogoutConfirmModal({ open: false, toRegister: false });
+    setLogoutTwoStepCode('');
+    handleDirectLogout(targetReg);
   };
 
   const handleDirectLogout = (toRegister = false) => {
     const uid = currentUser?.uid;
-    const isOwnerDevice = !currentUser?.currentDeviceId || isSameDevice(currentUser.currentDeviceId, currentUser.deviceFingerprint, deviceId, deviceFingerprint, currentUser.activeDeviceTokens);
+    const localSessionToken = typeof window !== 'undefined' ? (localStorage.getItem('amb_active_session_token') || '') : '';
 
     // 1. Immediately reset UI state and local storage for complete per-session security isolation
     localStorage.removeItem('amb_user_phone');
@@ -2301,25 +2591,28 @@ export default function App() {
     localStorage.removeItem('amb_user_due_loan');
     localStorage.removeItem('amb_user_samity_status');
     localStorage.removeItem('amb_user_pin');
+    localStorage.removeItem('amb_user_pin_uid');
+    localStorage.removeItem('amb_user_pin_hash');
     localStorage.removeItem('amb_registered_members');
     localStorage.removeItem('amb_all_users_backup');
     localStorage.removeItem('amb_last_user');
+    localStorage.removeItem('amb_active_session_token');
     localStorage.removeItem('amb_admin_mode');
     localStorage.removeItem('amb_standalone_admin_user');
     localStorage.removeItem('amb_standalone_admin_software');
     localStorage.removeItem('bnb_pending_otp_code');
     localStorage.removeItem('bnb_pending_otp_user');
     clearStoredAdminToken();
-    if (isAdminBuildVariant()) {
-      revokeServerAdminSession(auth.currentUser?.uid).catch(() => {});
-    }
+    revokeServerAdminSession(auth.currentUser?.uid).catch(() => {});
     sessionStorage.removeItem('amb_session_unlocked');
     sessionStorage.removeItem('amb_admin_active_view');
+    sessionStorage.removeItem('amb_verified_pin');
     sessionStorage.removeItem('amb_fresh_login_location_needed');
     sessionStorage.removeItem('bnb_pending_otp_code');
     sessionStorage.removeItem('bnb_pending_otp_user');
     sessionStorage.removeItem('bnb_studio_user_preview');
     
+    setSessionKickedMessage('');
     setCurrentUser(null);
     setIsLocked(false);
     setIsLoggingOutLock(false);
@@ -2341,25 +2634,25 @@ export default function App() {
       keysToRemove.forEach(key => localStorage.removeItem(key));
     } catch (e) {}
 
-
-    // 2. Perform background cleanup
-    if (uid && isOwnerDevice) {
-      updateDoc(doc(db, 'users', uid), {
-        deviceStatus: 'Offline',
-        isLoggedIn: false
-      }).catch(err => console.error("Failed to update status on logout:", err));
+    // 2. Authoritative backend logout (only clears session if localSessionToken is still the active one)
+    if (uid) {
+      fetch(apiUrl('/api/auth/logout'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ uid, activeSessionToken: localSessionToken })
+      }).catch(() => {});
     }
     if (auth.currentUser) {
       signOut(auth).catch(err => console.error("SignOut error:", err));
     }
   };
 
-  // Admin Panel is strictly isolated to standalone Admin APK build (VITE_APP_VARIANT=admin); User Software has zero admin access
-  const isStandaloneAdminApp = isAdminBuildVariant();
+  // Admin Panel is strictly locked to the single Official Gmail (networkbangladeshbnbbusiness@gmail.com) after Email OTP login
+  const isOfficialAdminSession = Boolean(currentUser && isAuthorizedAdminUser(currentUser));
   const isDeviceLocked = false;
-  const effectiveAdminBypass = isStandaloneAdminApp && adminBypassed;
+  const effectiveAdminBypass = isOfficialAdminSession && adminOpen;
 
-  if (!isStandaloneAdminApp && isAdminAccessBlockedUrl()) {
+  if (isAdminAccessBlockedUrl()) {
     return (
       <div className="min-h-screen bg-slate-950 text-white flex flex-col items-center justify-center p-6 text-center font-sans">
         <div className="w-full max-w-sm bg-slate-900 border border-rose-500/40 rounded-3xl p-6 shadow-2xl space-y-4">
@@ -2368,7 +2661,7 @@ export default function App() {
           </div>
           <h1 className="text-lg font-black text-white">৪০৩ • অ্যাক্সেস নিষিদ্ধ (Access Denied)</h1>
           <p className="text-xs font-bold text-slate-300 leading-relaxed">
-            এই ইউজার সফটওয়্যারে এডমিন প্যানেল বা এডমিন রুট সম্পূর্ণভাবে বন্ধ রাখা হয়েছে।
+            সরাসরি এডমিন রুট বন্ধ রাখা হয়েছে। অনুগ্রহ করে হোম পেজ থেকে অফিসিয়াল জিমেইল ও ওটিপি দিয়ে লগইন করুন।
           </p>
           <button
             type="button"
@@ -2378,15 +2671,15 @@ export default function App() {
             }}
             className="w-full py-3.5 bg-emerald-600 hover:bg-emerald-500 text-white font-black text-xs rounded-xl transition cursor-pointer"
           >
-            ইউজার হোম পেজে ফিরে যান
+            হোম পেজে ফিরে যান
           </button>
         </div>
       </div>
     );
   }
 
-  const showMaintenance = !isStandaloneAdminApp && !!currentUser && !isLocked && appConfig.maintenanceMode && !effectiveAdminBypass;
-  const showUpdate = !isStandaloneAdminApp && !!currentUser && !isLocked && !showMaintenance && appConfig.forceUpdateActive && !effectiveAdminBypass && (() => {
+  const showMaintenance = !isOfficialAdminSession && !!currentUser && !isLocked && appConfig.maintenanceMode && !effectiveAdminBypass;
+  const showUpdate = !isOfficialAdminSession && !!currentUser && !isLocked && !showMaintenance && appConfig.forceUpdateActive && !effectiveAdminBypass && (() => {
     try {
       const cur = parseFloat(CURRENT_APP_VERSION);
       const min = parseFloat(appConfig.minAppVersion || "2.0");
@@ -2398,7 +2691,7 @@ export default function App() {
 
   const isMandatoryNoticeActive = Boolean(
     currentUser &&
-    !isStandaloneAdminApp &&
+    !isOfficialAdminSession &&
     !adminOpen &&
     !isLocked &&
     !isDeviceLocked &&
@@ -2426,8 +2719,8 @@ export default function App() {
         />
       ) : (
         <>
-          {/* Route Switch Control: Strict Isolation between Standalone Admin Software and User Software */}
-          {isStandaloneAdminApp && adminOpen && currentUser && isAuthorizedAdminUser(currentUser) ? (
+          {/* Strict Official Gmail Routing: ONLY networkbangladeshbnbbusiness@gmail.com after BOTH Gmail OTP + 4-digit PIN sees AdminPanel; all other Gmails see their own Member Dashboard */}
+          {!isLocked && currentUser && isAuthorizedAdminUser(currentUser) && Boolean(getStoredAdminToken()) ? (
             <div key="admin-mode">
               <Suspense
                 fallback={
@@ -2440,12 +2733,7 @@ export default function App() {
                   currentUser={currentUser} 
                   onBack={() => {
                     markAdminSessionOffline(currentUser).catch(() => {});
-                    revokeServerAdminSession(auth.currentUser?.uid).catch(() => {});
-                    localStorage.removeItem('amb_admin_mode');
-                    localStorage.removeItem('amb_standalone_admin_user');
-                    sessionStorage.removeItem('amb_admin_active_view');
-                    setAdminOpen(false);
-                    setCurrentUser(null);
+                    handleDirectLogout(false);
                   }} 
                   appConfig={appConfig}
                   onChangeConfig={(newConfig) => {
@@ -2461,16 +2749,44 @@ export default function App() {
                 />
               </Suspense>
             </div>
-          ) : !isStandaloneAdminApp && currentUser && isLocked ? (
+          ) : currentUser && (isLocked || (isAuthorizedAdminUser(currentUser) && !getStoredAdminToken())) ? (
             <div key="locked-screen">
               <LockScreen 
                 user={currentUser} 
-                onUnlock={() => {
-                  sessionStorage.setItem('amb_session_unlocked', 'true');
-                  const verifiedPin = sessionStorage.getItem('amb_verified_pin') || localStorage.getItem('amb_user_pin') || '';
-                  if (verifiedPin) {
-                    setCurrentUser(prev => prev ? { ...prev, pin: verifiedPin } : null);
+                onUnlock={(verifiedPin?: string) => {
+                  if (isAuthorizedAdminUser(currentUser)) {
+                    // Main Admin MUST hold a server-issued PIN-verified adminToken before entering AdminPanel
+                    if (!getStoredAdminToken()) {
+                      if (verifiedPin) {
+                        registerServerAdminSession(currentUser, verifiedPin, auth.currentUser?.uid, '', false).then((res) => {
+                          if (res.success && res.adminToken) {
+                            sessionStorage.setItem('amb_session_unlocked', 'true');
+                            sessionStorage.setItem('amb_admin_active_view', 'true');
+                            setAdminOpen(true);
+                            setIsLocked(false);
+                            setIsLoggingOutLock(false);
+                            recordAdminLoginSession(currentUser).catch(() => {});
+                          }
+                        }).catch(() => {});
+                      }
+                      return;
+                    }
+                    sessionStorage.setItem('amb_session_unlocked', 'true');
+                    sessionStorage.setItem('amb_admin_active_view', 'true');
+                    setAdminOpen(true);
+                    setIsLocked(false);
+                    setIsLoggingOutLock(false);
+                    recordAdminLoginSession(currentUser).catch(() => {});
+                    return;
                   }
+
+                  sessionStorage.setItem('amb_session_unlocked', 'true');
+                  const fallbackPin = verifiedPin || sessionStorage.getItem('amb_verified_pin') || localStorage.getItem('amb_user_pin') || '';
+                  if (fallbackPin) {
+                    setCurrentUser(prev => prev ? { ...prev, pin: fallbackPin } : null);
+                  }
+                  clearStoredAdminToken();
+                  setAdminOpen(false);
                   setIsLocked(false);
                   setIsLoggingOutLock(false);
                 }} 
@@ -2489,7 +2805,7 @@ export default function App() {
                 darkMode={darkMode}
               />
             </div>
-          ) : !isStandaloneAdminApp && currentUser ? (
+          ) : currentUser && !isAuthorizedAdminUser(currentUser) ? (
             <div key="dashboard-mode" className="min-h-screen">
               <Dashboard 
                 user={currentUser} 
@@ -2616,235 +2932,6 @@ export default function App() {
                 </div>
               );
             })()
-          ) : isAdminBuildVariant() ? (
-            <div key="standalone-admin-login" className="min-h-screen bg-slate-950 text-white flex flex-col items-center justify-center p-4 pt-safe pb-safe font-sans">
-              <div className="w-full max-w-sm bg-slate-900 border border-emerald-500/30 rounded-3xl shadow-2xl overflow-hidden">
-                <div className="bg-gradient-to-r from-emerald-700 via-teal-700 to-slate-900 p-6 text-center border-b border-emerald-500/20">
-                  <div className="w-14 h-14 mx-auto rounded-2xl bg-white/10 border border-white/20 flex items-center justify-center mb-3 shadow-inner">
-                    <ShieldCheck className="w-8 h-8 text-amber-400" />
-                  </div>
-                  <h1 className="text-lg font-black tracking-tight text-white">BNB এডমিন সফটওয়্যার</h1>
-                  <p className="text-[11px] text-emerald-200 font-bold mt-1">স্বতন্ত্র এডমিন কন্ট্রোল প্যানেল গেটওয়ে (Standalone Software)</p>
-                </div>
-                <form
-                  onSubmit={async (e) => {
-                    e.preventDefault();
-                    setStandaloneAdminError('');
-                    const cleanPin = convertBengaliToEnglishDigits(standaloneAdminPin).trim();
-                    const cleanPhoneInput = convertBengaliToEnglishDigits(standaloneAdminPhone).trim();
-
-                    if (!cleanPin) {
-                      setStandaloneAdminError('দয়া করে এডমিন সিকিউরিটি পিন দিন।');
-                      return;
-                    }
-
-                    const activateAdminSession = (adminObj: User, verifiedPinVal: string, shouldRecordLogin = true) => {
-                      const effectiveBal = getEffectiveBalance(adminObj);
-                      const finalAdmin: User = {
-                        ...adminObj,
-                        role: adminObj.role === 'sub_admin' ? 'sub_admin' : 'admin',
-                        balance: effectiveBal,
-                        mainBalance: effectiveBal
-                      };
-                      lastForceAdminLogoutRef.current = String(adminObj.forceAdminLogoutAt || '');
-                      localStorage.setItem('amb_admin_mode', 'true');
-                      localStorage.setItem('amb_standalone_admin_user', JSON.stringify(finalAdmin));
-                      sessionStorage.setItem('amb_session_unlocked', 'true');
-                      sessionStorage.setItem('amb_verified_pin', verifiedPinVal);
-                      sessionStorage.setItem('amb_admin_active_view', 'true');
-                      setCurrentUser(finalAdmin);
-                      setIsLocked(false);
-                      setAdminOpen(true);
-                      setStandaloneAdminError('');
-                      if (shouldRecordLogin) {
-                        ensureAuth()
-                          .then(async (authInfo) => {
-                            await registerServerAdminSession(finalAdmin, verifiedPinVal, authInfo?.uid);
-                            await recordAdminLoginSession(finalAdmin);
-                          })
-                          .catch(() => {});
-                      }
-                    };
-
-                    const cleanEmailInput = standaloneAdminPhone.trim().toLowerCase();
-                    const isMasterPhoneOrBlank =
-                      !cleanPhoneInput ||
-                      cleanPhoneInput.replace(/\D/g, '').endsWith('01111222233') ||
-                      cleanPhoneInput.replace(/\D/g, '').endsWith('1111222233') ||
-                      cleanEmailInput === 'networkbangladeshbnbbusiness@gmail.com' ||
-                      cleanEmailInput === 'networkbangladeshambbusiness@gmail.com';
-
-                    // 1. Instant Master Admin PIN access (0ms) + background live Firestore hydration
-                    if (isMasterPhoneOrBlank && (cleanPin === '0008' || cleanPin === '2233' || cleanPin === '112233')) {
-                      const masterAdminUser: User = {
-                        uid: 'admin_master',
-                        name: 'Bangladesh BNB Administrator',
-                        phone: '+8801111222233',
-                        email: 'networkbangladeshbnbbusiness@gmail.com',
-                        memberId: 'BNB00000000',
-                        pin: cleanPin,
-                        role: 'admin',
-                        balance: Number(localStorage.getItem('amb_user_balance') || '0'),
-                        mainBalance: Number(localStorage.getItem('amb_user_balance') || '0'),
-                        savings: Number(localStorage.getItem('amb_user_savings') || '0'),
-                        telecomBalance: 0,
-                        superShopBalance: 0,
-                        dueLoan: 0,
-                        createdAt: new Date().toISOString(),
-                        status: 'active',
-                        samityStatus: 'approved'
-                      };
-                      activateAdminSession(masterAdminUser, cleanPin, true);
-                      ensureAuth()
-                        .then(() => getDoc(doc(db, 'users', 'admin_master')))
-                        .then((snap) => {
-                          if (snap && snap.exists()) {
-                            const liveData = { ...(snap.data() as User), uid: 'admin_master', role: 'admin' as const };
-                            activateAdminSession(liveData, cleanPin, false);
-                          }
-                        })
-                        .catch(() => {});
-                      return;
-                    }
-
-                    // 2. Firestore Admin / Sub-Admin account lookup (by Phone or Email) + Permanent Ban Check + PIN verification
-                    setStandaloneAdminLoading(true);
-                    try {
-                      await ensureAuth();
-                      let targetAdmin: User | null = null;
-                      if (cleanEmailInput.includes('@')) {
-                        const emailSnap = await getDocs(
-                          query(collection(db, 'users'), where('email', '==', cleanEmailInput), limit(5))
-                        );
-                        if (!emailSnap.empty) {
-                          const d = emailSnap.docs[0];
-                          targetAdmin = { ...(d.data() as User), uid: d.id };
-                        }
-                      } else if (cleanPhoneInput) {
-                        const found = await findUserInFirestoreByPhone(db, cleanPhoneInput);
-                        if (found?.user) {
-                          targetAdmin = { ...found.user, uid: found.docId || found.id || found.user.uid };
-                        }
-                      } else {
-                        const masterSnap = await getDoc(doc(db, 'users', 'admin_master'));
-                        if (masterSnap.exists()) {
-                          targetAdmin = { ...(masterSnap.data() as User), uid: masterSnap.id };
-                        }
-                      }
-
-                      if (!targetAdmin) {
-                        setStandaloneAdminError(
-                          cleanPhoneInput || cleanEmailInput
-                            ? 'এই মোবাইল নম্বর বা ইমেইলে কোনো এডমিন অ্যাকাউন্ট পাওয়া যায়নি।'
-                            : 'ভুল এডমিন সিকিউরিটি পিন! সঠিক পিন দিয়ে প্রবেশ করুন।'
-                        );
-                        setStandaloneAdminLoading(false);
-                        return;
-                      }
-
-                      // Critical Security Gate: Permanently banned admins can NEVER enter Admin Panel again
-                      if (targetAdmin.isAdminBanned === true) {
-                        setStandaloneAdminError(
-                          '⛔ আপনার আইডি সুপার এডমিন কর্তৃক স্থায়ীভাবে ব্যান করা হয়েছে! আপনি আর কখনোই এডমিন প্যানেলে প্রবেশ করতে পারবেন না।'
-                        );
-                        setStandaloneAdminLoading(false);
-                        return;
-                      }
-
-                      if (!isAuthorizedAdminUser(targetAdmin)) {
-                        setStandaloneAdminError('এই নম্বরে এডমিন পারমিশন নেই (সাধারণ সদস্য অ্যাকাউন্ট)।');
-                        setStandaloneAdminLoading(false);
-                        return;
-                      }
-
-                      const plainMatch = targetAdmin.pin && !String(targetAdmin.pin).startsWith('scrypt$') && String(targetAdmin.pin).trim() === cleanPin;
-                      let isPinValid = Boolean(plainMatch);
-                      if (!isPinValid) {
-                        const verifiedRes = await verifyPinUniversal(targetAdmin.uid, targetAdmin.email || '', cleanPin);
-                        isPinValid = Boolean(verifiedRes.verified);
-                      }
-
-                      if (!isPinValid) {
-                        setStandaloneAdminError('ভুল এডমিন সিকিউরিটি পিন! সঠিক পিন দিয়ে প্রবেশ করুন।');
-                        setStandaloneAdminLoading(false);
-                        return;
-                      }
-
-                      activateAdminSession(targetAdmin, cleanPin, true);
-                    } catch (err) {
-                      setStandaloneAdminError('নেটওয়ার্ক সংযোগ সমস্যা। অনুগ্রহ করে আবার চেষ্টা করুন।');
-                    } finally {
-                      setStandaloneAdminLoading(false);
-                    }
-                  }}
-                  className="p-6 space-y-4"
-                >
-                  {standaloneAdminError && (
-                    <div className="bg-red-500/10 border border-red-500/30 text-red-300 p-3 rounded-xl text-xs font-bold flex items-center gap-2">
-                      <ShieldAlert className="w-4 h-4 text-red-400 shrink-0" />
-                      <span>{standaloneAdminError}</span>
-                    </div>
-                  )}
-                  <div>
-                    <label className="block text-[11px] font-bold text-slate-400 mb-1.5">
-                      এডমিন মোবাইল নম্বর বা ইমেইল (সুপার এডমিন হলে ফাঁকা রাখুন)
-                    </label>
-                    <input
-                      type="text"
-                      value={standaloneAdminPhone}
-                      onChange={(e) => {
-                        setStandaloneAdminPhone(convertBengaliToEnglishDigits(e.target.value));
-                        setStandaloneAdminError('');
-                      }}
-                      placeholder="সুপার এডমিনের জন্য ফাঁকা রাখুন / সাব-এডমিন নম্বর দিন"
-                      className="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-xs font-semibold text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-bold text-slate-300 mb-1.5">
-                      এডমিন সিকিউরিটি পিন দিন (০ সেকেন্ডে সরাসরি প্রবেশ)
-                    </label>
-                    <div className="relative">
-                      <input
-                        type={standaloneAdminShowPin ? 'text' : 'password'}
-                        inputMode="numeric"
-                        autoFocus
-                        required
-                        value={standaloneAdminPin}
-                        onChange={(e) => {
-                          setStandaloneAdminPin(convertBengaliToEnglishDigits(e.target.value).replace(/\D/g, ''));
-                          setStandaloneAdminError('');
-                        }}
-                        placeholder="••••"
-                        className="w-full py-3 px-10 bg-slate-950 border border-slate-700 rounded-xl text-center text-2xl font-mono tracking-widest text-emerald-400 focus:outline-none focus:border-emerald-500 font-black"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setStandaloneAdminShowPin((v) => !v)}
-                        className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-emerald-400 p-1 cursor-pointer"
-                        aria-label="পিন দেখুন বা লুকান"
-                      >
-                        {standaloneAdminShowPin ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                      </button>
-                    </div>
-                  </div>
-                  <button
-                    type="submit"
-                    disabled={standaloneAdminLoading}
-                    className="w-full py-3.5 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-60 text-white font-black text-sm rounded-xl shadow-lg transition cursor-pointer active:scale-98 flex items-center justify-center gap-2"
-                  >
-                    {standaloneAdminLoading ? (
-                      <>
-                        <RefreshCw className="w-4 h-4 animate-spin" />
-                        <span>যাচাই করা হচ্ছে...</span>
-                      </>
-                    ) : (
-                      <span>⚡ সরাসরি এডমিন প্যানেলে ঢুকুন</span>
-                    )}
-                  </button>
-                </form>
-              </div>
-            </div>
           ) : (
             <div key="login-mode" className={`min-h-screen ${darkMode ? 'bg-[#0B1120] text-slate-100' : 'bg-white text-slate-900'}`}>
               <LoginScreen 
@@ -2856,6 +2943,7 @@ export default function App() {
                 onLanguageChange={handleLanguageChange}
                 darkMode={darkMode}
                 onThemeToggle={handleThemeToggle}
+                sessionInvalidatedNotice={sessionKickedMessage}
               />
             </div>
           )}
@@ -2959,9 +3047,11 @@ export default function App() {
               userId={currentUser.uid}
               onClose={() => {
                 sessionStorage.removeItem('amb_fresh_login_location_needed');
+                sessionStorage.setItem('bnb_location_prompt_dismissed', 'true');
                 setShowLocationModal(false);
               }}
               onLocationUpdated={(locData) => {
+                sessionStorage.removeItem('bnb_location_prompt_dismissed');
                 setCurrentUser(prev => prev ? {
                   ...prev,
                   lastLocation: locData.address,
@@ -2972,12 +3062,122 @@ export default function App() {
             />
           )}
 
+          {/* Clean Logout Confirmation + Optional 6-Digit Two-Step Modal */}
+          <AnimatePresence>
+            {logoutConfirmModal.open && currentUser && (
+              <div className="fixed inset-0 z-[210] flex items-center justify-center p-4 bg-slate-900/55 backdrop-blur-xs">
+                <motion.div
+                  initial={{ opacity: 0, scale: 0.96, y: 12 }}
+                  animate={{ opacity: 1, scale: 1, y: 0 }}
+                  exit={{ opacity: 0, scale: 0.96, y: 12 }}
+                  transition={{ duration: 0.16 }}
+                  className="w-full max-w-sm bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden"
+                >
+                  <div className="px-5 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+                    <div className="flex items-center gap-2.5">
+                      <div className="w-9 h-9 rounded-xl bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 flex items-center justify-center">
+                        <LogOut className="w-4.5 h-4.5" />
+                      </div>
+                      <h3 className="text-sm font-black text-slate-900 dark:text-white">
+                        {i18nT('confirmLogoutTitle', (appLanguage === 'en' ? 'en' : 'bn'))}
+                      </h3>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setLogoutConfirmModal({ open: false, toRegister: false })}
+                      className="p-1.5 rounded-full text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <form onSubmit={handleConfirmLogoutSubmit} className="p-5 space-y-4">
+                    <p className="text-xs font-medium text-slate-600 dark:text-slate-300 leading-relaxed">
+                      {currentUser.twoStepEnabled
+                        ? i18nT('confirmLogoutTwoStepHint', (appLanguage === 'en' ? 'en' : 'bn'))
+                        : i18nT('confirmLogout', (appLanguage === 'en' ? 'en' : 'bn'))}
+                    </p>
+
+                    {currentUser.twoStepEnabled && (
+                      <div className="space-y-1.5">
+                        <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                          {i18nT('twoStepEnter6Digit', (appLanguage === 'en' ? 'en' : 'bn'))}
+                        </label>
+                        <input
+                          type="password"
+                          inputMode="numeric"
+                          autoFocus
+                          required
+                          maxLength={6}
+                          value={logoutTwoStepCode}
+                          onChange={(e) => {
+                            const val = convertBengaliToEnglishDigits(e.target.value).replace(/\D/g, '').slice(0, 6);
+                            setLogoutTwoStepCode(val);
+                            if (logoutTwoStepError) setLogoutTwoStepError('');
+                          }}
+                          placeholder="• • • • • •"
+                          className="w-full py-3 px-4 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-center font-mono text-lg font-black tracking-[0.4em] text-slate-900 dark:text-white focus:outline-none focus:border-emerald-600"
+                        />
+                      </div>
+                    )}
+
+                    {logoutTwoStepError && (
+                      <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-[11px] font-bold text-rose-700 dark:text-rose-300">
+                        {logoutTwoStepError}
+                      </div>
+                    )}
+
+                    <div className="flex gap-2.5 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setLogoutConfirmModal({ open: false, toRegister: false })}
+                        className="flex-1 py-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-bold hover:bg-slate-50 dark:hover:bg-slate-750 transition cursor-pointer"
+                      >
+                        {i18nT('cancel', (appLanguage === 'en' ? 'en' : 'bn'))}
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={logoutVerifying}
+                        className="flex-1 py-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-black transition cursor-pointer disabled:opacity-60 flex items-center justify-center gap-1.5"
+                      >
+                        {logoutVerifying ? (
+                          <RefreshCw className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <span>{i18nT('logoutNowBtn', (appLanguage === 'en' ? 'en' : 'bn'))}</span>
+                        )}
+                      </button>
+                    </div>
+                  </form>
+                </motion.div>
+              </div>
+            )}
+          </AnimatePresence>
+
           {foregroundNotification && (
             <NotificationBanner 
               notification={foregroundNotification} 
               onClose={() => setForegroundNotification(null)} 
             />
           )}
+
+          {/* Home Screen Double-Back Exit Toast (1-Second Window) */}
+          <AnimatePresence>
+            {showExitToast && (
+              <motion.div
+                initial={{ opacity: 0, y: 24, scale: 0.95 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: 16, scale: 0.95 }}
+                transition={{ duration: 0.16 }}
+                className="fixed bottom-20 left-1/2 -translate-x-1/2 z-[220] pointer-events-none px-4 w-full max-w-xs flex justify-center"
+              >
+                <div className="bg-slate-900/95 text-white border border-emerald-400/40 px-4 py-2.5 rounded-2xl shadow-2xl backdrop-blur-md text-center text-xs font-extrabold tracking-tight">
+                  {appLanguage === 'en'
+                    ? 'Press back again to exit the app'
+                    : 'আপনি কি অ্যাপ থেকে বের হয়ে যেতে চান?'}
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
 
           {/* Root Exit Confirmation Modal */}
           {showExitConfirmModal && (

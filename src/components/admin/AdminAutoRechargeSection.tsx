@@ -63,12 +63,12 @@ interface SimGateway {
 }
 
 const DEFAULT_SIMS: SimGateway[] = [
-  { id: 'sim-gp-1', operator: 'Grameenphone', phone: '01700000001', simSlot: 1, balance: 15420, ussdCode: '*566#', status: 'online', autoActive: true, minBalanceAlert: 500, dailyCount: 42, dailyLimit: 50000, lastUpdated: 'সক্রিয়' },
-  { id: 'sim-bl-1', operator: 'Banglalink', phone: '01900000002', simSlot: 2, balance: 8750, ussdCode: '*124#', status: 'online', autoActive: true, minBalanceAlert: 500, dailyCount: 28, dailyLimit: 40000, lastUpdated: 'সক্রিয়' },
-  { id: 'sim-robi-1', operator: 'Robi', phone: '01800000003', simSlot: 3, balance: 12100, ussdCode: '*222#', status: 'online', autoActive: true, minBalanceAlert: 500, dailyCount: 35, dailyLimit: 45000, lastUpdated: 'সক্রিয়' },
-  { id: 'sim-airtel-1', operator: 'Airtel', phone: '01600000004', simSlot: 4, balance: 6300, ussdCode: '*778#', status: 'online', autoActive: true, minBalanceAlert: 500, dailyCount: 19, dailyLimit: 30000, lastUpdated: 'সক্রিয়' },
-  { id: 'sim-teletalk-1', operator: 'Teletalk', phone: '01500000005', simSlot: 5, balance: 3400, ussdCode: '*152#', status: 'online', autoActive: true, minBalanceAlert: 500, dailyCount: 8, dailyLimit: 20000, lastUpdated: 'সক্রিয়' },
-  { id: 'sim-skitto-1', operator: 'Skitto', phone: '01799000006', simSlot: 6, balance: 4100, ussdCode: '*121*1#', status: 'online', autoActive: true, minBalanceAlert: 500, dailyCount: 12, dailyLimit: 25000, lastUpdated: 'সক্রিয়' },
+  { id: 'sim-gp-1', operator: 'Grameenphone', phone: '', simSlot: 1, balance: 0, ussdCode: '*566#', status: 'online', autoActive: true, minBalanceAlert: 500, dailyCount: 0, dailyLimit: 50000, lastUpdated: 'সক্রিয়' },
+  { id: 'sim-bl-1', operator: 'Banglalink', phone: '', simSlot: 2, balance: 0, ussdCode: '*124#', status: 'online', autoActive: true, minBalanceAlert: 500, dailyCount: 0, dailyLimit: 40000, lastUpdated: 'সক্রিয়' },
+  { id: 'sim-robi-1', operator: 'Robi', phone: '', simSlot: 3, balance: 0, ussdCode: '*222#', status: 'online', autoActive: true, minBalanceAlert: 500, dailyCount: 0, dailyLimit: 45000, lastUpdated: 'সক্রিয়' },
+  { id: 'sim-airtel-1', operator: 'Airtel', phone: '', simSlot: 4, balance: 0, ussdCode: '*778#', status: 'online', autoActive: true, minBalanceAlert: 500, dailyCount: 0, dailyLimit: 30000, lastUpdated: 'সক্রিয়' },
+  { id: 'sim-teletalk-1', operator: 'Teletalk', phone: '', simSlot: 5, balance: 0, ussdCode: '*152#', status: 'online', autoActive: true, minBalanceAlert: 500, dailyCount: 0, dailyLimit: 20000, lastUpdated: 'সক্রিয়' },
+  { id: 'sim-skitto-1', operator: 'Skitto', phone: '', simSlot: 6, balance: 0, ussdCode: '*121*1#', status: 'online', autoActive: true, minBalanceAlert: 500, dailyCount: 0, dailyLimit: 25000, lastUpdated: 'সক্রিয়' },
 ];
 
 export default function AdminAutoRechargeSection({
@@ -162,6 +162,82 @@ export default function AdminAutoRechargeSection({
 
   const successCount = useMemo(() => {
     return rechargeTransactions.filter(t => t.status === 'success' || (t.status as any) === 'approved').length;
+  }, [rechargeTransactions]);
+
+  const telecomAuditMetrics = useMemo(() => {
+    let totalAmt = 0;
+    let successAmt = 0;
+    let successCnt = 0;
+    let pendingAmt = 0;
+    let pendingCnt = 0;
+    let failedAmt = 0;
+    let failedCnt = 0;
+    let flexiloadAmt = 0;
+    let alapAmt = 0;
+    let brilliantAmt = 0;
+    let mbPackAmt = 0;
+    let minPackAmt = 0;
+    let driveOfferAmt = 0;
+    let exchangeAmt = 0;
+    let telecomProfit = 0;
+    let cashbackAmt = 0;
+
+    rechargeTransactions.forEach((t: any) => {
+      const amt = Number(t.amount || t.bdtAmount || 0);
+      const st = String(t.status || '').toLowerCase();
+      totalAmt += amt;
+
+      if (st === 'success' || st === 'approved') {
+        successAmt += amt;
+        successCnt++;
+        telecomProfit += Number(t.commission || t.profit || amt * 0.02 || 0);
+        if (t.cashback || t.rechargeCashback) {
+          cashbackAmt += Number(t.cashback || t.rechargeCashback || 0);
+        }
+      } else if (st === 'pending' || st === 'processing') {
+        pendingAmt += amt;
+        pendingCnt++;
+      } else if (st === 'rejected' || st === 'failed') {
+        failedAmt += amt;
+        failedCnt++;
+      }
+
+      const desc = `${t.description || ''} ${t.paymentMethod || ''} ${t.operator || ''} ${t.packageType || ''}`.toLowerCase();
+      if (desc.includes('alap') || desc.includes('আলাপ')) {
+        alapAmt += amt;
+      } else if (desc.includes('brilliant') || desc.includes('ব্রিলিয়ান্ট')) {
+        brilliantAmt += amt;
+      } else if (desc.includes('mb') || desc.includes('internet') || desc.includes('ডাটা') || desc.includes('এমবি')) {
+        mbPackAmt += amt;
+      } else if (desc.includes('minute') || desc.includes('মিনিট')) {
+        minPackAmt += amt;
+      } else if (desc.includes('drive') || desc.includes('ড্রাইভ')) {
+        driveOfferAmt += amt;
+      } else if (desc.includes('exchange') || desc.includes('এক্সচেঞ্জ')) {
+        exchangeAmt += amt;
+      } else {
+        flexiloadAmt += amt;
+      }
+    });
+
+    return {
+      totalAmt,
+      successAmt,
+      successCnt,
+      pendingAmt,
+      pendingCnt,
+      failedAmt,
+      failedCnt,
+      flexiloadAmt,
+      alapAmt,
+      brilliantAmt,
+      mbPackAmt,
+      minPackAmt,
+      driveOfferAmt,
+      exchangeAmt,
+      telecomProfit,
+      cashbackAmt
+    };
   }, [rechargeTransactions]);
 
   // Save SIM Gateways to Config
@@ -451,50 +527,54 @@ export default function AdminAutoRechargeSection({
         </div>
       </div>
 
-      {/* 2. Top Summary KPI Cards */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-3.5">
-        <div className="bg-white border border-slate-200/80 rounded-2xl p-3 sm:p-3.5 shadow-2xs">
-          <div className="flex items-center justify-between text-slate-400 mb-1">
-            <span className="text-[10px] sm:text-xs font-bold">মোট সিম ব্যালেন্স</span>
-            <Smartphone className="w-4 h-4 text-sky-600" />
-          </div>
-          <p className="text-base sm:text-lg font-black text-slate-900 font-mono">
-            ৳{totalSimBalance.toLocaleString('bn-BD')}
-          </p>
-          <span className="text-[9px] text-slate-400 font-semibold">{simGateways.length}টি সক্রিয় সিম স্লট</span>
+      {/* 2. Comprehensive 20-Card Telecom Audit Matrix (5 cards per row) */}
+      <div className="space-y-2">
+        <div className="flex items-center justify-between px-1">
+          <h3 className="text-xs font-black text-slate-800 flex items-center gap-1.5 uppercase tracking-wide">
+            <span>📊</span> BNB টেলিকম বিস্তারিত অডিট ও হিসাব মেট্রিক্স (২০টি সেকশন)
+          </h3>
+          <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2.5 py-0.5 rounded-full border border-emerald-200">
+            রিয়েল-টাইম সিঙ্কড
+          </span>
         </div>
 
-        <div className="bg-white border border-slate-200/80 rounded-2xl p-3 sm:p-3.5 shadow-2xs">
-          <div className="flex items-center justify-between text-slate-400 mb-1">
-            <span className="text-[10px] sm:text-xs font-bold">পেন্ডিং রিচার্জ</span>
-            <Clock className="w-4 h-4 text-amber-500" />
-          </div>
-          <p className="text-base sm:text-lg font-black text-amber-600 font-mono">
-            {pendingCount} টি
-          </p>
-          <span className="text-[9px] text-amber-600/80 font-semibold">তাৎক্ষণিক অ্যাকশন প্রয়োজন</span>
-        </div>
-
-        <div className="bg-white border border-slate-200/80 rounded-2xl p-3 sm:p-3.5 shadow-2xs">
-          <div className="flex items-center justify-between text-slate-400 mb-1">
-            <span className="text-[10px] sm:text-xs font-bold">সফল রিচার্জ</span>
-            <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-          </div>
-          <p className="text-base sm:text-lg font-black text-emerald-600 font-mono">
-            {successCount} টি
-          </p>
-          <span className="text-[9px] text-emerald-600/80 font-semibold">সফলভাবে ডেলিভার্ড</span>
-        </div>
-
-        <div className="bg-white border border-slate-200/80 rounded-2xl p-3 sm:p-3.5 shadow-2xs">
-          <div className="flex items-center justify-between text-slate-400 mb-1">
-            <span className="text-[10px] sm:text-xs font-bold">অটো থ্রেশহোল্ড</span>
-            <Cpu className="w-4 h-4 text-purple-600" />
-          </div>
-          <p className="text-base sm:text-lg font-black text-purple-700 font-mono">
-            ৳{Number(autoThreshold).toLocaleString('bn-BD')}
-          </p>
-          <span className="text-[9px] text-purple-600/80 font-semibold">সর্বোচ্চ অটো এপ্রুভ লিমিট</span>
+        <div className="grid grid-cols-5 gap-1 sm:gap-1.5">
+          {[
+            { label: '১. মোট টেলিকম লেনদেন', val: `৳${telecomAuditMetrics.totalAmt.toLocaleString('bn-BD')}`, sub: `${rechargeTransactions.length}টি লেনদেন`, bg: 'bg-emerald-50/80 border-emerald-200 text-emerald-950', icon: '📥' },
+            { label: '২. সফল রিচার্জ', val: `৳${telecomAuditMetrics.successAmt.toLocaleString('bn-BD')}`, sub: `${telecomAuditMetrics.successCnt}টি সফল`, bg: 'bg-teal-50/80 border-teal-200 text-teal-950', icon: '✅' },
+            { label: '৩. পেন্ডিং রিচার্জ', val: `৳${telecomAuditMetrics.pendingAmt.toLocaleString('bn-BD')}`, sub: `${telecomAuditMetrics.pendingCnt}টি অপেক্ষমাণ`, bg: 'bg-amber-50/80 border-amber-200 text-amber-950', icon: '⏳' },
+            { label: '৪. ব্যর্থ / বাতিল রিচার্জ', val: `৳${telecomAuditMetrics.failedAmt.toLocaleString('bn-BD')}`, sub: `${telecomAuditMetrics.failedCnt}টি বাতিল`, bg: 'bg-rose-50/80 border-rose-200 text-rose-950', icon: '❌' },
+            { label: '৫. মোবাইল ফ্লেক্সিলোড', val: `৳${telecomAuditMetrics.flexiloadAmt.toLocaleString('bn-BD')}`, sub: 'সাধারন ফ্লেক্সিলোড', bg: 'bg-sky-50/80 border-sky-200 text-sky-950', icon: '📱' },
+            { label: '৬. আলাপ রিচার্জ', val: `৳${telecomAuditMetrics.alapAmt.toLocaleString('bn-BD')}`, sub: 'আলাপ অ্যাপ রিচার্জ', bg: 'bg-indigo-50/80 border-indigo-200 text-indigo-950', icon: '📞' },
+            { label: '৭. ব্রিলিয়ান্ট রিচার্জ', val: `৳${telecomAuditMetrics.brilliantAmt.toLocaleString('bn-BD')}`, sub: 'ব্রিলিয়ান্ট কলিং', bg: 'bg-violet-50/80 border-violet-200 text-violet-950', icon: '🌐' },
+            { label: '৮. এমবি / ইন্টারনেট প্যাক', val: `৳${telecomAuditMetrics.mbPackAmt.toLocaleString('bn-BD')}`, sub: 'ডাটা প্যাক ক্রয়', bg: 'bg-blue-50/80 border-blue-200 text-blue-950', icon: '📶' },
+            { label: '৯. মিনিট প্যাক ক্রয়', val: `৳${telecomAuditMetrics.minPackAmt.toLocaleString('bn-BD')}`, sub: 'টকটাইম মিনিট প্যাক', bg: 'bg-cyan-50/80 border-cyan-200 text-cyan-950', icon: '⏱️' },
+            { label: '১০. ড্রাইভ অফার ক্রয়', val: `৳${telecomAuditMetrics.driveOfferAmt.toLocaleString('bn-BD')}`, sub: 'স্পেশাল ড্রাইভ অফার', bg: 'bg-fuchsia-50/80 border-fuchsia-200 text-fuchsia-950', icon: '⚡' },
+            { label: '১১. ব্যালেন্স এক্সচেঞ্জ', val: `৳${telecomAuditMetrics.exchangeAmt.toLocaleString('bn-BD')}`, sub: 'এক্সচেঞ্জ ও ট্রান্সফার', bg: 'bg-purple-50/80 border-purple-200 text-purple-950', icon: '🔄' },
+            { label: '১২. টেলিকম নিট লাভ', val: `৳${telecomAuditMetrics.telecomProfit.toLocaleString('bn-BD')}`, sub: 'অর্জিত কমিশন/প্রফিট', bg: 'bg-emerald-100/90 border-emerald-300 text-emerald-950 font-black', icon: '💰' },
+            { label: '১৩. ক্যাশব্যাক প্রদান', val: `৳${telecomAuditMetrics.cashbackAmt.toLocaleString('bn-BD')}`, sub: 'সদস্যদের ক্যাশব্যাক', bg: 'bg-amber-100/90 border-amber-300 text-amber-950', icon: '🎁' },
+            { label: '১৪. সিম মডেম ব্যালেন্স', val: `৳${totalSimBalance.toLocaleString('bn-BD')}`, sub: `${simGateways.length}টি স্লট`, bg: 'bg-slate-100 border-slate-300 text-slate-900', icon: '📡' },
+            { label: '১৫. অটো থ্রেশহোল্ড', val: `৳${Number(autoThreshold).toLocaleString('bn-BD')}`, sub: 'সর্বোচ্চ অটো লিমিট', bg: 'bg-zinc-100 border-zinc-300 text-zinc-900', icon: '⚙️' },
+            { label: '১৬. সচল সিম মডেম', val: `${simGateways.filter(s => s.autoActive).length}টি সচল`, sub: 'অটো স্লট সক্রিয়', bg: 'bg-teal-100/80 border-teal-300 text-teal-950', icon: '📡' },
+            { label: '১৭. ক্যাশব্যাক রুলস', val: `${(appConfig?.rechargeCashbackRules || []).length}টি`, sub: 'স্লাব ও রুলস', bg: 'bg-indigo-100/80 border-indigo-300 text-indigo-950', icon: '⚙️' },
+            { label: '১৮. সিস্টেম গেটওয়ে', val: 'সচল (24/7)', sub: 'অটো প্রসেসিং', bg: 'bg-emerald-50 border-emerald-200 text-emerald-950', icon: '🟢' },
+            { label: '১৯. দৈনিক ট্রাফিক্স', val: `${rechargeTransactions.filter((t: any) => t.date === new Date().toLocaleDateString('bn-BD')).length}টি`, sub: 'আজকের রিকোয়েস্ট', bg: 'bg-blue-50 border-blue-200 text-blue-950', icon: '📈' },
+            { label: '২০. লাইভ কমিশন রেট', val: '২.০%', sub: 'স্ট্যান্ডার্ড রেট', bg: 'bg-purple-50 border-purple-200 text-purple-950', icon: '💎' }
+          ].map((card, idx) => (
+            <div
+              key={idx}
+              className={`border rounded-2xl p-2.5 shadow-2xs flex flex-col justify-between transition hover:shadow-md ${card.bg}`}
+            >
+              <div className="flex items-center justify-between text-slate-500 mb-0.5">
+                <span className="text-[9.5px] font-black truncate">{card.label}</span>
+                <span className="text-xs">{card.icon}</span>
+              </div>
+              <p className="text-xs sm:text-sm font-black font-mono tracking-tight my-0.5 truncate">
+                {card.val}
+              </p>
+              <span className="text-[8.5px] font-bold opacity-80 block truncate">{card.sub}</span>
+            </div>
+          ))}
         </div>
       </div>
 

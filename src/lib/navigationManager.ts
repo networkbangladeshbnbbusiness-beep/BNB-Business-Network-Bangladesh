@@ -21,6 +21,11 @@ class NavigationManager {
   private backBlocked = false;
   private isIgnoringNextPopState = false;
 
+  // Home screen double-back exit state (strictly 1-second window)
+  private lastHomeBackPressAt = 0;
+  private exitToastTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly DOUBLE_BACK_EXIT_WINDOW_MS = 1000;
+
   constructor() {
     this.armBrowserHistoryTrap();
   }
@@ -31,6 +36,21 @@ class NavigationManager {
 
   public setExitToastCallback(cb: ((show: boolean) => void) | null) {
     this.showExitToastCallback = cb;
+  }
+
+  /**
+   * Clears any pending Home Screen double-back exit timer and hides the toast.
+   * Called automatically whenever an inner screen handles Back or user navigates.
+   */
+  public resetHomeExitState() {
+    this.lastHomeBackPressAt = 0;
+    if (this.exitToastTimer) {
+      clearTimeout(this.exitToastTimer);
+      this.exitToastTimer = null;
+    }
+    if (this.showExitToastCallback) {
+      this.showExitToastCallback(false);
+    }
   }
 
   /**
@@ -68,6 +88,7 @@ class NavigationManager {
    * so the user cannot navigate back to Login after logging in, or back into inner screens after logging out.
    */
   public resetHistoryTrap(targetUrl?: string) {
+    this.resetHomeExitState();
     if (typeof window !== 'undefined' && window.history) {
       try {
         const url = targetUrl || (window.location.pathname + window.location.search + window.location.hash);
@@ -97,6 +118,7 @@ class NavigationManager {
    * Does NOT push duplicate browser history entries; keeps history under single trap ownership.
    */
   public pushNavigationState(_type: string, _id: string) {
+    this.resetHomeExitState();
     if (!this.trapArmed) {
       this.armBrowserHistoryTrap();
     }
@@ -137,37 +159,42 @@ class NavigationManager {
       return;
     }
 
-    this.rearmHistory();
     const now = Date.now();
     this.lastPopStateTick = now;
 
-    // If native Capacitor backButton already fired in the last 450ms, ignore duplicate popstate
-    if (now - this.lastNativeBackTick < 450) {
+    // If native Capacitor backButton already fired in the last 350ms, ignore duplicate popstate
+    if (now - this.lastNativeBackTick < 350) {
+      this.rearmHistory();
       return;
     }
-    this.handleBack('browser');
+
+    const handled = this.handleBack('browser');
+    if (handled) {
+      this.rearmHistory();
+    }
   }
 
   /**
    * Execute global back action.
    * Returns:
-   *  true  -> Handled internally (or blocked during transaction processing)
-   *  false -> Nothing left to go back to (at Root Home / Standalone Admin root), caller should exit app
+   *  true  -> Handled internally (step-by-step back, blocked during payment, or 1st Home Back press)
+   *  false -> 2nd Back press within 1 second on Root Home Screen -> caller should exit app
    */
   public handleBack(source = 'unknown'): boolean {
     const now = Date.now();
 
     if (source === 'capacitor' || source === 'native') {
-      // If popstate already handled this exact press within 450ms, do not run twice
-      if (now - this.lastPopStateTick < 450) {
+      // If popstate already handled this exact press within 350ms, do not run twice
+      if (now - this.lastPopStateTick < 350) {
         this.lastNativeBackTick = now;
         return true;
       }
       this.lastNativeBackTick = now;
     }
 
-    // Debounce rapid duplicate hardware bounce (250ms window)
-    if (now - this.lastHandledTick < 250) {
+    // Minimal bounce guard (110ms) to filter accidental hardware double-firing while
+    // reliably capturing intentional double-back presses within the 1000ms window.
+    if (now - this.lastHandledTick < 110) {
       return true;
     }
     this.lastHandledTick = now;
@@ -187,6 +214,8 @@ class NavigationManager {
         try {
           const handled = item.handler();
           if (handled) {
+            // An inner page/modal/tab handled Back -> strictly reset Home exit state
+            this.resetHomeExitState();
             return true;
           }
         } catch (err) {
@@ -194,7 +223,7 @@ class NavigationManager {
         }
       }
 
-      // 2. Reached Root (Home Screen): return false so Capacitor backButton can call CapApp.exitApp()
+      // 2. Strictly on Root Home Screen (no inner handler claimed Back): run Double-Back Exit check
       return this.handleHomeScreenExit(source);
     } finally {
       this.isProcessingBack = false;
@@ -202,15 +231,61 @@ class NavigationManager {
   }
 
   /**
-   * Handles root Home Screen back press.
-   * Returns false when no exit modal callback overrides it, allowing CapApp.exitApp() on native Android.
+   * Home Screen Double-Back Exit System (1-second window):
+   * - 1st press on Home Screen: do NOT exit; show "আপনি কি অ্যাপ থেকে বের হয়ে যেতে চান?" toast for 1000ms.
+   * - 2nd press within 1000ms: clear timer, hide toast, and exit the app.
+   * - If >1000ms passes: timer resets state automatically so next press counts as 1st press again.
+   * - Strictly never triggers on inner pages (only called when all inner handlers returned false).
    */
   public handleHomeScreenExit(source = 'unknown'): boolean {
-    if (this.showExitConfirmCallback && source === 'browser') {
-      this.showExitConfirmCallback(true);
-      return true;
+    const now = Date.now();
+
+    if (
+      this.lastHomeBackPressAt > 0 &&
+      now - this.lastHomeBackPressAt <= this.DOUBLE_BACK_EXIT_WINDOW_MS
+    ) {
+      this.resetHomeExitState();
+
+      // Best-effort exit when invoked from browser/WebView popstate
+      if (source === 'browser') {
+        try {
+          CapApp.exitApp();
+        } catch (e) {}
+        try {
+          if ((navigator as any).app && typeof (navigator as any).app.exitApp === 'function') {
+            (navigator as any).app.exitApp();
+          }
+        } catch (e) {}
+        try {
+          this.isIgnoringNextPopState = true;
+          window.history.back();
+        } catch (e) {}
+      }
+      return false;
     }
-    return false;
+
+    // First Back press on Home Screen -> show toast and arm 1-second reset timer
+    this.lastHomeBackPressAt = now;
+    if (this.exitToastTimer) {
+      clearTimeout(this.exitToastTimer);
+      this.exitToastTimer = null;
+    }
+
+    if (this.showExitToastCallback) {
+      this.showExitToastCallback(true);
+    } else if (this.showExitConfirmCallback && source === 'browser') {
+      this.showExitConfirmCallback(true);
+    }
+
+    this.exitToastTimer = setTimeout(() => {
+      this.lastHomeBackPressAt = 0;
+      this.exitToastTimer = null;
+      if (this.showExitToastCallback) {
+        this.showExitToastCallback(false);
+      }
+    }, this.DOUBLE_BACK_EXIT_WINDOW_MS);
+
+    return true;
   }
 }
 

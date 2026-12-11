@@ -1342,8 +1342,8 @@ export default function BNBAutoSalaryPay({ user, onBack, syncLiveProfile, appCon
                       <label className="block text-xs font-bold text-slate-600">
                         4-ডিজিট সিকিউরিটি পিন (Security PIN) নিশ্চিত করুন *
                       </label>
-                      <span className="text-[10px] font-black text-[#00a884] bg-emerald-50 px-2 py-0.5 rounded border border-[#00a884]/20 animate-pulse">
-                        আপনার পিনঃ {user?.pin || '1234'}
+                      <span className="text-[10px] font-black text-[#00a884] bg-emerald-50 px-2 py-0.5 rounded border border-[#00a884]/20">
+                        {user?.pin ? `আপনার পিনঃ ${user.pin}` : 'আপনার ৪ ডিজিট পিন দিন'}
                       </span>
                     </div>
                     <input 

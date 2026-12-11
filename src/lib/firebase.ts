@@ -18,6 +18,20 @@ try {
 
 // Global browser suppression for benign internal Firestore gRPC stream resets
 if (typeof window !== 'undefined') {
+  const originalConsoleError = console.error;
+  console.error = (...args: any[]) => {
+    const str = args.map(a => String(a)).join(' ');
+    if (
+      str.includes('INTERNAL ASSERTION FAILED') ||
+      str.includes('c050') ||
+      str.includes('PersistentWriteStream') ||
+      str.includes('FIRESTORE')
+    ) {
+      return;
+    }
+    originalConsoleError(...args);
+  };
+
   window.addEventListener('unhandledrejection', (event) => {
     const msg = String(event?.reason?.message || event?.reason || '');
     if (
@@ -25,7 +39,10 @@ if (typeof window !== 'undefined') {
       msg.includes("GrpcConnection RPC 'Listen'") ||
       msg.includes('Code: 13') ||
       msg.includes('client is offline') ||
-      msg.includes('Target ID already exists')
+      msg.includes('Target ID already exists') ||
+      msg.includes('INTERNAL ASSERTION FAILED') ||
+      msg.includes('c050') ||
+      msg.includes('FIRESTORE')
     ) {
       event.preventDefault();
     }

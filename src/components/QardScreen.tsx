@@ -7,7 +7,7 @@ import { hasCompletedSamityProfile, getMissingProfileFields, getMembershipCatego
 import BNBPaymentReceiptModal from './BNBPaymentReceiptModal';
 import UnifiedBackButton from './UnifiedBackButton';
 import { useBackHandler } from '../lib/navigationManager';
-import { isStandaloneAdminRoute } from '../lib/adminRoute';
+import { isOfficialAdminUser } from '../lib/adminAccessControl';
 import { 
   collection, 
   query, 
@@ -4063,16 +4063,8 @@ BNB Business Co-operative Welfare Fund
 
             {selectedQardSection === 'investor' && (
               <div className="space-y-4 animate-fade-in">
-                {/* Back to selection header */}
-                <div className="flex items-center justify-between bg-emerald-50 border border-emerald-200 p-3.5 rounded-2xl">
-                  <button
-                    type="button"
-                    onClick={() => setSelectedQardSection('none')}
-                    className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black rounded-xl transition cursor-pointer flex items-center gap-1.5 shadow-2xs"
-                  >
-                    ← ব্যাক (সেকশন নির্বাচন)
-                  </button>
-                  <span className="text-xs font-black text-emerald-950">🏢 ১. ইনভেস্টর অটো-ঋণ সেকশন (সেকেন্ড পেজ)</span>
+                <div className="flex items-center justify-center bg-emerald-50 border border-emerald-200 p-3 rounded-2xl">
+                  <span className="text-xs font-black text-emerald-950">🏢 ১. ইনভেস্টর অটো-ঋণ সেকশন</span>
                 </div>
 
             {/* Permanent Lifetime Block Warning Banner */}
@@ -4419,16 +4411,8 @@ BNB Business Co-operative Welfare Fund
 
             {selectedQardSection === 'general' && (
               <div className="space-y-4 animate-fade-in">
-                {/* Back to selection header */}
-                <div className="flex items-center justify-between bg-emerald-50 border border-emerald-200 p-3.5 rounded-2xl">
-                  <button
-                    type="button"
-                    onClick={() => setSelectedQardSection('none')}
-                    className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black rounded-xl transition cursor-pointer flex items-center gap-1.5 shadow-2xs"
-                  >
-                    ← ব্যাক (সেকশন নির্বাচন)
-                  </button>
-                  <span className="text-xs font-black text-emerald-950">📝 ২. সাধারণ সদস্য ম্যানুয়াল আবেদন (সেকেন্ড পেজ)</span>
+                <div className="flex items-center justify-center bg-emerald-50 border border-emerald-200 p-3 rounded-2xl">
+                  <span className="text-xs font-black text-emerald-950">📝 ২. সাধারণ সদস্য ম্যানুয়াল আবেদন</span>
                 </div>
 
                 {/* Permanent Lifetime Block Warning Banner */}
@@ -4613,7 +4597,7 @@ BNB Business Co-operative Welfare Fund
         )}
 
         {/* ==================== TAB 5: ADMIN SUB SECTION ==================== */}
-        {isStandaloneAdminRoute() && activeTab === 'admin' && user.role === 'admin' && (
+        {activeTab === 'admin' && isOfficialAdminUser(user) && (
           <div className="space-y-4 text-left animate-fade-in">
             {/* Header statistics info */}
             <div className="bg-gradient-to-br from-amber-50 to-orange-50/40 border border-amber-200 p-5 rounded-3xl relative overflow-hidden">

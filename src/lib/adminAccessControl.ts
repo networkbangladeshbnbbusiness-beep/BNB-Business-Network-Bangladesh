@@ -15,32 +15,28 @@ import { AdminSessionRecord, User } from '../types';
 
 const ADMIN_SESSION_STORAGE_KEY = 'bnb_admin_session_id';
 
-export function isSuperAdminUser(u?: User | null): boolean {
-  if (!u) return false;
-  if (u.isAdminBanned === true) return false;
-  const cleanPhone = (u.phone || '').replace(/\D/g, '');
-  const email = (u.email || '').trim().toLowerCase();
-  return (
-    u.uid === 'admin_master' ||
-    (u.role as string) === 'super_admin' ||
-    cleanPhone.endsWith('01111222233') ||
-    cleanPhone.endsWith('1111222233') ||
-    u.phone === '+8801111222233' ||
-    email === 'networkbangladeshbnbbusiness@gmail.com' ||
-    email === 'networkbangladeshambbusiness@gmail.com'
-  );
+export const OFFICIAL_ADMIN_EMAIL = 'networkbangladeshbnbbusiness@gmail.com';
+
+export function isOfficialAdminEmail(email?: string | null): boolean {
+  return String(email || '').trim().toLowerCase() === OFFICIAL_ADMIN_EMAIL;
 }
 
-export function isAdminAccountRole(u?: User | null): boolean {
-  if (!u) return false;
-  const role = (u.role as string) || '';
-  return (
-    role === 'admin' ||
-    role === 'sub_admin' ||
-    role === 'super_admin' ||
-    u.uid === 'admin_master' ||
-    isSuperAdminUser(u)
-  );
+type AdminIdentityLike = {
+  email?: string | null;
+  isAdminBanned?: boolean | null;
+} | null | undefined;
+
+export function isOfficialAdminUser(u?: AdminIdentityLike): boolean {
+  if (!u || u.isAdminBanned === true) return false;
+  return isOfficialAdminEmail(u.email);
+}
+
+export function isSuperAdminUser(u?: AdminIdentityLike): boolean {
+  return isOfficialAdminUser(u);
+}
+
+export function isAdminAccountRole(u?: AdminIdentityLike): boolean {
+  return isOfficialAdminUser(u);
 }
 
 export function getOrCreateAdminSessionId(): string {
@@ -120,17 +116,24 @@ export function isUserAdminCurrentlyOnline(u?: User | null, sessions: AdminSessi
 }
 
 const ADMIN_API_TOKEN_KEY = 'bnb_admin_api_token';
+let inMemoryAdminToken = '';
+
+export function setStoredAdminToken(token: string): void {
+  const clean = String(token || '').trim();
+  inMemoryAdminToken = clean;
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.removeItem(ADMIN_API_TOKEN_KEY);
+    sessionStorage.removeItem(ADMIN_API_TOKEN_KEY);
+  } catch {}
+}
 
 export function getStoredAdminToken(): string {
-  if (typeof window === 'undefined') return '';
-  try {
-    return sessionStorage.getItem(ADMIN_API_TOKEN_KEY) || localStorage.getItem(ADMIN_API_TOKEN_KEY) || '';
-  } catch {
-    return '';
-  }
+  return inMemoryAdminToken || '';
 }
 
 export function clearStoredAdminToken(): void {
+  inMemoryAdminToken = '';
   if (typeof window === 'undefined') return;
   try {
     sessionStorage.removeItem(ADMIN_API_TOKEN_KEY);
@@ -146,10 +149,14 @@ export function getAdminAuthHeaders(): Record<string, string> {
 export async function registerServerAdminSession(
   adminUser: User,
   pin: string,
-  firebaseAuthUid?: string | null
-): Promise<{ success: boolean; adminToken?: string; error?: string }> {
-  if (!isAdminBuildVariant()) {
-    return { success: false, error: 'user_variant_blocked' };
+  firebaseAuthUid?: string | null,
+  otpVerificationToken?: string | null,
+  requireOtpToken: boolean = false,
+  telemetry?: { gps?: any; location?: any; device?: any; ipAddress?: string }
+): Promise<{ success: boolean; adminToken?: string; activeSessionToken?: string; user?: User; error?: string; message?: string }> {
+  if (!isOfficialAdminUser(adminUser)) {
+    clearStoredAdminToken();
+    return { success: false, error: 'only_official_admin_email_allowed', message: 'শুধুমাত্র অফিসিয়াল এডমিন জিমেইল দিয়েই এডমিন প্যানেলে প্রবেশ করা যাবে।' };
   }
   try {
     const { apiUrl } = await import('../config/api');
@@ -158,21 +165,76 @@ export async function registerServerAdminSession(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         uid: adminUser.uid,
-        phone: adminUser.phone || '',
-        email: adminUser.email || '',
-        pin,
-        firebaseAuthUid: firebaseAuthUid || ''
+        email: OFFICIAL_ADMIN_EMAIL,
+        pin: pin || '',
+        otpVerificationToken: otpVerificationToken || '',
+        requireOtpToken,
+        firebaseAuthUid: firebaseAuthUid || '',
+        ...(telemetry ? {
+          gps: telemetry.gps,
+          location: telemetry.location,
+          device: telemetry.device,
+          ipAddress: telemetry.ipAddress
+        } : {})
       })
     });
     const data = await resp.json().catch(() => null);
     if (resp.ok && data?.success && data?.adminToken) {
-      try {
-        sessionStorage.setItem(ADMIN_API_TOKEN_KEY, data.adminToken);
-        localStorage.setItem(ADMIN_API_TOKEN_KEY, data.adminToken);
-      } catch {}
-      return { success: true, adminToken: data.adminToken };
+      setStoredAdminToken(data.adminToken);
+      return {
+        success: true,
+        adminToken: data.adminToken,
+        activeSessionToken: data.activeSessionToken || data.user?.activeSessionToken || '',
+        user: data.user
+      };
     }
-    return { success: false, error: data?.error || 'session_registration_failed' };
+    clearStoredAdminToken();
+    return { success: false, error: data?.error || 'session_registration_failed', message: data?.message };
+  } catch (e: any) {
+    return { success: false, error: e?.message || 'network_error' };
+  }
+}
+
+export async function setupServerAdminPin(
+  adminUser: User,
+  newPin: string,
+  otpVerificationToken: string,
+  firebaseAuthUid?: string | null,
+  telemetry?: { gps?: any; location?: any; device?: any; ipAddress?: string }
+): Promise<{ success: boolean; adminToken?: string; activeSessionToken?: string; user?: User; error?: string; message?: string }> {
+  if (!isOfficialAdminUser(adminUser)) {
+    clearStoredAdminToken();
+    return { success: false, error: 'only_official_admin_email_allowed' };
+  }
+  try {
+    const { apiUrl } = await import('../config/api');
+    const resp = await fetch(apiUrl('/api/admin/auth/setup-pin'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: OFFICIAL_ADMIN_EMAIL,
+        newPin,
+        otpVerificationToken,
+        firebaseAuthUid: firebaseAuthUid || '',
+        ...(telemetry ? {
+          gps: telemetry.gps,
+          location: telemetry.location,
+          device: telemetry.device,
+          ipAddress: telemetry.ipAddress
+        } : {})
+      })
+    });
+    const data = await resp.json().catch(() => null);
+    if (resp.ok && data?.success && data?.adminToken) {
+      setStoredAdminToken(data.adminToken);
+      return {
+        success: true,
+        adminToken: data.adminToken,
+        activeSessionToken: data.activeSessionToken || data.user?.activeSessionToken || '',
+        user: data.user
+      };
+    }
+    return { success: false, error: data?.error || 'setup_pin_failed', message: data?.message };
   } catch (e: any) {
     return { success: false, error: e?.message || 'network_error' };
   }
@@ -195,17 +257,57 @@ export async function revokeServerAdminSession(firebaseAuthUid?: string | null):
   } catch {}
 }
 
+export async function verifyServerAdminActionPin(
+  pin: string
+): Promise<{ success: boolean; locked?: boolean; remainingAttempts?: number; error?: string; message?: string }> {
+  const cleanPin = String(pin || '')
+    .trim()
+    .replace(/[০-৯]/g, (d) => String('০১২৩৪৫৬৭৮৯'.indexOf(d)))
+    .replace(/\D/g, '');
+  if (!/^\d{4}$/.test(cleanPin)) {
+    return {
+      success: false,
+      error: 'four_digit_pin_required',
+      message: 'দয়া করে ৪ সংখ্যার এডমিন সিকিউরিটি পিন দিন।'
+    };
+  }
+  try {
+    const { apiUrl } = await import('../config/api');
+    const resp = await fetch(apiUrl('/api/admin/auth/verify-pin'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...getAdminAuthHeaders()
+      },
+      body: JSON.stringify({ pin: cleanPin })
+    });
+    const data = await resp.json().catch(() => null);
+    if (resp.ok && data?.success) {
+      return { success: true };
+    }
+    return {
+      success: false,
+      locked: Boolean(data?.locked),
+      remainingAttempts: data?.remainingAttempts,
+      error: data?.error || 'pin_verification_failed',
+      message: data?.message || '❌ ভুল ৪ সংখ্যার এডমিন পিন! সঠিক পিন দিয়ে পুনরায় চেষ্টা করুন।'
+    };
+  } catch (e: any) {
+    return {
+      success: false,
+      error: e?.message || 'network_error',
+      message: 'সার্ভারের সাথে সংযোগ করতে সমস্যা হয়েছে। আবার চেষ্টা করুন।'
+    };
+  }
+}
+
 export async function recordAdminLoginSession(adminUser: User): Promise<string> {
   const sessionId = getOrCreateAdminSessionId();
-  if (!isAdminBuildVariant() || !adminUser?.uid || adminUser.isAdminBanned) return sessionId;
+  if (!isOfficialAdminUser(adminUser) || !adminUser?.uid) return sessionId;
 
   const nowIso = new Date().toISOString();
   const { deviceInfo, platform } = getAdminDeviceSummary();
-  const resolvedRole = isSuperAdminUser(adminUser)
-    ? 'super_admin'
-    : (adminUser.role as string) === 'sub_admin'
-      ? 'sub_admin'
-      : 'admin';
+  const resolvedRole = 'super_admin';
 
   try {
     await setDoc(
@@ -265,15 +367,11 @@ export async function recordAdminLoginSession(adminUser: User): Promise<string> 
 }
 
 export async function heartbeatAdminSession(adminUser: User): Promise<void> {
-  if (!adminUser?.uid || adminUser.isAdminBanned) return;
+  if (!isOfficialAdminUser(adminUser) || !adminUser?.uid) return;
   const sessionId = getOrCreateAdminSessionId();
   const nowIso = new Date().toISOString();
   const { deviceInfo, platform } = getAdminDeviceSummary();
-  const resolvedRole = isSuperAdminUser(adminUser)
-    ? 'super_admin'
-    : (adminUser.role as string) === 'sub_admin'
-      ? 'sub_admin'
-      : 'admin';
+  const resolvedRole = 'super_admin';
 
   try {
     await setDoc(

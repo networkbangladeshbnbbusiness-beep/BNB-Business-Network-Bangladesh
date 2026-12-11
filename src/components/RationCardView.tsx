@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import html2canvas from 'html2canvas';
 import { motion, AnimatePresence } from 'motion/react';
 import UnifiedBackButton from './UnifiedBackButton';
-import { isStandaloneAdminRoute } from '../lib/adminRoute';
+import { isOfficialAdminUser } from '../lib/adminAccessControl';
 import { 
   CreditCard, 
   HelpCircle, 
@@ -541,8 +541,8 @@ export const RationCardView = React.memo(function RationCardView({ liveUser, syn
     }
   };
 
-  // Check if current user is admin/sub-admin strictly inside Standalone Admin Software (/admin)
-  const isAdmin = isStandaloneAdminRoute() && (liveUser?.role === 'admin' || liveUser?.role === 'sub_admin');
+  // Check if current user is the single verified Official Admin Gmail
+  const isAdmin = isOfficialAdminUser(liveUser);
 
   // Handle Base64 VIP card template image upload from gallery by Admin
   const handleUploadVipCardImage = async (e: React.ChangeEvent<HTMLInputElement>) => {

@@ -1,6 +1,6 @@
 import { JenifyPaymentGateway } from './JenifyPaymentGateway';
 import React, { useState, useEffect, useRef } from 'react';
-import { X, PlusCircle, Globe, Banknote, Send, ArrowRight, Home, FileText, ChevronLeft, CreditCard, CheckCircle2, AlertCircle, Copy, Search, HelpCircle, Eye, EyeOff, ChevronDown, Lightbulb, Flame, Droplet, Wifi, Tv, Smartphone, UploadCloud, Trash2, Image, Camera, ChevronRight, RotateCcw, Briefcase, Bookmark, Info, ShieldCheck, Lock } from 'lucide-react';
+import { X, PlusCircle, Globe, Banknote, Send, ArrowRight, Home, FileText, ChevronLeft, CreditCard, CheckCircle2, AlertCircle, Copy, Search, HelpCircle, Eye, EyeOff, ChevronDown, Lightbulb, Flame, Droplet, Wifi, Tv, Smartphone, UploadCloud, Trash2, Image, Camera, ChevronRight, RotateCcw, Briefcase, Bookmark, Info, ShieldCheck, Lock, Upload } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { User, Transaction, AppConfig, SavedBNBCard, normalizePaidMonthsArray, getEffectiveBalance, generateBNBTrxId, formatShortTrxId } from '../types';
 import { db } from '../lib/firebase';
@@ -13,8 +13,10 @@ import { useBackHandler } from '../lib/navigationManager';
 import UnifiedBackButton from './UnifiedBackButton';
 // JenifyPaymentGateway imported or inlined
 import { apiUrl, getReturnOrigin } from '../config/api';
+import { getSessionAuthHeaders, emitSessionInvalidated } from '../lib/sessionGuard';
 import { verifyUserPin, convertBengaliToEnglishDigits } from '../lib/memberUtils';
 import { processSendMoneyServer } from '../lib/walletLedger';
+import { DEFAULT_REAL_PAYMENT_BANKS } from '../lib/config';
 
 interface BNBMobileBankingPortalProps {
   user: User;
@@ -60,7 +62,7 @@ export const BNBMobileBankingPortal: React.FC<BNBMobileBankingPortalProps> = ({
     try {
       const res = await fetch(apiUrl('/api/payment/create'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...getSessionAuthHeaders() },
         body: JSON.stringify({
           amount: amt,
           userId: user?.uid,
@@ -69,6 +71,9 @@ export const BNBMobileBankingPortal: React.FC<BNBMobileBankingPortalProps> = ({
         })
       });
       const data = await res.json();
+      if (res.status === 401 || data?.code === 'session_invalidated' || data?.code === 'logged_out') {
+        emitSessionInvalidated(data?.error);
+      }
       if (data && data.success && data.payment_url) {
         setSuccessMsg('সুরক্ষিত পেমেন্ট গেটওয়েতে রিডাইরেক্ট করা হচ্ছে...');
         window.location.href = data.payment_url;
@@ -154,20 +159,14 @@ export const BNBMobileBankingPortal: React.FC<BNBMobileBankingPortalProps> = ({
     };
   }, [onClose]);
 
-  // Portal internal back handler
+  // Portal internal back handler (strictly step-by-step)
   useBackHandler(() => {
     if (isOtpModalOpen) { setIsOtpModalOpen(false); setPendingActionFn(null); return true; }
     if (isReceiptOpen) { setIsReceiptOpen(false); return true; }
     if (showSaveCardModal) { setShowSaveCardModal(false); return true; }
-    const currentTabStr = String(activeTab);
-    if (currentTabStr === 'auto_add_money' || currentTabStr === 'online_gateway' || currentTabStr === 'manual_deposit') {
-      window.dispatchEvent(new CustomEvent('bnb_force_return_to_dashboard'));
-      if (onClose) {
-        onClose();
-        return true;
-      }
-    }
-    if (activeTab !== 'dashboard') {
+    if (isTransferAnimOpen) { setIsTransferAnimOpen(false); return true; }
+    const entryTab = initialTab || 'dashboard';
+    if (activeTab !== entryTab && activeTab !== 'dashboard') {
       setActiveTab('dashboard');
       return true;
     }
@@ -194,9 +193,12 @@ export const BNBMobileBankingPortal: React.FC<BNBMobileBankingPortalProps> = ({
     }
     if (operator === 'upay') {
       if (appConfig?.mfsUpayActive === false) return '';
-      return appConfig?.mfsUpayNumber || '01600664081';
+      return appConfig?.mfsUpayNumber || '01865911728';
     }
-    return '';
+    const customWallet = (appConfig?.paymentBanks || []).find(
+      (b: any) => b.isMobileBank === true && b.active !== false && b.id === operator
+    );
+    return customWallet?.accNum || '';
   };
 
   const toEnglishDigits = (str: string) => {
@@ -278,7 +280,7 @@ export const BNBMobileBankingPortal: React.FC<BNBMobileBankingPortalProps> = ({
   }, [user]);
 
 // 1. Add Money States
-  const [addMoneyOperator, setAddMoneyOperator] = useState<'bkash' | 'nagad' | 'rocket' | 'upay' | null>(null);
+  const [addMoneyOperator, setAddMoneyOperator] = useState<string | null>(null);
   const [addMoneyChannel, setAddMoneyChannel] = useState<'local_mobile' | 'bank_deposit' | 'foreign_bank' | 'online_payment' | 'remittance'>('local_mobile');
   const [selectedBankId, setSelectedBankId] = useState<string | null>(null);
   const [depositAmount, setDepositAmount] = useState('');
@@ -286,6 +288,7 @@ export const BNBMobileBankingPortal: React.FC<BNBMobileBankingPortalProps> = ({
   const [senderNumber, setSenderNumber] = useState('');
   const [foreignCurrencyMode, setForeignCurrencyMode] = useState<'foreign' | 'bdt'>('foreign');
   const [foreignSelectedCountryCode, setForeignSelectedCountryCode] = useState<string>('');
+  const [foreignDepositImage, setForeignDepositImage] = useState<string>('');
 
   // Remittance States (প্রবাসী রেমিট্যান্স ও ২.৫% সরকারি প্রণোদনা)
   const [remitStep, setRemitStep] = useState<number>(1);
@@ -302,6 +305,8 @@ export const BNBMobileBankingPortal: React.FC<BNBMobileBankingPortalProps> = ({
   const [remitBeneficiaryPhone, setRemitBeneficiaryPhone] = useState<string>('');
   const [remitBeneficiaryRelation, setRemitBeneficiaryRelation] = useState<string>('পরিবার / আত্মীয়');
   const [remitTrxId, setRemitTrxId] = useState<string>('');
+  const [remitRoutingNumber, setRemitRoutingNumber] = useState<string>('');
+  const [remitPurpose, setRemitPurpose] = useState<string>('');
   const [remitSecurityPin, setRemitSecurityPin] = useState<string>('');
 
   const getBankCurrencyInfo = (
@@ -881,6 +886,9 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
     const amountNum = bdtAmountVal;
 
     let methodLabel = 'Add Money';
+    const customMobileObj = (appConfig?.paymentBanks || []).find(
+      (b: any) => b.isMobileBank === true && b.id === addMoneyOperator
+    );
     if (isForeignBank) {
       methodLabel = selectedBankObj 
         ? `${selectedBankObj.name} (${foreignCurrencyCode || 'Foreign'})` 
@@ -889,6 +897,8 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
       methodLabel = selectedBankObj 
         ? selectedBankObj.name 
         : 'Bank Transfer';
+    } else if (customMobileObj) {
+      methodLabel = customMobileObj.name;
     } else {
       methodLabel = addMoneyOperator === 'bkash' ? 'bKash' : addMoneyOperator === 'nagad' ? 'Nagad' : addMoneyOperator === 'rocket' ? 'Rocket' : 'Upay';
     }
@@ -911,7 +921,8 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
 
     setLoading(true);
     try {
-      if (!isBank && !isForeignBank) {
+      const isAutoSmsMfsOp = addMoneyOperator === 'bkash' || addMoneyOperator === 'nagad' || addMoneyOperator === 'rocket';
+      if (!isBank && !isForeignBank && isAutoSmsMfsOp) {
         // Mobile Banking: Try Real-time SIM SMS Verification first
         try {
           const verifyRes = await fetch(apiUrl('/api/sms-gateway/verify-deposit'), {
@@ -1235,10 +1246,8 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
       { id: 'SNB (সৌদি ব্যাংক)', name: 'SAUDI NATIONAL BANK (SNB ALAHLI)', acronym: 'SNB', currency: 'SAR', country: 'সৌদি আরব', active: true },
       { id: 'ENBD (দুবাই ব্যাংক)', name: 'EMIRATES NBD BANK (DUBAI)', acronym: 'ENBD', currency: 'AED', country: 'সংযুক্ত আরব আমিরাত', active: true }
     ];
-    const hasConfiguredBanks = Array.isArray(appConfig?.paymentBanks);
-    const displayIntlBanks = (hasConfiguredBanks && customIntlBanks.length > 0)
-      ? customIntlBanks
-      : (hasConfiguredBanks && (appConfig?.paymentBanks?.length || 0) > 0 ? [] : defaultIntlBanksList);
+    const hasConfiguredBanks = appConfig?.paymentBanksCustomized === true || Array.isArray(appConfig?.paymentBanks);
+    const displayIntlBanks = hasConfiguredBanks ? customIntlBanks : defaultIntlBanksList;
     const selectedIntlBank = (displayIntlBanks.find((b: any) => b.id === remitSelectedBankId) || displayIntlBanks[0]) as any;
 
     const remitCurrency = getBankCurrencyInfo(
@@ -1338,6 +1347,8 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
           beneficiaryDistrict: remitBeneficiaryDistrict.trim(),
           beneficiaryPhone: remitBeneficiaryPhone.trim(),
           beneficiaryRelation: remitBeneficiaryRelation.trim(),
+          routingNumber: remitRoutingNumber.trim(),
+          purpose: remitPurpose.trim(),
           createdAt: new Date().toISOString(),
           description: `প্রবাসী রেমিট্যান্স: ${grossForeign} ${remitCurrency.code} (ফি: ${feeForeign} ${remitCurrency.code}, নিট: ${netForeign} ${remitCurrency.code}, রেট: ৳${remitCurrency.rate}) = নিট ৳${netBdt.toLocaleString('en-US')} + ২.৫% প্রণোদনা ৳${incentiveAmountVal.toLocaleString('en-US')} = বাংলাদেশে প্রাপক মোট পাবেন ৳${totalPayoutVal.toLocaleString('en-US')} BDT (প্রাপক ব্যাংক: ${remitBeneficiaryBankName}, হিসাব: ${remitBeneficiaryAccountNo}, প্রাপক: ${remitBeneficiaryName}, প্রেরক হিসাব: ${currentSender}, TrxID: ${currentTxId})`
         }),
@@ -2552,9 +2563,9 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
       </div>
 
       {/* Quick Action Navigation Buttons */}
-      <div className="bg-white border border-slate-150 rounded-2.5xl p-4 shadow-xs grid grid-cols-3 gap-2 text-slate-800 text-center">
+      <div className="bg-white border border-slate-150 rounded-2.5xl p-3 shadow-xs grid grid-cols-4 gap-1.5 text-slate-800 text-center">
         {[
-          { id: 'dashboard', label: 'হোম ড্যাশ', icon: <Home className="w-5 h-5 text-emerald-800" />, isImg: false },
+          { id: 'dashboard', label: 'হোম ড্যাশ', icon: <Home className="w-5 h-5 text-emerald-800" />, isImg: false, action: () => setActiveTab('dashboard') },
           { 
             id: 'amb_to_amb', 
             label: 'BNB to BNB', 
@@ -2563,23 +2574,25 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
             ) : (
               <PlusCircle className="w-5 h-5 text-indigo-700" />
             ),
-            isImg: !!appConfig?.ambToBNBIconUrl
+            isImg: !!appConfig?.ambToBNBIconUrl,
+            action: () => setActiveTab('amb_to_amb')
           },
-          { id: 'send_money', label: 'সেন্ড মানি', icon: <Send className="w-5 h-5 text-cyan-700" />, isImg: false }
+          { id: 'send_money', label: 'সেন্ড মানি', icon: <Send className="w-5 h-5 text-cyan-700" />, isImg: false, action: () => setActiveTab('send_money') },
+          { id: 'remittance', label: 'রেমিট্যান্স', icon: <Globe className="w-5 h-5 text-emerald-700" />, isImg: false, action: () => { setActiveTab('add_money'); setAddMoneyChannel('remittance'); setRemitStep(1); } }
         ].map((item, idx) => (
           <button 
             key={`${item.id}-${idx}`}
-            onClick={() => setActiveTab(item.id as any)} 
-            className={`flex flex-col items-center gap-1.5 p-2 rounded-2xl transition cursor-pointer active:scale-95 ${activeTab === item.id ? 'bg-slate-50' : 'hover:bg-slate-50'}`}
+            onClick={item.action} 
+            className={`flex flex-col items-center gap-1.5 p-2 rounded-2xl transition cursor-pointer active:scale-95 ${(activeTab === item.id || (item.id === 'remittance' && addMoneyChannel === 'remittance' && activeTab === 'add_money')) ? 'bg-slate-50' : 'hover:bg-slate-50'}`}
           >
-            <div className={`w-11 h-11 rounded-2xl flex items-center justify-center shadow-2xs border ${activeTab === item.id ? 'bg-indigo-900 border-indigo-950 text-white' : 'bg-slate-100 border-slate-200 text-slate-750'}`}>
+            <div className={`w-10 h-10 sm:w-11 sm:h-11 rounded-2xl flex items-center justify-center shadow-2xs border ${(activeTab === item.id || (item.id === 'remittance' && addMoneyChannel === 'remittance' && activeTab === 'add_money')) ? 'bg-indigo-900 border-indigo-950 text-white' : 'bg-slate-100 border-slate-200 text-slate-750'}`}>
               {item.isImg ? (
                 item.icon
               ) : (
-                React.cloneElement(item.icon as React.ReactElement<any>, { className: activeTab === item.id ? 'text-white w-5 h-5' : (item.icon as any).props?.className })
+                React.cloneElement(item.icon as React.ReactElement<any>, { className: (activeTab === item.id || (item.id === 'remittance' && addMoneyChannel === 'remittance' && activeTab === 'add_money')) ? 'text-white w-5 h-5' : (item.icon as any).props?.className })
               )}
             </div>
-            <span className={`text-[10px] font-black tracking-tight leading-tight ${activeTab === item.id ? 'text-indigo-950 font-extrabold' : 'text-slate-650'}`}>
+            <span className={`text-[9.5px] sm:text-[10px] font-black tracking-tight leading-tight ${(activeTab === item.id || (item.id === 'remittance' && addMoneyChannel === 'remittance' && activeTab === 'add_money')) ? 'text-indigo-950 font-extrabold' : 'text-slate-650'}`}>
               {item.label}
             </span>
           </button>
@@ -3390,11 +3403,9 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
         active: true 
       }
     ];
-    const hasConfiguredBanks = Array.isArray(appConfig?.paymentBanks);
-    const displayIntlBanks = (hasConfiguredBanks && customIntlBanks.length > 0)
-      ? customIntlBanks
-      : (hasConfiguredBanks && (appConfig?.paymentBanks?.length || 0) > 0 ? [] : defaultIntlBanks);
-    const defaultIntlBank = displayIntlBanks[0] || defaultIntlBanks[0];
+    const hasConfiguredBanks = appConfig?.paymentBanksCustomized === true || Array.isArray(appConfig?.paymentBanks);
+    const displayIntlBanks = hasConfiguredBanks ? customIntlBanks : defaultIntlBanks;
+    const defaultIntlBank = displayIntlBanks[0];
 
     const currentRemitIntlBank = displayIntlBanks.find((b: any) => b.id === remitSelectedBankId) || defaultIntlBank;
     const remitCurrency = getBankCurrencyInfo(
@@ -3429,7 +3440,7 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
 
     return (
       <div className="space-y-4">
-        {remitStep === 1 ? (
+        {remitStep === 1 || !currentRemitIntlBank ? (
           <div className="space-y-3.5 text-left animate-fade-in">
             <div className="bg-gradient-to-r from-emerald-900 to-teal-900 p-4 rounded-2xl border border-emerald-500/40 text-white shadow-md space-y-1">
               <div className="flex items-center justify-between">
@@ -3505,6 +3516,11 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
                   </div>
                 );
               })}
+              {displayIntlBanks.length === 0 && (
+                <div className="text-center py-6 bg-white/10 rounded-2xl border border-white/15 text-white/80 font-bold text-xs">
+                  কোনো সক্রিয় বিদেশী ব্যাংক অ্যাকাউন্ট সেটআপ করা নেই।
+                </div>
+              )}
             </div>
           </div>
         ) : (
@@ -3639,6 +3655,15 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
                 <div className="flex justify-between items-center py-0.5 border-b border-slate-200/60 text-[11px]">
                   <span className="text-slate-500 font-medium">রাউটিং / SWIFT:</span>
                   <span className="font-mono font-semibold text-slate-900">{currentRemitIntlBank.routingNum || currentRemitIntlBank.swiftCode}</span>
+                </div>
+              )}
+
+              {(currentRemitIntlBank as any).qrCodeUrl && (
+                <div className="py-2.5 flex flex-col items-center justify-center bg-white border border-slate-200 rounded-xl p-3 my-1.5 text-center shadow-3xs">
+                  <span className="text-[10.5px] font-bold text-slate-800 mb-1.5 uppercase tracking-wider flex items-center gap-1.5">
+                    📷 কিউআর কোড স্ক্যান করে টাকা পাঠান
+                  </span>
+                  <img src={(currentRemitIntlBank as any).qrCodeUrl} alt="Foreign Bank QR Code" className="w-28 h-28 object-contain rounded-xl border border-slate-300 p-1.5 bg-white shadow-sm" />
                 </div>
               )}
 
@@ -3998,46 +4023,15 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
   };
 
   const renderAddMoney = () => {
-    const allBanks = appConfig?.paymentBanks || [];
-    const customLocalBanks = allBanks.filter((b: any) => b.active !== false && !isForeignBankItem(b));
-    const defaultLocalBanks = [
-      {
-        id: "DBBL (ডাচ-বাংলা ব্যাংক)",
-        name: "Dutch-Bangla Bank PLC. (DBBL)",
-        acronym: "DBBL",
-        branch: "হেমায়েতপুর শাখা",
-        routingNum: "090261545",
-        holder: "MD SUJON MIA",
-        accNum: "2441580395850",
-        visaNum: "4840 6100 1036 9801",
-        active: true,
-      },
-      {
-        id: "Bank Asia PLC",
-        name: "Bank Asia PLC",
-        acronym: "BA",
-        branch: "COMPANIGONJ BRANCH",
-        routingNum: "070271545",
-        holder: "MD SUJON MIA",
-        accNum: "03934005821",
-        visaNum: "",
-        active: true,
-      },
-      {
-        id: "Cellfin (Islami Bank)",
-        name: "Cellfin",
-        acronym: "IBBL",
-        branch: "প্রধান শাখা / অনলাইন",
-        routingNum: "125271545",
-        holder: "MD SUJON MIA",
-        accNum: "205021302008955",
-        visaNum: "",
-        active: true,
-      }
-    ];
-    
-    const localBanks = customLocalBanks.length > 0 ? customLocalBanks : defaultLocalBanks;
-    const defaultLocalBank = localBanks[0] || defaultLocalBanks[0];
+    const allBanks = Array.isArray(appConfig?.paymentBanks) ? appConfig.paymentBanks : [];
+    const customMobileWallets = allBanks.filter((b: any) => b.active !== false && b.isMobileBank === true);
+    const configuredLocalBanks = allBanks.filter((b: any) => !b.isMobileBank && !isForeignBankItem(b));
+    const activeConfiguredLocalBanks = configuredLocalBanks.filter((b: any) => b.active !== false);
+    const defaultLocalBanks = DEFAULT_REAL_PAYMENT_BANKS.filter((b) => !b.isInternational && !b.isMobileBank);
+
+    const hasConfiguredBanks = appConfig?.paymentBanksCustomized === true || Array.isArray(appConfig?.paymentBanks);
+    const localBanks = hasConfiguredBanks ? activeConfiguredLocalBanks : defaultLocalBanks;
+    const defaultLocalBank = localBanks[0];
 
     const customIntlBanks = allBanks.filter((b: any) => isForeignBankItem(b) && b.active !== false);
     const defaultIntlBanks = [
@@ -4078,11 +4072,8 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
         active: true 
       }
     ];
-    const hasConfiguredBanks = Array.isArray(appConfig?.paymentBanks);
-    const displayIntlBanks = (hasConfiguredBanks && customIntlBanks.length > 0)
-      ? customIntlBanks
-      : (hasConfiguredBanks && (appConfig?.paymentBanks?.length || 0) > 0 ? [] : defaultIntlBanks);
-    const defaultIntlBank = displayIntlBanks[0] || defaultIntlBanks[0];
+    const displayIntlBanks = hasConfiguredBanks ? customIntlBanks : defaultIntlBanks;
+    const defaultIntlBank = displayIntlBanks[0];
 
     const currentSelectedLocalBank = localBanks.find((b: any) => b.id === selectedBankId) || defaultLocalBank;
     const currentSelectedIntlBank = (displayIntlBanks.find((b: any) => b.id === selectedBankId) || defaultIntlBank) as any;
@@ -4105,12 +4096,34 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
       ? foreignVal 
       : (intlCurrency.rate > 0 ? Math.round((foreignVal / intlCurrency.rate) * 100) / 100 : 0);
 
-    const availableAddMoneyOps: { id: string; name: string; symbol: string; circleBg: string; active: boolean; }[] = [
+    const availableAddMoneyOps: { id: string; name: string; symbol: string; circleBg: string; active: boolean; subLabel?: string; isCustom?: boolean; }[] = [
       { id: 'bkash', name: 'বিকাশ', symbol: 'ব', circleBg: 'bg-[#d8226e]', active: appConfig?.mfsBkashActive !== false },
       { id: 'nagad', name: 'নগদ', symbol: 'ন', circleBg: 'bg-[#f26522]', active: appConfig?.mfsNagadActive !== false },
       { id: 'rocket', name: 'রকেট', symbol: 'র', circleBg: 'bg-[#8c3494]', active: appConfig?.mfsRocketActive !== false },
-      { id: 'upay', name: 'উপায়', symbol: 'উ', circleBg: 'bg-[#1b75bb]', active: appConfig?.mfsUpayActive !== false }
+      { id: 'upay', name: 'উপায়', symbol: 'উ', circleBg: 'bg-[#1b75bb]', active: appConfig?.mfsUpayActive !== false },
+      ...customMobileWallets.map((w: any) => ({
+        id: w.id,
+        name: w.name,
+        symbol: (w.acronym || w.name || 'M').slice(0, 3).toUpperCase(),
+        circleBg: 'bg-emerald-600',
+        active: w.active !== false,
+        subLabel: w.branch || 'মোবাইল ওয়ালেট',
+        isCustom: true
+      }))
     ].filter(op => op.active);
+
+    const selectedCustomMobileWallet = customMobileWallets.find((w: any) => w.id === addMoneyOperator);
+    const activeMobileDisplayName = selectedCustomMobileWallet
+      ? selectedCustomMobileWallet.name
+      : addMoneyOperator === 'bkash'
+        ? 'BKASH (বিকাশ)'
+        : addMoneyOperator === 'nagad'
+          ? 'NAGAD (নগদ)'
+          : addMoneyOperator === 'rocket'
+            ? 'ROCKET (রকেট)'
+            : addMoneyOperator === 'upay'
+              ? 'UPAY (উপায়)'
+              : (addMoneyOperator || '').toUpperCase();
 
     return (
       <div className="space-y-4 text-left animate-fade-in">
@@ -4145,11 +4158,11 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
           <ChevronLeft className="w-4 h-4" /> ফিরে যান
         </button>
 
-        {/* 5 Top Tabs: Local Mobile | Online Payment | Bank Deposit | Foreign Bank | Remittance */}
-        <div className="grid grid-cols-3 sm:grid-cols-5 gap-1 bg-[#02281e]/90 border border-[#094132] p-1 rounded-xl">
+        {/* 5 Top Tabs: Auto Add Money | Local Mobile | Bank Deposit | Foreign Bank | Remittance */}
+        <div className="grid grid-cols-5 gap-0.5 sm:gap-1 bg-[#02281e]/90 border border-[#094132] p-1 rounded-xl">
           {[
+            { id: 'online_payment', label: 'অটো অ্যাড মানি' },
             { id: 'local_mobile', label: 'লোকাল মোবাইল' },
-            { id: 'online_payment', label: 'সরাসরি অনলাইন' },
             { id: 'bank_deposit', label: 'ব্যাংক ডিপোজিট' },
             { id: 'foreign_bank', label: 'বিদেশ থেকে এড' },
             { id: 'remittance', label: 'রেমিট্যান্স 💸' }
@@ -4171,7 +4184,7 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
                 setErrorMsg('');
                 setSuccessMsg('');
               }}
-              className={`py-2 px-0.5 text-[9px] min-[360px]:text-[10px] sm:text-xs font-bold rounded-lg transition cursor-pointer text-center truncate ${
+              className={`py-2 px-0.5 text-[8.5px] min-[350px]:text-[9.5px] sm:text-xs font-bold rounded-lg transition cursor-pointer text-center truncate ${
                 (addMoneyChannel === ch.id && activeTab !== 'auto_add_money')
                   ? 'bg-[#008955] text-white shadow-xs' 
                   : 'text-white/80 hover:text-white hover:bg-white/5'
@@ -4224,12 +4237,19 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
                         }}
                         className="bg-[#022c22] border border-[#0d4a39] rounded-3xl p-6 flex flex-col items-center justify-center gap-3 cursor-pointer hover:border-emerald-500 hover:bg-[#03372b] transition active:scale-95 shadow-lg group"
                       >
-                        <div className={`w-12 h-12 rounded-full ${op.circleBg} flex items-center justify-center text-white font-black text-xl shadow-md group-hover:scale-105 transition-transform`}>
+                        <div className={`w-12 h-12 rounded-full ${op.circleBg} flex items-center justify-center text-white font-black ${op.symbol.length > 1 ? 'text-xs tracking-tight' : 'text-xl'} shadow-md group-hover:scale-105 transition-transform`}>
                           {op.symbol}
                         </div>
-                        <span className="text-white font-black text-sm tracking-wide">
-                          {op.name}
-                        </span>
+                        <div className="text-center">
+                          <span className="text-white font-black text-sm tracking-wide block">
+                            {op.name}
+                          </span>
+                          {op.subLabel && (
+                            <span className="text-emerald-300/80 text-[10px] font-bold block mt-0.5">
+                              {op.subLabel}
+                            </span>
+                          )}
+                        </div>
                       </button>
                     ))}
                   </div>
@@ -4241,7 +4261,7 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
                 {/* Header */}
                 <div className="flex items-center justify-between border-b border-slate-100 pb-3">
                   <h3 className="text-xs font-black text-indigo-950 flex items-center gap-1.5 uppercase">
-                    <span className="text-red-500 text-sm">🎯</span> {addMoneyOperator.toUpperCase()} অ্যাড মানি পেমেন্ট ডিটেইলস
+                    <span className="text-red-500 text-sm">🎯</span> {activeMobileDisplayName} অ্যাড মানি পেমেন্ট ডিটেইলস
                   </h3>
                   <button 
                     type="button"
@@ -4258,24 +4278,31 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
                   <div className="flex justify-between items-center bg-white p-3 rounded-xl border border-slate-200/80 shadow-2xs">
                     <div>
                       <span className="text-slate-400 block uppercase font-black text-[9px]">মোবাইল ওয়ালেট / সার্ভিস</span>
-                      <span className="font-black text-slate-900 text-sm uppercase">{addMoneyOperator.toUpperCase()}</span>
+                      <span className="font-black text-slate-900 text-sm">{activeMobileDisplayName}</span>
                     </div>
                     <button 
                       type="button"
-                      onClick={() => copyToClipboard(addMoneyOperator.toUpperCase(), 'সার্ভিস নাম')}
+                      onClick={() => copyToClipboard(activeMobileDisplayName, 'সার্ভিস নাম')}
                       className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl text-xs flex items-center gap-1 transition cursor-pointer active:scale-95"
                     >
                       <Copy className="w-3.5 h-3.5 text-slate-600" /> কপি
                     </button>
                   </div>
 
-                  {/* Row 2: Personal Number */}
+                  {/* Row 2: Number */}
                   <div className="flex justify-between items-center bg-white p-3 rounded-xl border border-slate-200/80 shadow-2xs">
                     <div>
-                      <span className="text-slate-400 block uppercase font-black text-[9px]">পার্সোনাল নম্বর</span>
+                      <span className="text-slate-400 block uppercase font-black text-[9px]">
+                        {selectedCustomMobileWallet?.branch || 'পার্সোনাল নম্বর'}
+                      </span>
                       <span className="font-mono text-base font-black text-slate-900 tracking-wider">
                         {formattedDisplayNum(getOperatorNumber(addMoneyOperator))}
                       </span>
+                      {selectedCustomMobileWallet?.holder && (
+                        <span className="text-[10px] font-bold text-slate-500 block mt-0.5">
+                          হোল্ডার: {selectedCustomMobileWallet.holder}
+                        </span>
+                      )}
                     </div>
                     <button 
                       type="button"
@@ -4286,11 +4313,26 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
                     </button>
                   </div>
 
+                  {selectedCustomMobileWallet?.qrCodeUrl && (
+                    <div className="bg-white p-3 rounded-xl border border-slate-200/80 text-center space-y-1.5">
+                      <span className="text-[10px] font-bold text-slate-500 block">QR কোড স্ক্যান করে পেমেন্ট করুন</span>
+                      <img
+                        src={selectedCustomMobileWallet.qrCodeUrl}
+                        alt={selectedCustomMobileWallet.name}
+                        className="max-h-48 mx-auto rounded-lg object-contain border border-slate-100"
+                      />
+                    </div>
+                  )}
+
                   {/* Row 3: Copy All Info */}
                   <button
                     type="button"
                     onClick={() => {
-                      const fullText = "মোবাইল ওয়ালেট: " + addMoneyOperator.toUpperCase() + "\nপার্সোনাল নম্বর: " + cleanNumberForCopy(getOperatorNumber(addMoneyOperator));
+                      const fullText = [
+                        "মোবাইল ওয়ালেট: " + activeMobileDisplayName,
+                        (selectedCustomMobileWallet?.branch || "পার্সোনাল নম্বর") + ": " + cleanNumberForCopy(getOperatorNumber(addMoneyOperator)),
+                        selectedCustomMobileWallet?.holder ? ("হিসাবধারী: " + selectedCustomMobileWallet.holder) : ""
+                      ].filter(Boolean).join("\n");
                       copyToClipboard(fullText, 'ওয়ালেটের সকল তথ্য');
                     }}
                     className="w-full py-2.5 bg-[#22215b] hover:bg-[#1a1947] text-white font-bold rounded-xl text-xs flex items-center justify-center gap-2 shadow-sm transition cursor-pointer active:scale-98"
@@ -4357,7 +4399,7 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
                   </div>
 
                   <div className="space-y-1.5">
-                    <label className="block text-xs font-bold text-slate-700">প্রেরক {addMoneyOperator.toUpperCase()} নম্বর</label>
+                    <label className="block text-xs font-bold text-slate-700">প্রেরক {activeMobileDisplayName} নম্বর</label>
                     <input
                       type="text"
                       required
@@ -4416,7 +4458,7 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
         {/* ===================== TAB 2: BANK DEPOSIT ===================== */}
         {addMoneyChannel === 'bank_deposit' && (
           <div className="space-y-4">
-            {bankStep === 1 ? (
+            {bankStep === 1 || !currentSelectedLocalBank ? (
               <div className="space-y-3.5 text-left animate-fade-in">
                 <p className="text-xs text-white/80 font-bold">
                   বাংলাদেশি ব্যাংক ডিপোজিট করতে নিচের যেকোনো একটি ব্যাংক বেছে নিনঃ
@@ -4493,10 +4535,10 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
                   <div className="flex justify-between items-center py-1.5 border-b border-slate-200/60">
                     <span className="text-slate-500 font-bold">অ্যাকাউন্ট হোল্ডারঃ</span>
                     <div className="flex items-center gap-2">
-                      <span className="font-extrabold text-slate-900">{currentSelectedLocalBank.holder || 'MD SUJON MIA'}</span>
+                      <span className="font-extrabold text-slate-900">{currentSelectedLocalBank.holder || '-'}</span>
                       <button 
                         type="button"
-                        onClick={() => copyToClipboard(currentSelectedLocalBank.holder || 'MD SUJON MIA', 'অ্যাকাউন্ট হোল্ডার')}
+                        onClick={() => copyToClipboard(currentSelectedLocalBank.holder || '', 'অ্যাকাউন্ট হোল্ডার')}
                         className="text-[10.5px] bg-slate-100 hover:bg-slate-200 text-slate-700 px-2 py-0.5 rounded-md font-bold flex items-center gap-0.5 cursor-pointer"
                       >
                         <Copy className="w-3 h-3 text-slate-500" /> কপি
@@ -4566,12 +4608,23 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
                     </div>
                   )}
 
+                  {currentSelectedLocalBank.qrCodeUrl && (
+                    <div className="bg-white p-3 rounded-xl border border-slate-200/80 text-center space-y-1.5 mt-2">
+                      <span className="text-[10px] font-bold text-slate-500 block">অ্যাকাউন্ট QR কোড স্ক্যান করুন</span>
+                      <img
+                        src={currentSelectedLocalBank.qrCodeUrl}
+                        alt={currentSelectedLocalBank.name}
+                        className="max-h-52 mx-auto rounded-lg object-contain border border-slate-100"
+                      />
+                    </div>
+                  )}
+
                   <button
                     type="button"
                     onClick={() => {
                       const details = [
                         "ব্যাংকের নাম: " + currentSelectedLocalBank.name,
-                        "অ্যাকাউন্ট হোল্ডার: " + (currentSelectedLocalBank.holder || 'MD SUJON MIA'),
+                        "অ্যাকাউন্ট হোল্ডার: " + (currentSelectedLocalBank.holder || ''),
                         "হিসাব নম্বর: " + currentSelectedLocalBank.accNum,
                         currentSelectedLocalBank.branch ? ("শাখা: " + currentSelectedLocalBank.branch) : '',
                         currentSelectedLocalBank.routingNum ? ("রাউটিং নম্বর: " + currentSelectedLocalBank.routingNum) : '',
@@ -4679,7 +4732,7 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
         {/* ===================== TAB 3: FOREIGN BANK (বিদেশ থেকে এড মানি) ===================== */}
         {addMoneyChannel === 'foreign_bank' && (
           <div className="space-y-4">
-            {foreignBankStep === 1 ? (
+            {foreignBankStep === 1 || !currentSelectedIntlBank ? (
               <div className="space-y-3.5 text-left animate-fade-in">
                 <p className="text-xs text-white/80 font-bold">
                   বিদেশ থেকে এড মানি করতে নিচের যেকোনো একটি অনুমোদিত ব্যাংক বেছে নিনঃ
@@ -4990,6 +5043,56 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
                       placeholder="ট্রানজেকশন আইডি বা রেফারেন্স লিখুন"
                       className="w-full px-3 py-2 border border-slate-200 focus:border-indigo-500 rounded-xl text-xs font-mono uppercase bg-white shadow-2xs"
                     />
+                  </div>
+
+                  {/* Gallery / QR Code Receipt Screenshot Upload */}
+                  <div className="space-y-1.5 pt-1">
+                    <label className="block text-[11px] font-bold text-slate-700 flex items-center gap-1.5">
+                      <Upload className="w-3.5 h-3.5 text-indigo-600" /> ট্রান্সফার রশিদ বা কিউআর কোড ছবি (গ্যালারি থেকে)
+                    </label>
+                    {!foreignDepositImage ? (
+                      <div>
+                        <input
+                          type="file"
+                          id="foreign-deposit-img-upload"
+                          accept="image/*"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0];
+                            if (file) {
+                              const reader = new FileReader();
+                              reader.onloadend = () => {
+                                if (typeof reader.result === 'string') {
+                                  setForeignDepositImage(reader.result);
+                                }
+                              };
+                              reader.readAsDataURL(file);
+                            }
+                          }}
+                          className="hidden"
+                        />
+                        <label
+                          htmlFor="foreign-deposit-img-upload"
+                          className="flex items-center justify-center gap-2 border-2 border-dashed border-slate-300 hover:border-indigo-500 rounded-xl p-3 bg-slate-50 hover:bg-slate-100/60 text-center cursor-pointer transition text-xs font-bold text-slate-700 shadow-2xs"
+                        >
+                          <Upload className="w-4 h-4 text-slate-500" />
+                          <span>রশিদ বা কিউআর কোডের ছবি আপলোড করুন</span>
+                        </label>
+                      </div>
+                    ) : (
+                      <div className="relative rounded-xl overflow-hidden border border-slate-200 bg-emerald-50/50 p-2 flex items-center justify-between gap-2 shadow-2xs">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <img src={foreignDepositImage} alt="Deposit receipt" className="w-10 h-10 object-cover rounded-lg border border-slate-300 bg-white shrink-0" />
+                          <span className="text-[11px] font-bold text-emerald-900 truncate">রশিদ ছবি সফলভাবে যুক্ত হয়েছে ✓</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setForeignDepositImage('')}
+                          className="px-2 py-1 bg-rose-100 hover:bg-rose-200 text-rose-700 rounded-lg text-[10px] font-bold transition cursor-pointer shrink-0"
+                        >
+                          বাতিল
+                        </button>
+                      </div>
+                    )}
                   </div>
 
                   <div className="space-y-1">

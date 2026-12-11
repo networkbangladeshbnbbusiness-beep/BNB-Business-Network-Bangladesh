@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import UnifiedBackButton from './UnifiedBackButton';
-import { isStandaloneAdminRoute } from '../lib/adminRoute';
+import { isOfficialAdminUser } from '../lib/adminAccessControl';
 import { 
   Lock, 
   HelpCircle, 
@@ -196,9 +196,9 @@ export const SafeDealsEscrowView = React.memo(function SafeDealsEscrowView({
       const list: any[] = [];
       snap.forEach((d) => {
         const data = d.data();
-        // Include if associated with current user, or if inside standalone Admin Panel
+        // Include if associated with current user, or if verified Official Admin Gmail
         if (
-          (isStandaloneAdminRoute() && (liveUser.role === 'admin' || liveUser.role === 'sub_admin')) || 
+          isOfficialAdminUser(liveUser) || 
           data.buyerUid === liveUser.uid || 
           data.sellerUid === liveUser.uid || 
           data.buyerPhone === liveUser.phone || 
@@ -335,7 +335,7 @@ export const SafeDealsEscrowView = React.memo(function SafeDealsEscrowView({
   // Sync support tickets real-time
   useEffect(() => {
     if (!liveUser?.uid) return;
-    const q = (isStandaloneAdminRoute() && (liveUser.role === 'admin' || liveUser.role === 'sub_admin'))
+    const q = isOfficialAdminUser(liveUser)
       ? collection(db, 'escrow_disputes')
       : query(collection(db, 'escrow_disputes'), where('userId', '==', liveUser.uid));
     const unsubscribe = onSnapshot(q, (snap) => {
@@ -791,7 +791,7 @@ export const SafeDealsEscrowView = React.memo(function SafeDealsEscrowView({
 
   // Cancel/Refund Transaction (Available to Seller freely OR Standalone Admin)
   const handleCancelEscrow = (order: any) => {
-    const isAdminActor = isStandaloneAdminRoute() && (liveUser.role === 'admin' || liveUser.role === 'sub_admin');
+    const isAdminActor = isOfficialAdminUser(liveUser);
     if (!isAdminActor && !allowSellerCancel) {
       alert("বর্তমানে বিক্রেতা কর্তৃক সরাসরি লেনদেন বাতিল করা বন্ধ রাখা হয়েছে। অনুগ্রহ করে এডমিন সাপোর্টে যোগাযোগ করুন।");
       return;
@@ -1902,8 +1902,8 @@ export const SafeDealsEscrowView = React.memo(function SafeDealsEscrowView({
                     </div>
                   )}
 
-                  {/* 4. Admin Arbitrator Actions (Strictly inside /admin) */}
-                  {isStandaloneAdminRoute() && (liveUser.role === 'admin' || liveUser.role === 'sub_admin') && (selectedOrder.status === 'Payment Held' || selectedOrder.status === 'Shipped') && (
+                  {/* 4. Admin Arbitrator Actions (Strictly Official Admin Gmail only) */}
+                  {isOfficialAdminUser(liveUser) && (selectedOrder.status === 'Payment Held' || selectedOrder.status === 'Shipped') && (
                     <div className="bg-amber-50 border-2 border-amber-200/50 p-5 rounded-[28px] space-y-4 shadow-sm">
                       <div className="flex items-center gap-2">
                         <div className="w-8 h-8 bg-amber-500 text-white rounded-lg flex items-center justify-center shadow-sm">

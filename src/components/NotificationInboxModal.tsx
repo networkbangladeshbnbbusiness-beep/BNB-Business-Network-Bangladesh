@@ -168,10 +168,24 @@ export const NotificationInboxModal: React.FC<NotificationInboxModalProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedNotif, setSelectedNotif] = useState<UserNotification | null>(null);
 
-  // Filter allowed notifications for Top Bell Inbox (Excludes general transaction receipts)
+  // Strict per-user isolation + exclude general P2P transaction receipts & OTPs (like bKash/Nagad/Rocket)
   const allowedNotifications = useMemo(() => {
-    return userNotifications.filter(n => !isGeneralTransactionNotif(n));
-  }, [userNotifications]);
+    const ownUid = String(_user?.uid || '').trim();
+    const ownDocId = String((_user as any)?.docId || '').trim();
+    return userNotifications.filter((n) => {
+      if (!n || isGeneralTransactionNotif(n)) return false;
+      const targetUid = String(n.userId || '').trim();
+      if (!targetUid) return false;
+      if (targetUid === 'all') {
+        const tType = String((n as any).targetType || '').toLowerCase();
+        if (tType && tType !== 'all') return false;
+        const explicitTarget = String((n as any).targetUserId || '').trim();
+        if (explicitTarget && explicitTarget !== ownUid && explicitTarget !== ownDocId) return false;
+        return true;
+      }
+      return targetUid === ownUid || (Boolean(ownDocId) && targetUid === ownDocId);
+    });
+  }, [userNotifications, _user?.uid]);
 
   // Counts for Bell Notification Inbox
   const counts = useMemo(() => {
@@ -421,8 +435,8 @@ export const NotificationInboxModal: React.FC<NotificationInboxModalProps> = ({
 
                     {/* Content Details */}
                     <div className="flex-1 min-w-0 pr-4">
-                      {/* Top Row: Category tag & Time */}
-                      <div className="flex items-center gap-2 mb-1 flex-wrap">
+                      {/* Top Row: Category tag, Personal/Broadcast Scope Badge & Time */}
+                      <div className="flex items-center gap-1.5 mb-1 flex-wrap">
                         <span className={`text-[10px] font-black px-2 py-0.5 rounded-md border uppercase tracking-wider ${
                           isBonus
                             ? 'bg-emerald-50 text-emerald-900 border-emerald-250'
@@ -431,6 +445,14 @@ export const NotificationInboxModal: React.FC<NotificationInboxModalProps> = ({
                             : 'bg-sky-50 text-sky-900 border-sky-250'
                         }`}>
                           {isBonus ? '🎁 বোনাস' : isDeduction ? '⚠️ কর্তন / ফি' : '📢 নোটিশ'}
+                        </span>
+
+                        <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded-md border ${
+                          notif.userId === 'all' || (notif as any).isBroadcastAll === true
+                            ? 'bg-amber-50 text-amber-800 border-amber-200'
+                            : 'bg-slate-100 text-slate-600 border-slate-200'
+                        }`}>
+                          {notif.userId === 'all' || (notif as any).isBroadcastAll === true ? 'সবার জন্য' : 'ব্যক্তিগত'}
                         </span>
 
                         <span className="text-[10px] text-slate-500 font-mono flex items-center gap-1 ml-auto font-medium">

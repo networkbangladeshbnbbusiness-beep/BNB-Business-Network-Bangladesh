@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { db } from '../../lib/firebase';
 import { SAMITY_MONTHS, SAMITY_YEARS, getUniquePaidMonthsCount, normalizePaidMonthsArray, getEffectiveBalance } from '../../types';
-import { processUserSamitySavingsAutoDeduction, processBulkSamitySavingsAutoDeduction } from '../../lib/samitySavingsEngine';
+import { processUserSamitySavingsAutoDeduction, processBulkSamitySavingsAutoDeduction, calculateSamityFine, getMemberSamitySummary, adminDeductSamityFineWithNotice, adminSetMemberDueFineWithNotice, adminSendSamityFineNotice, MemberSamityOverdueMonth, MemberSamitySummary } from '../../lib/samitySavingsEngine';
 console.log("AdminPanel: DB initialized:", !!db);
 import { 
   collection, 
@@ -22,7 +22,8 @@ import {
   runTransaction
 } from 'firebase/firestore';
 import { User, Transaction, Notice, Offer, BapReport, BapGroup, BapAdminRequest, AppConfig, Product, UserNotification, CompanyFundAccount, AdminBroadcastLog, QardRuleItem, QardConfig, PhoneChangeRequest, SamityPolicyConfig, SamityFineTier } from '../../types';
-import { normalizeMemberId, formatBanglaAmount, normalizePhoneNumber, findUserInFirestoreByPhone, getNextSequentialMemberId, deleteUserCompletelyFromDatabase, convertBengaliToEnglishDigits } from '../../lib/memberUtils';
+import { normalizeMemberId, formatBanglaAmount, normalizePhoneNumber, findUserInFirestoreByPhone, getNextSequentialMemberId, deleteUserCompletelyFromDatabase, convertBengaliToEnglishDigits, getUserCreationTimestampMs } from '../../lib/memberUtils';
+import { isOfficialAdminEmail } from '../../lib/adminAccessControl';
 import { sortTransactionsNewestFirst, getTxTime } from '../../lib/transactionUtils';
 import { saveAppConfig, DEFAULT_QARD_CONFIG } from '../../lib/config';
 import { BNBLogo } from '../BNBLogo';
@@ -42,6 +43,7 @@ import {
   isSamitySwitchOff,
   isSamitySwitchOn
 } from '../../lib/samityCategory';
+import AdminSectionAuditBar from './AdminSectionAuditBar';
 import { 
   ExternalLink,
   ShieldCheck, 
@@ -224,7 +226,7 @@ export interface DispatchReport {
   id: string;
   timestamp: string;
   actionType: 'bonus' | 'fine' | 'notice';
-  targetType: 'all' | 'single';
+  targetType: 'all' | 'samity' | 'general' | 'agent' | 'single' | 'multi';
   targetName: string;
   targetCount: number;
   amount: number;
@@ -326,8 +328,287 @@ export function AdminSamitySection(props: any) {
     copiedAppLockUid,
     handleAdminInstantUnlockUser,
     openUserEditModal,
-    handleDeleteUser
+    handleDeleteUser,
+    sectionAuditEngine,
+    openSectionAuditModal,
+    requestAlert,
+    requestConfirm,
+    requestPrompt,
+    transactions
   } = props;
+
+  const [fineSubTab, setFineSubTab] = useState<'due' | 'paid' | 'all'>('due');
+  const [fineActionUid, setFineActionUid] = useState<string | null>(null);
+  const [fineFeedback, setFineFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  // Real-time helper: compute automatic monthly late fine (15th free, 16th onwards auto fine) & collected fines per member
+  const lateFineNow = new Date();
+  const lateFineCurYear = lateFineNow.getFullYear();
+  const lateFineCurMonthIdx = lateFineNow.getMonth();
+  const lateFineCurDay = lateFineNow.getDate();
+  const lateFineCurMonthObj = SAMITY_MONTHS[lateFineCurMonthIdx] || { id: 'jan', monthNum: 1, name: 'জানুয়ারি', short: 'Jan' };
+  const lateFineCurMonthKey = `${lateFineCurYear}-${lateFineCurMonthObj.id}`;
+  const lateFineCurMonthNumKey = `${lateFineCurYear}-${String(lateFineCurMonthIdx + 1).padStart(2, '0')}`;
+
+  const computeLateFineForMember = (member: any) => {
+    const uid = String(member?.uid || member?.id || '');
+    const memberIdStr = String(member?.memberId || '');
+    const isSamity = isRegisteredSamityInvestor(member);
+    const isSwOff = isSamitySwitchOff(member);
+
+    // 1. Collect all paid fine records (from user.samityPaidFines + approved fine transactions)
+    const paidList: Array<{ id: string; monthKey?: string; monthLabel: string; amount: number; paidAt: string; method: string }> = [];
+    const seenFineIds = new Set<string>();
+    const paidMonthKeys = new Set<string>();
+
+    if (Array.isArray(member?.samityPaidFines)) {
+      member.samityPaidFines.forEach((f: any, idx: number) => {
+        const amt = Math.max(0, Number(f?.amount) || 0);
+        if (amt <= 0) return;
+        const fid = String(f.id || `uf_${idx}`);
+        seenFineIds.add(fid);
+        if (f.monthKey) paidMonthKeys.add(String(f.monthKey).toLowerCase());
+        paidList.push({
+          id: fid,
+          monthKey: f.monthKey,
+          monthLabel: f.monthLabel || f.monthKey || 'মাসিক জরিমানা',
+          amount: amt,
+          paidAt: f.paidAt || '',
+          method: f.method === 'cash' ? 'নগদ আদায়' : f.method === 'wallet' ? 'ওয়ালেট কর্তন' : 'কিস্তির সাথে অটো'
+        });
+      });
+    }
+
+    (transactions || []).forEach((t: any) => {
+      const st = String(t?.status || '').toLowerCase();
+      if (!(st === 'approved' || st === 'success' || st === 'completed' || t?.isApproved === true)) return;
+      const tUid = String(t?.userId || '');
+      const tMid = String(t?.memberId || '');
+      if (!((uid && tUid === uid) || (memberIdStr && tMid === memberIdStr))) return;
+      const tp = String(t?.type || '').toLowerCase();
+      const cat = String(t?.category || '').toLowerCase();
+      const lbl = String(t?.typeLabel || '');
+      const desc = String(t?.description || '');
+      if (tp.includes('qard') || cat.includes('qard')) return;
+      const isFineTx =
+        tp === 'samity_late_fine' ||
+        tp === 'late_fine' ||
+        tp === 'fine' ||
+        tp === 'penalty' ||
+        cat === 'fine' ||
+        (tp === 'fee_payment' && (lbl.includes('জরিমানা') || desc.includes('জরিমানা')));
+      if (!isFineTx) return;
+      const txAmt = Math.max(0, Number(t?.amount) || 0);
+      if (txAmt <= 0) return;
+      // Avoid double counting if already captured in samityPaidFines around same timestamp & amount
+      const txTime = new Date(t.createdAt || 0).getTime();
+      const alreadyInUserFines = paidList.some((pf) => {
+        if (pf.amount !== txAmt) return false;
+        const pfTime = new Date(pf.paidAt || 0).getTime();
+        return Math.abs(pfTime - txTime) < 120000;
+      });
+      if (alreadyInUserFines) return;
+      const fid = String(t.id || t.docId || `tx_${txTime}_${txAmt}`);
+      if (seenFineIds.has(fid)) return;
+      seenFineIds.add(fid);
+      if (desc.includes(lateFineCurMonthObj.name) && desc.includes(String(lateFineCurYear))) {
+        paidMonthKeys.add(lateFineCurMonthKey);
+      }
+      paidList.push({
+        id: fid,
+        monthLabel: lbl || 'বিলম্ব জরিমানা',
+        amount: txAmt,
+        paidAt: String(t.createdAt || ''),
+        method: String(t.paymentMethod || 'ওয়ালেট')
+      });
+    });
+
+    const paidFineTotalFromTx = paidList.reduce((s, r) => s + r.amount, 0);
+
+    // 2. Single source of truth: 15th deadline mandatory; from 16th onwards ৳1 per ৳1,000 per day per overdue installment + manual samityDueFine
+    const summary = getMemberSamitySummary(member, appConfig);
+    const dueFine = summary.totalDueFine;
+    const daysLate = summary.totalOverdueDays;
+    const paidFineTotal = Math.max(paidFineTotalFromTx, summary.totalPaidFine);
+
+    return {
+      summary,
+      dueFine,
+      autoFineAmount: summary.autoFineAmount,
+      frozenFineAmount: summary.frozenFineAmount,
+      frozenFinesDue: summary.frozenFinesDue,
+      manualDueFine: summary.manualDueFine,
+      daysLate,
+      dailyFineRate: summary.dailyFineRate,
+      activeDailyFineRate: summary.activeDailyFineRate,
+      activeOverdueInstallmentTotal: summary.activeOverdueInstallmentTotal,
+      ratePerThousand: summary.ratePerThousand,
+      unpaidMonthsCount: summary.unpaidMonthsCount,
+      unpaidInstallmentTotal: summary.unpaidInstallmentTotal,
+      unpaidMonthNames: summary.unpaidMonthNames,
+      overdueMonthsForFine: summary.overdueMonthsForFine,
+      totalDepositWithInvest: summary.totalDepositWithInvest,
+      regularSavingsOnly: summary.regularSavingsOnly,
+      totalExtraInvest: summary.totalExtraInvest,
+      paidFineTotal,
+      paidList,
+      hasDueFine: dueFine > 0,
+      hasPaidFine: paidFineTotal > 0,
+      isExemptedOrWaived: !summary.fineEnabledForMember
+    };
+  };
+
+  const handleCollectMemberLateFine = async (
+    member: User,
+    dueFineAmt: number,
+    daysLate: number,
+    method: 'wallet' | 'cash',
+    overdueMonths: MemberSamityOverdueMonth[] = []
+  ) => {
+    if (!member?.uid || dueFineAmt <= 0) return;
+    const monthsText = overdueMonths.length > 0
+      ? overdueMonths.map(m => `${m.name} ${m.year}`).join(', ')
+      : `${lateFineCurMonthObj.name} ${lateFineCurYear}`;
+    const confirmTitle = method === 'wallet' ? '⚡ ওয়ালেট থেকে জরিমানা আদায় ও নোটিশ' : '✅ নগদ জরিমানা আদায় ও নোটিশ';
+    const confirmMsg = method === 'wallet'
+      ? `সদস্য ${member.name} (${member.memberId || member.phone})-এর মেইন ওয়ালেট থেকে ${monthsText} বকেয়া বিলম্ব জরিমানা ৳${dueFineAmt.toLocaleString('bn-BD')} (${daysLate} দিন, হাজারে ১ টাকা/দিন) কর্তন করে ইনবক্সে অটো নোটিশ পাঠাতে চান?`
+      : `সদস্য ${member.name} (${member.memberId || member.phone})-এর ${monthsText} বকেয়া বিলম্ব জরিমানা ৳${dueFineAmt.toLocaleString('bn-BD')} নগদ আদায় হিসেবে সংরক্ষণ ও নোটিশ পাঠাতে চান?`;
+
+    const executeCollect = async () => {
+      setFineActionUid(member.uid);
+      setFineFeedback(null);
+      try {
+        const res = await adminDeductSamityFineWithNotice({
+          member,
+          fineAmount: dueFineAmt,
+          method,
+          reason: `প্রতি মাসের ১৫ তারিখের ভিতরে কিস্তি পরিশোধ না করায় (${monthsText}) হাজারে ১ টাকা/দিন হারে বিলম্ব জরিমানা`,
+          overdueMonths,
+          adminName: currentUser?.name || 'এডমিন'
+        });
+        if (!res.success) {
+          throw new Error(res.message);
+        }
+        setFineFeedback({ type: 'ok', text: res.message });
+        setTimeout(() => setFineFeedback(null), 4500);
+      } catch (err: any) {
+        const msg = err?.message || 'জরিমানা আদায় করতে সমস্যা হয়েছে।';
+        setFineFeedback({ type: 'err', text: msg });
+        if (requestAlert) requestAlert('জরিমানা আদায় ত্রুটি', msg);
+      } finally {
+        setFineActionUid(null);
+      }
+    };
+
+    if (requestConfirm) {
+      requestConfirm(confirmTitle, confirmMsg, executeCollect, {
+        confirmLabel: method === 'wallet' ? '🔒 পিন দিয়ে কর্তন ও নোটিশ পাঠান' : '🔒 পিন দিয়ে নগদ আদায় করুন',
+        requirePin: true
+      });
+    } else {
+      await executeCollect();
+    }
+  };
+
+  const handleWaiveMemberLateFine = async (member: User, overdueMonths: MemberSamityOverdueMonth[] = []) => {
+    if (!member?.uid) return;
+    const executeWaive = async () => {
+      setFineActionUid(member.uid);
+      setFineFeedback(null);
+      try {
+        const res = await adminSetMemberDueFineWithNotice({
+          member,
+          dueFineAmount: 0,
+          reason: 'এডমিন কর্তৃক বর্তমান বকেয়া জরিমানা মওকুফ করা হয়েছে',
+          sendNotice: true,
+          waiveAutoFines: true,
+          overdueMonths
+        });
+        if (!res.success) throw new Error(res.message);
+        setFineFeedback({ type: 'ok', text: `🛡️ ${member.name}-এর বকেয়া জরিমানা মওকুফ (৳০) ও ইনবক্সে নোটিশ পাঠানো হয়েছে।` });
+        setTimeout(() => setFineFeedback(null), 4000);
+      } catch (err: any) {
+        setFineFeedback({ type: 'err', text: err?.message || 'মওকুফ করতে সমস্যা হয়েছে।' });
+      } finally {
+        setFineActionUid(null);
+      }
+    };
+
+    if (requestConfirm) {
+      requestConfirm(
+        '🛡️ জরিমানা মওকুফ (৳০)',
+        `সদস্য ${member.name} (${member.memberId || member.phone})-এর বকেয়া বিলম্ব জরিমানা মওকুফ (৳০) করে ইনবক্সে নোটিশ পাঠাতে চান?`,
+        executeWaive,
+        { confirmLabel: '🔒 পিন দিয়ে মওকুফ করুন', requirePin: true }
+      );
+    } else {
+      await executeWaive();
+    }
+  };
+
+  const handleSendMemberLateFineNotice = async (member: User, summary: MemberSamitySummary) => {
+    if (!member?.uid) return;
+    const executeSendNotice = async () => {
+      setFineActionUid(member.uid);
+      setFineFeedback(null);
+      try {
+        const res = await adminSendSamityFineNotice({
+          member,
+          summary,
+          adminName: currentUser?.name || 'এডমিন'
+        });
+        setFineFeedback({ type: res.success ? 'ok' : 'err', text: res.message });
+        setTimeout(() => setFineFeedback(null), 4500);
+      } catch (err: any) {
+        setFineFeedback({ type: 'err', text: err?.message || 'নোটিশ পাঠাতে সমস্যা হয়েছে।' });
+      } finally {
+        setFineActionUid(null);
+      }
+    };
+
+    if (requestConfirm) {
+      requestConfirm(
+        '📩 বিলম্ব জরিমানা সতর্কতা নোটিশ',
+        `আপনি কি সদস্য ${member.name} (${member.memberId || member.phone})-এর ইনবক্সে বকেয়া জরিমানা সংক্রান্ত সতর্কতা নোটিশ পাঠাতে চান?`,
+        executeSendNotice,
+        { confirmLabel: '🔒 পিন দিয়ে নোটিশ পাঠান', requirePin: true }
+      );
+    } else {
+      await executeSendNotice();
+    }
+  };
+
+  const handleToggleGlobalFineSystem = async () => {
+    const currentlyEnabled = appConfig?.autoFineEnabled !== false && appConfig?.lateFineEnabled !== false;
+    const nextEnabled = !currentlyEnabled;
+    setIsSavingConfig(true);
+    try {
+      const finePayload = {
+        lateFineEnabled: nextEnabled,
+        autoFineEnabled: nextEnabled,
+        updatedAt: new Date().toISOString()
+      };
+      await Promise.all([
+        setDoc(doc(db, 'system_settings', 'app_config'), finePayload, { merge: true }),
+        setDoc(doc(db, 'app_config', 'main'), finePayload, { merge: true }).catch(() => null)
+      ]);
+      setLateFineEnabled(nextEnabled);
+      if (typeof props.onChangeConfig === 'function') {
+        props.onChangeConfig({ ...appConfig, ...finePayload });
+      }
+      setFineFeedback({
+        type: 'ok',
+        text: nextEnabled
+          ? '🟢 অটো বিলম্ব জরিমানা সিস্টেম চালু করা হয়েছে (১৫ তারিখের পর হাজারে ৳১/দিন)।'
+          : '⚪ অটো বিলম্ব জরিমানা সিস্টেম সাময়িকভাবে বন্ধ করা হয়েছে।'
+      });
+      setTimeout(() => setFineFeedback(null), 4000);
+    } catch (err: any) {
+      setFineFeedback({ type: 'err', text: err?.message || 'স্ট্যাটাস আপডেট করা যায়নি।' });
+    } finally {
+      setIsSavingConfig(false);
+    }
+  };
 
   const [samityActiveSubTab, setSamityActiveSubTab] = useState<'samity_portal' | 'member_directory' | 'pending_applications'>('member_directory');
   const [forceSamitySubView, setForceSamitySubView] = useState<'main' | 'our_investments' | null>(null);
@@ -344,11 +625,10 @@ export function AdminSamitySection(props: any) {
 
   // 1. Policy & Rules State
   const [samityPolicyText, setSamityPolicyText] = useState<string>(() => 
-    appConfig?.samityPolicyText || appConfig?.samityTermsAndConditions || `১. প্রতি মাসের ১ থেকে ১০ তারিখ পর্যন্ত সদস্যকে নিজের ইচ্ছায় কিস্তি পরিশোধ করার সুযোগ দেওয়া হয়।
-২. ১০ তারিখের মধ্যে কিস্তি পরিশোধ না করা থাকলে এবং মেইন ব্যালেন্সে পর্যাপ্ত টাকা থাকলে ১১ তারিখে স্বয়ংক্রিয়ভাবে ১টি কিস্তি কেটে নেওয়া হয়।
-৩. প্রতি মাসের ১৫ তারিখ হলো কিস্তি পরিশোধের শেষ তারিখ (Due Date)।
-৪. ১৬ তারিখ থেকে প্রতিদিন ১ টাকা জরিমানা শুরু হয় (প্রথম ৩০ দিন প্রতিদিন ১ টাকা, ৩০ দিন অতিক্রান্ত হলে ৪৬তম দিন থেকে প্রতিদিন ১০ টাকা)।
-৫. অনার (৳৪,০০০ + ৩ মাসে ৳১০,০০০), শেয়ার হোল্ডার (৳২,০০০ + ৩ মাসে ৳৫,০০০) এবং ইনভেস্টার (৳১,০০০) ক্যাটাগরি অনুযায়ী কিস্তি কার্যকর থাকবে।`
+    appConfig?.samityPolicyText || appConfig?.samityTermsAndConditions || `১. সমবায় সমিতিতে ৪টি মাসিক ক্যাটাগরি রয়েছে — ওনার: ৳৫,০০০/মাস, শেয়ার হোল্ডার: ৳৩,০০০/মাস, ইনভেস্টার: ৳২,০০০/মাস এবং সাপোর্টার: ৳১,০০০/মাস (বাধ্যতামূলক)।
+২. প্রতি মাসের কিস্তি সেই মাসের ১৫ তারিখের ভিতরে পরিশোধ করতে হবে (যেমন: জানুয়ারির কিস্তি ১৫ জানুয়ারির মধ্যে, ডিসেম্বরের কিস্তি ১৫ ডিসেম্বরের মধ্যে)।
+৩. ১৫ তারিখের ভিতরে কিস্তি পরিশোধ না করলে ১৬ তারিখ থেকে প্রতিদিন হাজারে ১ টাকা করে জরিমানা শুরু হবে (সাপোর্টার ৳১/দিন, ইনভেস্টার ৳২/দিন, শেয়ার হোল্ডার ৳৩/দিন, ওনার ৳৫/দিন) এবং কিস্তি ক্লিয়ার না করা পর্যন্ত প্রতিদিন জরিমানা চলতে থাকবে।
+৪. বাধ্যতামূলক মাসিক কিস্তির পাশাপাশি যেকোনো সদস্য বছরে সর্বোচ্চ ৪ বার নিজের ইচ্ছামতো যেকোনো পরিমাণ টাকা ঐচ্ছিক প্রজেক্ট ইনভেস্টমেন্ট হিসেবে জমা দিতে পারবেন।`
   );
   const [samityRulesTitle, setSamityRulesTitle] = useState<string>(appConfig?.samityRulesTitle || 'BNB সমবায় সমিতি ও ইনভেস্টর কোম্পানি নীতিমালা');
 
@@ -358,7 +638,7 @@ export function AdminSamitySection(props: any) {
   const [lateFineAmount, setLateFineAmount] = useState<number>(Number(appConfig?.lateFineAmount) || 1);
   const [lateFineType, setLateFineType] = useState<'fixed' | 'per_day'>(appConfig?.lateFineType || 'per_day');
   const [lateFineEnabled, setLateFineEnabled] = useState<boolean>(appConfig?.lateFineEnabled !== false);
-  const [lateFineNoticeText, setLateFineNoticeText] = useState<string>(appConfig?.lateFineNoticeText || 'প্রতি মাসের ১৫ তারিখ কিস্তি পরিশোধের শেষ দিন। ১৬ তারিখ থেকে প্রতিদিন ১ টাকা বিলম্ব ফি (জরিমানা) প্রযোজ্য হবে।');
+  const [lateFineNoticeText, setLateFineNoticeText] = useState<string>(appConfig?.lateFineNoticeText || 'প্রতি মাসের ১৫ তারিখের ভিতরে মাসিক কিস্তি পরিশোধ বাধ্যতামূলক। ১৬ তারিখ থেকে প্রতি হাজারে প্রতিদিন ৳১ হারে বিলম্ব জরিমানা প্রযোজ্য হবে।');
 
   // 3. Dividend & Profit Share State
   const [ownerProfitPct, setOwnerProfitPct] = useState<number>(Number(appConfig?.ownerProfitPct) || 40);
@@ -404,17 +684,20 @@ export function AdminSamitySection(props: any) {
   const handleSaveFineSchedule = async () => {
     setIsSavingConfig(true);
     try {
-      const configRef = doc(db, 'system_settings', 'app_config');
       const finePayload = {
         fineStartDay,
         fineDeadlineDay,
         lateFineAmount,
         lateFineType,
         lateFineEnabled,
+        autoFineEnabled: lateFineEnabled,
         lateFineNoticeText,
         updatedAt: new Date().toISOString()
       };
-      await updateDoc(configRef, finePayload).catch(() => setDoc(configRef, finePayload, { merge: true }));
+      await Promise.all([
+        setDoc(doc(db, 'system_settings', 'app_config'), finePayload, { merge: true }),
+        setDoc(doc(db, 'app_config', 'main'), finePayload, { merge: true }).catch(() => null)
+      ]);
 
       if (typeof props.onChangeConfig === 'function') {
         props.onChangeConfig({ ...appConfig, ...finePayload });
@@ -470,30 +753,50 @@ export function AdminSamitySection(props: any) {
       return;
     }
 
-    setIsReviewSubmitting(true);
-    try {
-      const finalMemberId = targetMemberId.trim() || applicant.memberId || ('BNB-' + Math.floor(100000 + Math.random() * 900000));
-      const nowIso = new Date().toISOString();
-      const installmentAmt = targetRole === 'owner'
-        ? 5000
-        : targetRole === 'shareholder'
-          ? 3000
-          : targetRole === 'investor'
-            ? 2000
-            : targetRole === 'supporter'
-              ? 1000
-              : (Number((applicant as any).samityApplicationInstallmentAmount || applicant.monthlySavingsTarget) || 1000);
+    const executeApproval = async () => {
+      setIsReviewSubmitting(true);
+      try {
+        const finalMemberId = targetMemberId.trim() || applicant.memberId || ('BNB-' + Math.floor(100000 + Math.random() * 900000));
+        const nowIso = new Date().toISOString();
+        const installmentAmt = targetRole === 'owner'
+          ? 5000
+          : targetRole === 'shareholder'
+            ? 3000
+            : targetRole === 'investor'
+              ? 2000
+              : targetRole === 'supporter'
+                ? 1000
+                : (Number((applicant as any).samityApplicationInstallmentAmount || applicant.monthlySavingsTarget) || 1000);
 
-      const userRef = doc(db, 'users', targetUid);
-      const userSnap = await getDoc(userRef);
-      const freshUserData = userSnap.exists() ? userSnap.data() : applicant;
-      const alreadyCredited = Boolean(freshUserData.samityFirstInstallmentCredited);
-      const currentSavings = Number(freshUserData.savings || freshUserData.dpsBalance) || 0;
-      const newSavings = alreadyCredited ? currentSavings : currentSavings + installmentAmt;
+        const userRef = doc(db, 'users', targetUid);
+        const userSnap = await getDoc(userRef);
+        const freshUserData = userSnap.exists() ? userSnap.data() : applicant;
+        const alreadyCredited = Boolean(freshUserData.samityFirstInstallmentCredited);
+        const currentSavings = Number(freshUserData.savings || freshUserData.dpsBalance) || 0;
+        const newSavings = alreadyCredited ? currentSavings : currentSavings + installmentAmt;
 
-      if (typeof props.setUsers === 'function') {
-        props.setUsers((prev: User[]) => prev.map(u => (u.uid === targetUid || u.id === targetUid) ? {
-          ...u,
+        if (typeof props.setUsers === 'function') {
+          props.setUsers((prev: User[]) => prev.map(u => (u.uid === targetUid || u.id === targetUid) ? {
+            ...u,
+            approved: true,
+            samityApproved: true,
+            isSamityMember: true,
+            samityStatus: 'approved',
+            samityAppliedAt: null,
+            samityFirstInstallmentCredited: true,
+            status: 'active',
+            memberCategory: targetRole,
+            samityRole: targetRole,
+            monthlySavingsTarget: installmentAmt,
+            memberId: finalMemberId,
+            savings: newSavings,
+            dpsBalance: newSavings
+          } : u));
+        }
+
+        const appRef = doc(db, 'samity_applications', targetUid);
+
+        const updatePayload = {
           approved: true,
           samityApproved: true,
           isSamityMember: true,
@@ -506,84 +809,76 @@ export function AdminSamitySection(props: any) {
           monthlySavingsTarget: installmentAmt,
           memberId: finalMemberId,
           savings: newSavings,
-          dpsBalance: newSavings
-        } : u));
+          dpsBalance: newSavings,
+          updatedAt: nowIso
+        };
+
+        await Promise.all([
+          updateDoc(userRef, updatePayload).catch(() => setDoc(userRef, updatePayload, { merge: true })),
+          deleteDoc(appRef).catch(() => setDoc(appRef, updatePayload, { merge: true }))
+        ]);
+
+        try {
+          const qPendingTx = query(
+            collection(db, 'transactions'),
+            where('userId', '==', targetUid),
+            where('category', '==', 'samity_deposit'),
+            where('status', '==', 'pending')
+          );
+          const snapPendingTx = await getDocs(qPendingTx);
+          await Promise.all(snapPendingTx.docs.map(async (d) => {
+            await updateDoc(doc(db, 'transactions', d.id), {
+              status: 'success',
+              isApproved: true,
+              reviewStatus: 'approved',
+              description: `এডমিন কর্তৃক সদস্যপদ অনুমোদন সম্পন্ন এবং ১ম মাসের সঞ্চয় কিস্তি ৳${installmentAmt.toLocaleString('bn-BD')} টাকা সঞ্চয়ে জমা হয়েছে।`,
+              updatedAt: nowIso
+            });
+          }));
+        } catch (e) {
+          console.warn("Tx update warning on approval:", e);
+        }
+
+        const roleLabels: Record<string, string> = {
+          owner: '👑 অনার (Owner / স্বত্বাধিকারী)',
+          shareholder: '📈 শেয়ার হোল্ডার (Shareholder / শেয়ারমালিক)',
+          investor: '💼 ইনভেস্টার (Investor / বিনিয়োগকারী)',
+          supporter: '🟡 সাপোর্টার (Supporter)',
+          general: '👥 সাধারণ সমবায় সদস্য (General Member)'
+        };
+        const roleText = roleLabels[targetRole] || targetRole;
+
+        const notifId = 'notif_samity_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
+        await setDoc(doc(db, 'user_notifications', notifId), {
+          id: notifId,
+          userId: targetUid,
+          memberId: finalMemberId,
+          title: "🎉 সমবায় সমিতির সদস্যপদ সফলভাবে অনুমোদিত!",
+          body: `অভিনন্দন ${applicant.name || ''}! আপনার ${roleText} সদস্যপদ সফলভাবে অনুমোদিত হয়েছে এবং ১ম মাসের সঞ্চয় কিস্তি ৳${installmentAmt.toLocaleString('bn-BD')} টাকা আপনার সঞ্চয়ে জমা হয়েছে।`,
+          read: false,
+          createdAt: nowIso,
+          type: 'samity_approved'
+        }).catch(() => {});
+
+        alert(`✅ সদস্যপদ সফলভাবে অনুমোদন করা হয়েছে! (১ম মাসের কিস্তি ৳${installmentAmt.toLocaleString('bn-BD')} টাকা সঞ্চয়ে যুক্ত হয়েছে)`);
+        setSelectedAppForReview(null);
+      } catch (err: any) {
+        console.error("Error confirming samity approval:", err);
+        alert("অনুমোদন করতে সমস্যা হয়েছে: " + (err.message || err));
+      } finally {
+        setIsReviewSubmitting(false);
       }
+    };
 
-      const appRef = doc(db, 'samity_applications', targetUid);
-
-      const updatePayload = {
-        approved: true,
-        samityApproved: true,
-        isSamityMember: true,
-        samityStatus: 'approved',
-        samityAppliedAt: null,
-        samityFirstInstallmentCredited: true,
-        status: 'active',
-        memberCategory: targetRole,
-        samityRole: targetRole,
-        monthlySavingsTarget: installmentAmt,
-        memberId: finalMemberId,
-        savings: newSavings,
-        dpsBalance: newSavings,
-        updatedAt: nowIso
-      };
-
-      await Promise.all([
-        updateDoc(userRef, updatePayload).catch(() => setDoc(userRef, updatePayload, { merge: true })),
-        deleteDoc(appRef).catch(() => setDoc(appRef, updatePayload, { merge: true }))
-      ]);
-
-      // Update pending samity_deposit transaction if exists
-      try {
-        const qPendingTx = query(
-          collection(db, 'transactions'),
-          where('userId', '==', targetUid),
-          where('category', '==', 'samity_deposit'),
-          where('status', '==', 'pending')
-        );
-        const snapPendingTx = await getDocs(qPendingTx);
-        await Promise.all(snapPendingTx.docs.map(async (d) => {
-          await updateDoc(doc(db, 'transactions', d.id), {
-            status: 'success',
-            isApproved: true,
-            reviewStatus: 'approved',
-            description: `এডমিন কর্তৃক সদস্যপদ অনুমোদন সম্পন্ন এবং ১ম মাসের সঞ্চয় কিস্তি ৳${installmentAmt.toLocaleString('bn-BD')} টাকা সঞ্চয়ে জমা হয়েছে।`,
-            updatedAt: nowIso
-          });
-        }));
-      } catch (e) {
-        console.warn("Tx update warning on approval:", e);
-      }
-
-      const roleLabels: Record<string, string> = {
-        owner: '👑 অনার (Owner / স্বত্বাধিকারী)',
-        shareholder: '📈 শেয়ার হোল্ডার (Shareholder / শেয়ারমালিক)',
-        investor: '💼 ইনভেস্টার (Investor / বিনিয়োগকারী)',
-        supporter: '🟡 সাপোর্টার (Supporter)',
-        general: '👥 সাধারণ সমবায় সদস্য (General Member)'
-      };
-      const roleText = roleLabels[targetRole] || targetRole;
-
-      const notifId = 'notif_samity_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
-      await setDoc(doc(db, 'user_notifications', notifId), {
-        id: notifId,
-        userId: targetUid,
-        memberId: finalMemberId,
-        title: "🎉 সমবায় সমিতির সদস্যপদ সফলভাবে অনুমোদিত!",
-        body: `অভিনন্দন ${applicant.name || ''}! আপনার ${roleText} সদস্যপদ সফলভাবে অনুমোদিত হয়েছে এবং ১ম মাসের সঞ্চয় কিস্তি ৳${installmentAmt.toLocaleString('bn-BD')} টাকা আপনার সঞ্চয়ে জমা হয়েছে।`,
-        read: false,
-        createdAt: nowIso,
-        type: 'samity_approved'
-      }).catch(() => {});
-
-      alert(`✅ সদস্যপদ সফলভাবে অনুমোদন করা হয়েছে! (১ম মাসের কিস্তি ৳${installmentAmt.toLocaleString('bn-BD')} টাকা সঞ্চয়ে যুক্ত হয়েছে)`);
-      setSelectedAppForReview(null);
-    } catch (err: any) {
-      console.error("Error confirming samity approval:", err);
-      alert("অনুমোদন করতে সমস্যা হয়েছে: " + (err.message || err));
-    } finally {
-      setIsReviewSubmitting(false);
+    if (requestConfirm) {
+      requestConfirm(
+        '✅ সমবায় সদস্যপদ অনুমোদন',
+        `আপনি কি "${applicant.name || applicant.phone || 'আবেদনকারী'}"-কে সমবায় সদস্য (${targetRole}) হিসেবে অনুমোদন করে মেম্বার আইডি ও সঞ্চয় সক্রিয় করতে চান?`,
+        executeApproval,
+        { confirmLabel: '🔒 পিন দিয়ে অনুমোদন করুন', requirePin: true }
+      );
+    } else {
+      await executeApproval();
     }
   };
 
@@ -591,98 +886,120 @@ export function AdminSamitySection(props: any) {
     const targetUid = applicant.uid || applicant.id;
     if (!targetUid) return;
 
-    let reason = customReason !== undefined ? customReason : '';
-    if (!reason || !reason.trim()) {
-      reason = window.prompt("আবেদন বাতিলের কারণ লিখুন (সদস্যকে নোটিফিকেশন পাঠানো হবে):", "প্রদত্ত এনআইডি বা তথ্যে গরমিল রয়েছে। অনুগ্রহ করে সঠিক তথ্য প্রদান করুন।") || '';
-    }
-    const finalReason = reason.trim() || "প্রদত্ত এনআইডি বা তথ্যে অসংগতি থাকায় আবেদনটি বাতিল করা হয়েছে।";
+    const executeReject = async (enteredReason: string) => {
+      const finalReason = (enteredReason || '').trim() || "প্রদত্ত এনআইডি বা তথ্যে অসংগতি থাকায় আবেদনটি বাতিল করা হয়েছে।";
+      setIsReviewSubmitting(true);
+      try {
+        const nowIso = new Date().toISOString();
+        const installmentAmt = Number((applicant as any).samityApplicationInstallmentAmount || applicant.monthlySavingsTarget) || (applicant.memberCategory === 'owner' ? 5000 : applicant.memberCategory === 'shareholder' ? 3000 : applicant.memberCategory === 'investor' ? 2000 : 1000);
 
-    setIsReviewSubmitting(true);
-    try {
-      const nowIso = new Date().toISOString();
-      const installmentAmt = Number((applicant as any).samityApplicationInstallmentAmount || applicant.monthlySavingsTarget) || (applicant.memberCategory === 'owner' ? 5000 : applicant.memberCategory === 'shareholder' ? 3000 : applicant.memberCategory === 'investor' ? 2000 : 1000);
+        const userRef = doc(db, 'users', targetUid);
+        const userSnap = await getDoc(userRef);
+        const freshUserData = userSnap.exists() ? userSnap.data() : applicant;
+        const alreadyCredited = Boolean(freshUserData.samityFirstInstallmentCredited);
+        const heldInstallment = Number(freshUserData.samityApplicationInstallmentAmount) || 0;
+        const refundAmt = !alreadyCredited && heldInstallment > 0 ? heldInstallment : 0;
+        const currentMainBal = Number(freshUserData.balance !== undefined ? freshUserData.balance : freshUserData.mainBalance) || 0;
+        const refundedMainBal = currentMainBal + refundAmt;
 
-      const userRef = doc(db, 'users', targetUid);
-      const userSnap = await getDoc(userRef);
-      const freshUserData = userSnap.exists() ? userSnap.data() : applicant;
-      const alreadyCredited = Boolean(freshUserData.samityFirstInstallmentCredited);
-      const heldInstallment = Number(freshUserData.samityApplicationInstallmentAmount) || 0;
-      const refundAmt = !alreadyCredited && heldInstallment > 0 ? heldInstallment : 0;
-      const currentMainBal = Number(freshUserData.balance !== undefined ? freshUserData.balance : freshUserData.mainBalance) || 0;
-      const refundedMainBal = currentMainBal + refundAmt;
+        if (typeof props.setUsers === 'function') {
+          props.setUsers((prev: User[]) => prev.map(u => (u.uid === targetUid || u.id === targetUid) ? {
+            ...u,
+            samityStatus: 'rejected',
+            samityApproved: false,
+            samityAppliedAt: null,
+            samityApplicationInstallmentAmount: 0,
+            samityRejectionReason: finalReason,
+            balance: refundedMainBal,
+            mainBalance: refundedMainBal
+          } : u));
+        }
 
-      if (typeof props.setUsers === 'function') {
-        props.setUsers((prev: User[]) => prev.map(u => (u.uid === targetUid || u.id === targetUid) ? {
-          ...u,
+        const appRef = doc(db, 'samity_applications', targetUid);
+
+        const updatePayload = {
           samityStatus: 'rejected',
           samityApproved: false,
           samityAppliedAt: null,
           samityApplicationInstallmentAmount: 0,
+          status: 'rejected',
           samityRejectionReason: finalReason,
           balance: refundedMainBal,
-          mainBalance: refundedMainBal
-        } : u));
+          mainBalance: refundedMainBal,
+          updatedAt: nowIso
+        };
+
+        await Promise.all([
+          updateDoc(userRef, updatePayload).catch(() => setDoc(userRef, updatePayload, { merge: true })),
+          deleteDoc(appRef).catch(() => setDoc(appRef, updatePayload, { merge: true }))
+        ]);
+
+        try {
+          const qPendingTx = query(
+            collection(db, 'transactions'),
+            where('userId', '==', targetUid),
+            where('category', '==', 'samity_deposit'),
+            where('status', '==', 'pending')
+          );
+          const snapPendingTx = await getDocs(qPendingTx);
+          await Promise.all(snapPendingTx.docs.map(async (d) => {
+            await updateDoc(doc(db, 'transactions', d.id), {
+              status: 'rejected',
+              isApproved: false,
+              reviewStatus: 'rejected',
+              rejectReason: finalReason,
+              description: `সদস্যপদ আবেদন বাতিল হওয়ায় ১ম মাসের জমা ৳${installmentAmt.toLocaleString('bn-BD')} টাকা মেইন ওয়ালেটে রিফান্ড করা হয়েছে। কারণ: ${finalReason}`,
+              updatedAt: nowIso
+            });
+          }));
+        } catch (e) {
+          console.warn("Tx update warning on rejection:", e);
+        }
+
+        const notifId = 'notif_samity_rej_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
+        await setDoc(doc(db, 'user_notifications', notifId), {
+          id: notifId,
+          userId: targetUid,
+          title: "❌ সমবায় সদস্যপদ আবেদন বাতিল ও টাকা রিফান্ড",
+          body: `দুঃখিত, আপনার সমবায় সদস্যপদ আবেদনটি বাতিল করা হয়েছে। কারণ: ${finalReason}। আবেদনের জন্য কেটে নেওয়া ১ম মাসের কিস্তির ৳${installmentAmt.toLocaleString('bn-BD')} টাকা আপনার মেইন ওয়ালেটে রিফান্ড করা হয়েছে।`,
+          read: false,
+          createdAt: nowIso,
+          type: 'samity_rejected'
+        }).catch(() => {});
+
+        alert(`❌ আবেদন বাতিল সম্পন্ন হয়েছে এবং সদস্যের মেইন ওয়ালেটে ৳${installmentAmt.toLocaleString('bn-BD')} টাকা রিফান্ড করা হয়েছে।`);
+        setSelectedAppForReview(null);
+      } catch (err: any) {
+        alert("বাতিল করতে সমস্যা হয়েছে: " + (err.message || err));
+      } finally {
+        setIsReviewSubmitting(false);
       }
+    };
 
-      const appRef = doc(db, 'samity_applications', targetUid);
-
-      const updatePayload = {
-        samityStatus: 'rejected',
-        samityApproved: false,
-        samityAppliedAt: null,
-        samityApplicationInstallmentAmount: 0,
-        status: 'rejected',
-        samityRejectionReason: finalReason,
-        balance: refundedMainBal,
-        mainBalance: refundedMainBal,
-        updatedAt: nowIso
-      };
-
-      await Promise.all([
-        updateDoc(userRef, updatePayload).catch(() => setDoc(userRef, updatePayload, { merge: true })),
-        deleteDoc(appRef).catch(() => setDoc(appRef, updatePayload, { merge: true }))
-      ]);
-
-      // Refund transaction
-      try {
-        const qPendingTx = query(
-          collection(db, 'transactions'),
-          where('userId', '==', targetUid),
-          where('category', '==', 'samity_deposit'),
-          where('status', '==', 'pending')
+    const providedReason = customReason !== undefined ? customReason.trim() : '';
+    if (providedReason) {
+      if (requestConfirm) {
+        requestConfirm(
+          '❌ সমবায় আবেদন বাতিল',
+          `আপনি কি "${applicant.name || applicant.phone || 'আবেদনকারী'}"-এর আবেদন বাতিল করে কিস্তির টাকা রিফান্ড ও নোটিশ পাঠাতে চান?\n\nকারণ: ${providedReason}`,
+          () => executeReject(providedReason),
+          { isDanger: true, confirmLabel: '🔒 পিন দিয়ে বাতিল করুন', requirePin: true }
         );
-        const snapPendingTx = await getDocs(qPendingTx);
-        await Promise.all(snapPendingTx.docs.map(async (d) => {
-          await updateDoc(doc(db, 'transactions', d.id), {
-            status: 'rejected',
-            isApproved: false,
-            reviewStatus: 'rejected',
-            rejectReason: finalReason,
-            description: `সদস্যপদ আবেদন বাতিল হওয়ায় ১ম মাসের জমা ৳${installmentAmt.toLocaleString('bn-BD')} টাকা মেইন ওয়ালেটে রিফান্ড করা হয়েছে। কারণ: ${finalReason}`,
-            updatedAt: nowIso
-          });
-        }));
-      } catch (e) {
-        console.warn("Tx update warning on rejection:", e);
+      } else {
+        await executeReject(providedReason);
       }
-
-      const notifId = 'notif_samity_rej_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
-      await setDoc(doc(db, 'user_notifications', notifId), {
-        id: notifId,
-        userId: targetUid,
-        title: "❌ সমবায় সদস্যপদ আবেদন বাতিল ও টাকা রিফান্ড",
-        body: `দুঃখিত, আপনার সমবায় সদস্যপদ আবেদনটি বাতিল করা হয়েছে। কারণ: ${finalReason}। আবেদনের জন্য কেটে নেওয়া ১ম মাসের কিস্তির ৳${installmentAmt.toLocaleString('bn-BD')} টাকা আপনার মেইন ওয়ালেটে রিফান্ড করা হয়েছে।`,
-        read: false,
-        createdAt: nowIso,
-        type: 'samity_rejected'
-      }).catch(() => {});
-
-      alert(`❌ আবেদন বাতিল সম্পন্ন হয়েছে এবং সদস্যের মেইন ওয়ালেটে ৳${installmentAmt.toLocaleString('bn-BD')} টাকা রিফান্ড করা হয়েছে।`);
-      setSelectedAppForReview(null);
-    } catch (err: any) {
-      alert("বাতিল করতে সমস্যা হয়েছে: " + (err.message || err));
-    } finally {
-      setIsReviewSubmitting(false);
+    } else if (requestPrompt) {
+      requestPrompt(
+        '❌ সমবায় আবেদন বাতিল',
+        'আবেদন বাতিলের কারণ লিখুন (সদস্যকে নোটিফিকেশন পাঠানো হবে):',
+        'প্রদত্ত এনআইডি বা তথ্যে গরমিল রয়েছে। অনুগ্রহ করে সঠিক তথ্য প্রদান করুন।',
+        (val) => {
+          void executeReject(val);
+        },
+        { isDanger: true, confirmLabel: '🔒 পিন দিয়ে বাতিল করুন', requirePin: true }
+      );
+    } else {
+      await executeReject('');
     }
   };
 
@@ -696,257 +1013,297 @@ export function AdminSamitySection(props: any) {
 
   const handleApproveSamityRefund = async (memberUser: any) => {
     const refundAmt = Number(memberUser.savings !== undefined ? memberUser.savings : (memberUser as any).dpsBalance) || 0;
-    if (!window.confirm(`${memberUser.name || 'সদস্য'} (আইডি: ${memberUser.memberId || 'N/A'}) এর জমানো মোট ৳${refundAmt.toLocaleString('bn-BD')} টাকা মেইন ওয়ালেটে রিফান্ড অনুমোদন করতে চান?`)) {
-      return;
-
-
-    }
-    setProcessingRefundUid(memberUser.uid);
-    try {
-      const userRef = doc(db, 'users', memberUser.uid);
-      const userSnap = await getDoc(userRef);
-      if (!userSnap.exists()) {
-        alert("ব্যবহারকারী ডাটাবেজে পাওয়া যায়নি!");
-        return;
-      }
-      const freshData = userSnap.data();
-      const currentBal = Number(freshData.balance !== undefined ? freshData.balance : freshData.mainBalance) || 0;
-      const newBal = currentBal + refundAmt;
-      const nowIso = new Date().toISOString();
-
-      await updateDoc(userRef, {
-        balance: newBal,
-        mainBalance: newBal,
-        savings: 0,
-        dpsBalance: 0,
-        samityAutoSavingsActive: false,
-        samitySwitchStatus: 'OFF',
-        samityDeactivateStatus: 'released',
-        samityReleasedDate: nowIso,
-        updatedAt: serverTimestamp()
-      });
-
-      // Create transaction log
-      const txDocRef = doc(collection(db, 'transactions'));
-      await setDoc(txDocRef, {
-        id: txDocRef.id,
-        userId: memberUser.uid,
-        userName: memberUser.name || '',
-        userPhone: memberUser.phone || '',
-        memberId: memberUser.memberId || '',
-        type: 'withdraw',
-        typeLabel: 'সমবায় সঞ্চয় উত্তোলন ও রিফান্ড অনুমোদন',
-        category: 'samity_withdraw',
-        amount: refundAmt,
-        status: 'success',
-        isApproved: true,
-        paymentMethod: 'মেইন ওয়ালেট রিফান্ড',
-        description: `এডমিন কর্তৃক সমবায় সঞ্চয় বন্ধের আবেদন অনুমোদন ও মেইন ওয়ালেটে ৳${refundAmt.toLocaleString('bn-BD')} টাকা রিফান্ড প্রদান সম্পন্ন।`,
-        createdAt: nowIso,
-        date: new Date().toLocaleDateString('en-GB'),
-        time: new Date().toLocaleTimeString(),
-        receiptNo: `REC-SAMITY-APP-${Date.now()}`
-      });
-
-      // Update any pending transactions for this user
+    const executeRefund = async () => {
+      setProcessingRefundUid(memberUser.uid);
       try {
-        const qPending = query(
-          collection(db, 'transactions'),
-          where('userId', '==', memberUser.uid),
-          where('status', '==', 'pending')
-        );
-        const snapPending = await getDocs(qPending);
-        await Promise.all(snapPending.docs.map(async (d) => {
-          const dData = d.data();
-          if (dData.category === 'samity_withdraw' || dData.type === 'withdraw' || (dData as any).isSavingsWithdraw || (dData.typeLabel || '').includes('সমবায়') || (dData.typeLabel || '').includes('সঞ্চয়')) {
-            await updateDoc(doc(db, 'transactions', d.id), {
-              status: 'success',
-              isApproved: true,
-              reviewStatus: 'approved',
-              approvedAt: nowIso,
-              updatedAt: nowIso
-            });
-          }
-        }));
-      } catch (e) {}
+        const userRef = doc(db, 'users', memberUser.uid);
+        const userSnap = await getDoc(userRef);
+        if (!userSnap.exists()) {
+          alert("ব্যবহারকারী ডাটাবেজে পাওয়া যায়নি!");
+          return;
+        }
+        const freshData = userSnap.data();
+        const currentBal = Number(freshData.balance !== undefined ? freshData.balance : freshData.mainBalance) || 0;
+        const newBal = currentBal + refundAmt;
+        const nowIso = new Date().toISOString();
 
-      // Dispatch User Notification
-      await addDoc(collection(db, 'user_notifications'), {
-        userId: memberUser.uid,
-        memberId: memberUser.memberId || '',
-        title: '🎉 সঞ্চয় উত্তোলন ও রিফান্ড অনুমোদন সম্পন্ন',
-        message: `আপনার সঞ্চয় বন্ধ ও ৳${refundAmt.toLocaleString('bn-BD')} টাকা উত্তোলনের আবেদন এডমিন কর্তৃক সফলভাবে অনুমোদন করা হয়েছে এবং টাকা আপনার মেইন ব্যালেন্সে যুক্ত হয়েছে।`,
-        body: `আপনার সঞ্চয় বন্ধ ও ৳${refundAmt.toLocaleString('bn-BD')} টাকা উত্তোলনের আবেদন এডমিন কর্তৃক সফলভাবে অনুমোদন করা হয়েছে এবং টাকা আপনার মেইন ব্যালেন্সে যুক্ত হয়েছে।`,
-        isPersonal: true,
-        read: false,
-        type: 'samity',
-        category: 'transaction',
-        date: new Date().toLocaleDateString('en-GB'),
-        time: new Date().toLocaleTimeString(),
-        createdAt: serverTimestamp()
-      });
+        await updateDoc(userRef, {
+          balance: newBal,
+          mainBalance: newBal,
+          savings: 0,
+          dpsBalance: 0,
+          samityAutoSavingsActive: false,
+          samitySwitchStatus: 'OFF',
+          samityDeactivateStatus: 'released',
+          samityReleasedDate: nowIso,
+          updatedAt: serverTimestamp()
+        });
 
-      alert(`✅ সফল! ${memberUser.name || 'সদস্য'} এর ৳${refundAmt.toLocaleString('bn-BD')} টাকা মেইন ওয়ালেটে রিফান্ড অনুমোদন সম্পন্ন হয়েছে।`);
-    } catch (err: any) {
-      console.error("Refund approval error:", err);
-      alert("অনুমোদনে সমস্যা হয়েছে: " + (err.message || err));
-    } finally {
-      setProcessingRefundUid(null);
+        const txDocRef = doc(collection(db, 'transactions'));
+        await setDoc(txDocRef, {
+          id: txDocRef.id,
+          userId: memberUser.uid,
+          userName: memberUser.name || '',
+          userPhone: memberUser.phone || '',
+          memberId: memberUser.memberId || '',
+          type: 'withdraw',
+          typeLabel: 'সমবায় সঞ্চয় উত্তোলন ও রিফান্ড অনুমোদন',
+          category: 'samity_withdraw',
+          amount: refundAmt,
+          status: 'success',
+          isApproved: true,
+          paymentMethod: 'মেইন ওয়ালেট রিফান্ড',
+          description: `এডমিন কর্তৃক সমবায় সঞ্চয় বন্ধের আবেদন অনুমোদন ও মেইন ওয়ালেটে ৳${refundAmt.toLocaleString('bn-BD')} টাকা রিফান্ড প্রদান সম্পন্ন।`,
+          createdAt: nowIso,
+          date: new Date().toLocaleDateString('en-GB'),
+          time: new Date().toLocaleTimeString(),
+          receiptNo: `REC-SAMITY-APP-${Date.now()}`
+        });
+
+        try {
+          const qPending = query(
+            collection(db, 'transactions'),
+            where('userId', '==', memberUser.uid),
+            where('status', '==', 'pending')
+          );
+          const snapPending = await getDocs(qPending);
+          await Promise.all(snapPending.docs.map(async (d) => {
+            const dData = d.data();
+            if (dData.category === 'samity_withdraw' || dData.type === 'withdraw' || (dData as any).isSavingsWithdraw || (dData.typeLabel || '').includes('সমবায়') || (dData.typeLabel || '').includes('সঞ্চয়')) {
+              await updateDoc(doc(db, 'transactions', d.id), {
+                status: 'success',
+                isApproved: true,
+                reviewStatus: 'approved',
+                approvedAt: nowIso,
+                updatedAt: nowIso
+              });
+            }
+          }));
+        } catch (e) {}
+
+        await addDoc(collection(db, 'user_notifications'), {
+          userId: memberUser.uid,
+          memberId: memberUser.memberId || '',
+          title: '🎉 সঞ্চয় উত্তোলন ও রিফান্ড অনুমোদন সম্পন্ন',
+          message: `আপনার সঞ্চয় বন্ধ ও ৳${refundAmt.toLocaleString('bn-BD')} টাকা উত্তোলনের আবেদন এডমিন কর্তৃক সফলভাবে অনুমোদন করা হয়েছে এবং টাকা আপনার মেইন ব্যালেন্সে যুক্ত হয়েছে।`,
+          body: `আপনার সঞ্চয় বন্ধ ও ৳${refundAmt.toLocaleString('bn-BD')} টাকা উত্তোলনের আবেদন এডমিন কর্তৃক সফলভাবে অনুমোদন করা হয়েছে এবং টাকা আপনার মেইন ব্যালেন্সে যুক্ত হয়েছে।`,
+          isPersonal: true,
+          read: false,
+          type: 'samity',
+          category: 'transaction',
+          date: new Date().toLocaleDateString('en-GB'),
+          time: new Date().toLocaleTimeString(),
+          createdAt: serverTimestamp()
+        });
+
+        alert(`✅ সফল! ${memberUser.name || 'সদস্য'} এর ৳${refundAmt.toLocaleString('bn-BD')} টাকা মেইন ওয়ালেটে রিফান্ড অনুমোদন সম্পন্ন হয়েছে।`);
+      } catch (err: any) {
+        console.error("Refund approval error:", err);
+        alert("অনুমোদনে সমস্যা হয়েছে: " + (err.message || err));
+      } finally {
+        setProcessingRefundUid(null);
+      }
+    };
+
+    if (requestConfirm) {
+      requestConfirm(
+        '💰 সমবায় সঞ্চয় রিফান্ড অনুমোদন',
+        `${memberUser.name || 'সদস্য'} (আইডি: ${memberUser.memberId || 'N/A'}) এর জমানো মোট ৳${refundAmt.toLocaleString('bn-BD')} টাকা মেইন ওয়ালেটে রিফান্ড অনুমোদন করতে চান?`,
+        executeRefund,
+        { confirmLabel: '🔒 পিন দিয়ে রিফান্ড করুন', requirePin: true }
+      );
+    } else {
+      await executeRefund();
     }
   };
 
   const handleApproveSamityCashPayout = async (memberUser: any) => {
     const payoutAmt = Number(memberUser.savings !== undefined ? memberUser.savings : (memberUser as any).dpsBalance) || 0;
-    if (!window.confirm(`${memberUser.name || 'সদস্য'} কে কি সরাসরি ক্যাশ/হাতে ৳${payoutAmt.toLocaleString('bn-BD')} টাকা প্রদান করে একাউন্ট সেটেল করতে চান?`)) {
-      return;
-    }
-    setProcessingRefundUid(memberUser.uid);
-    try {
-      const userRef = doc(db, 'users', memberUser.uid);
-      const nowIso = new Date().toISOString();
+    const executeCashPayout = async () => {
+      setProcessingRefundUid(memberUser.uid);
+      try {
+        const userRef = doc(db, 'users', memberUser.uid);
+        const nowIso = new Date().toISOString();
 
-      await updateDoc(userRef, {
-        savings: 0,
-        dpsBalance: 0,
-        samityAutoSavingsActive: false,
-        samitySwitchStatus: 'OFF',
-        samityDeactivateStatus: 'released',
-        samityReleasedDate: nowIso,
-        updatedAt: serverTimestamp()
-      });
+        await updateDoc(userRef, {
+          savings: 0,
+          dpsBalance: 0,
+          samityAutoSavingsActive: false,
+          samitySwitchStatus: 'OFF',
+          samityDeactivateStatus: 'released',
+          samityReleasedDate: nowIso,
+          updatedAt: serverTimestamp()
+        });
 
-      const txDocRef = doc(collection(db, 'transactions'));
-      await setDoc(txDocRef, {
-        id: txDocRef.id,
-        userId: memberUser.uid,
-        userName: memberUser.name || '',
-        userPhone: memberUser.phone || '',
-        memberId: memberUser.memberId || '',
-        type: 'withdraw',
-        typeLabel: 'সমবায় সঞ্চয় ক্যাশ প্রদান ও সেটেল',
-        category: 'samity_withdraw',
-        amount: payoutAmt,
-        status: 'success',
-        isApproved: true,
-        paymentMethod: 'ক্যাশ / হাতে প্রদান',
-        description: `এডমিন কর্তৃক সমবায় সঞ্চয় আমানত ৳${payoutAmt.toLocaleString('bn-BD')} টাকা সরাসরি ক্যাশ/হাতে প্রদান করে একাউন্ট ক্লোজ করা হয়েছে।`,
-        createdAt: nowIso,
-        date: new Date().toLocaleDateString('en-GB'),
-        time: new Date().toLocaleTimeString(),
-        receiptNo: `REC-SAMITY-CASH-${Date.now()}`
-      });
+        const txDocRef = doc(collection(db, 'transactions'));
+        await setDoc(txDocRef, {
+          id: txDocRef.id,
+          userId: memberUser.uid,
+          userName: memberUser.name || '',
+          userPhone: memberUser.phone || '',
+          memberId: memberUser.memberId || '',
+          type: 'withdraw',
+          typeLabel: 'সমবায় সঞ্চয় ক্যাশ প্রদান ও সেটেল',
+          category: 'samity_withdraw',
+          amount: payoutAmt,
+          status: 'success',
+          isApproved: true,
+          paymentMethod: 'ক্যাশ / হাতে প্রদান',
+          description: `এডমিন কর্তৃক সমবায় সঞ্চয় আমানত ৳${payoutAmt.toLocaleString('bn-BD')} টাকা সরাসরি ক্যাশ/হাতে প্রদান করে একাউন্ট ক্লোজ করা হয়েছে।`,
+          createdAt: nowIso,
+          date: new Date().toLocaleDateString('en-GB'),
+          time: new Date().toLocaleTimeString(),
+          receiptNo: `REC-SAMITY-CASH-${Date.now()}`
+        });
 
-      await addDoc(collection(db, 'user_notifications'), {
-        userId: memberUser.uid,
-        memberId: memberUser.memberId || '',
-        title: '💵 সঞ্চয় আমানত ক্যাশ প্রদান সম্পন্ন',
-        message: `আপনার সমবায় সমিতির সঞ্চয় আমানত মোট ৳${payoutAmt.toLocaleString('bn-BD')} টাকা সরাসরি ক্যাশে প্রদান করে একাউন্ট সেটেল করা হয়েছে।`,
-        body: `আপনার সমবায় সমিতির সঞ্চয় আমানত মোট ৳${payoutAmt.toLocaleString('bn-BD')} টাকা সরাসরি ক্যাশে প্রদান করে একাউন্ট সেটেল করা হয়েছে।`,
-        isPersonal: true,
-        read: false,
-        type: 'samity',
-        date: new Date().toLocaleDateString('en-GB'),
-        time: new Date().toLocaleTimeString(),
-        createdAt: serverTimestamp()
-      });
+        await addDoc(collection(db, 'user_notifications'), {
+          userId: memberUser.uid,
+          memberId: memberUser.memberId || '',
+          title: '💵 সঞ্চয় আমানত ক্যাশ প্রদান সম্পন্ন',
+          message: `আপনার সমবায় সমিতির সঞ্চয় আমানত মোট ৳${payoutAmt.toLocaleString('bn-BD')} টাকা সরাসরি ক্যাশে প্রদান করে একাউন্ট সেটেল করা হয়েছে।`,
+          body: `আপনার সমবায় সমিতির সঞ্চয় আমানত মোট ৳${payoutAmt.toLocaleString('bn-BD')} টাকা সরাসরি ক্যাশে প্রদান করে একাউন্ট সেটেল করা হয়েছে।`,
+          isPersonal: true,
+          read: false,
+          type: 'samity',
+          date: new Date().toLocaleDateString('en-GB'),
+          time: new Date().toLocaleTimeString(),
+          createdAt: serverTimestamp()
+        });
 
-      alert(`✅ সফল! ${memberUser.name || 'সদস্য'} কে ক্যাশ প্রদান ও সেটেল সম্পন্ন হয়েছে।`);
-    } catch (err: any) {
-      console.error("Cash payout error:", err);
-      alert("ক্যাশ সেটেলমেন্টে সমস্যা হয়েছে: " + (err.message || err));
-    } finally {
-      setProcessingRefundUid(null);
+        alert(`✅ সফল! ${memberUser.name || 'সদস্য'} কে ক্যাশ প্রদান ও সেটেল সম্পন্ন হয়েছে।`);
+      } catch (err: any) {
+        console.error("Cash payout error:", err);
+        alert("ক্যাশ সেটেলমেন্টে সমস্যা হয়েছে: " + (err.message || err));
+      } finally {
+        setProcessingRefundUid(null);
+      }
+    };
+
+    if (requestConfirm) {
+      requestConfirm(
+        '💵 ক্যাশ সেটেলমেন্ট নিশ্চিতকরণ',
+        `${memberUser.name || 'সদস্য'} কে কি সরাসরি ক্যাশ/হাতে ৳${payoutAmt.toLocaleString('bn-BD')} টাকা প্রদান করে একাউন্ট সেটেল করতে চান?`,
+        executeCashPayout,
+        { confirmLabel: '🔒 পিন দিয়ে সেটেল করুন', requirePin: true }
+      );
+    } else {
+      await executeCashPayout();
     }
   };
 
   const handleReactivateSamitySavings = async (memberUser: any) => {
-    if (!window.confirm(`${memberUser.name || 'সদস্য'} এর জন্য অটো সঞ্চয় পুনরায় চালু (ON) করতে চান?`)) {
-      return;
-    }
-    try {
-      const userRef = doc(db, 'users', memberUser.uid);
-      await updateDoc(userRef, {
-        samityAutoSavingsActive: true,
-        samitySwitchStatus: 'ON',
-        samityDeactivateStatus: 'active',
-        samityOptInReason: 'এডমিন কর্তৃক পুনরায় সঞ্চয় চালু করা হয়েছে',
-        updatedAt: serverTimestamp()
-      });
+    const executeReactivate = async () => {
+      try {
+        const userRef = doc(db, 'users', memberUser.uid);
+        await updateDoc(userRef, {
+          samityAutoSavingsActive: true,
+          samitySwitchStatus: 'ON',
+          samityDeactivateStatus: 'active',
+          samityOptInReason: 'এডমিন কর্তৃক পুনরায় সঞ্চয় চালু করা হয়েছে',
+          updatedAt: serverTimestamp()
+        });
 
-      await addDoc(collection(db, 'user_notifications'), {
-        userId: memberUser.uid,
-        memberId: memberUser.memberId || '',
-        title: '🔄 সমবায় সমিতি সঞ্চয় পুনরায় সচল (ON)',
-        message: `আপনার সমিতির অটো সঞ্চয় এডমিন কর্তৃক পুনরায় সক্রিয় (ON) করা হয়েছে। প্রতিমাসের নির্দিষ্ট দিনে নিয়মিত সঞ্চয় জমা অব্যাহত থাকবে।`,
-        body: `আপনার সমিতির অটো সঞ্চয় এডমিন কর্তৃক পুনরায় সক্রিয় (ON) করা হয়েছে। প্রতিমাসের নির্দিষ্ট দিনে নিয়মিত সঞ্চয় জমা অব্যাহত থাকবে।`,
-        isPersonal: true,
-        read: false,
-        type: 'samity',
-        date: new Date().toLocaleDateString('en-GB'),
-        time: new Date().toLocaleTimeString(),
-        createdAt: serverTimestamp()
-      });
+        await addDoc(collection(db, 'user_notifications'), {
+          userId: memberUser.uid,
+          memberId: memberUser.memberId || '',
+          title: '🔄 সমবায় সমিতি সঞ্চয় পুনরায় সচল (ON)',
+          message: `আপনার সমিতির অটো সঞ্চয় এডমিন কর্তৃক পুনরায় সক্রিয় (ON) করা হয়েছে। প্রতিমাসের নির্দিষ্ট দিনে নিয়মিত সঞ্চয় জমা অব্যাহত থাকবে।`,
+          body: `আপনার সমিতির অটো সঞ্চয় এডমিন কর্তৃক পুনরায় সক্রিয় (ON) করা হয়েছে। প্রতিমাসের নির্দিষ্ট দিনে নিয়মিত সঞ্চয় জমা অব্যাহত থাকবে।`,
+          isPersonal: true,
+          read: false,
+          type: 'samity',
+          date: new Date().toLocaleDateString('en-GB'),
+          time: new Date().toLocaleTimeString(),
+          createdAt: serverTimestamp()
+        });
 
-      alert(`✅ সফল! ${memberUser.name || 'সদস্য'} এর সঞ্চয় সফলভাবে পুনরায় চালু হয়েছে।`);
-    } catch (err: any) {
-      alert("সঞ্চয় পুনরায় চালু করতে সমস্যা হয়েছে: " + (err.message || err));
+        alert(`✅ সফল! ${memberUser.name || 'সদস্য'} এর সঞ্চয় সফলভাবে পুনরায় চালু হয়েছে।`);
+      } catch (err: any) {
+        alert("সঞ্চয় পুনরায় চালু করতে সমস্যা হয়েছে: " + (err.message || err));
+      }
+    };
+
+    if (requestConfirm) {
+      requestConfirm(
+        '🔄 অটো সঞ্চয় পুনরায় চালু (ON)',
+        `${memberUser.name || 'সদস্য'} এর জন্য অটো সঞ্চয় পুনরায় চালু (ON) করতে চান?`,
+        executeReactivate,
+        { confirmLabel: '🔒 পিন দিয়ে চালু করুন', requirePin: true }
+      );
+    } else {
+      await executeReactivate();
     }
   };
 
   const handleRejectSamityOptOut = async (memberUser: any) => {
-    const reason = window.prompt("সঞ্চয় বন্ধের আবেদন বাতিলের কারণ লিখুন:", "নিয়ম অনুযায়ী চলতি মেয়াদ শেষে আবেদন প্রযোজ্য হবে");
-    if (reason === null) return;
-    try {
-      const userRef = doc(db, 'users', memberUser.uid);
-      const nowIso = new Date().toISOString();
-
-      await updateDoc(userRef, {
-        samityAutoSavingsActive: true,
-        samitySwitchStatus: 'ON',
-        samityDeactivateStatus: 'rejected',
-        samityRejectReason: reason.trim(),
-        updatedAt: serverTimestamp()
-      });
-
+    const executeRejectOptOut = async (reason: string) => {
+      if (!reason || !reason.trim()) return;
       try {
-        const qPending = query(
-          collection(db, 'transactions'),
-          where('userId', '==', memberUser.uid),
-          where('status', '==', 'pending')
-        );
-        const snapPending = await getDocs(qPending);
-        await Promise.all(snapPending.docs.map(async (d) => {
-          const dData = d.data();
-          if (dData.category === 'samity_withdraw' || dData.type === 'withdraw' || (dData as any).isSavingsWithdraw || (dData.typeLabel || '').includes('সমবায়') || (dData.typeLabel || '').includes('সঞ্চয়')) {
-            await updateDoc(doc(db, 'transactions', d.id), {
-              status: 'rejected',
-              isApproved: false,
-              reviewStatus: 'rejected',
-              rejectReason: reason.trim(),
-              rejectionReason: reason.trim(),
-              updatedAt: nowIso
-            });
-          }
-        }));
-      } catch (e) {}
+        const userRef = doc(db, 'users', memberUser.uid);
+        const nowIso = new Date().toISOString();
 
-      await addDoc(collection(db, 'user_notifications'), {
-        userId: memberUser.uid,
-        memberId: memberUser.memberId || '',
-        title: '❌ সঞ্চয় বন্ধের আবেদন বাতিল',
-        message: `আপনার সঞ্চয় বন্ধের আবেদনটি এডমিন কর্তৃক বাতিল করা হয়েছে এবং সঞ্চয় সচল রাখা হয়েছে।\nকারণ: ${reason.trim()}`,
-        body: `আপনার সঞ্চয় বন্ধের আবেদনটি এডমিন কর্তৃক বাতিল করা হয়েছে এবং সঞ্চয় সচল রাখা হয়েছে।\nকারণ: ${reason.trim()}`,
-        isPersonal: true,
-        read: false,
-        type: 'samity',
-        date: new Date().toLocaleDateString('en-GB'),
-        time: new Date().toLocaleTimeString(),
-        createdAt: serverTimestamp()
-      });
+        await updateDoc(userRef, {
+          samityAutoSavingsActive: true,
+          samitySwitchStatus: 'ON',
+          samityDeactivateStatus: 'rejected',
+          samityRejectReason: reason.trim(),
+          updatedAt: serverTimestamp()
+        });
 
-      alert(`✅ আবেদন বাতিল সম্পন্ন হয়েছে এবং সদস্যকে অবহিত করা হয়েছে।`);
-    } catch (err: any) {
-      alert("বাতিল করতে সমস্যা হয়েছে: " + (err.message || err));
+        try {
+          const qPending = query(
+            collection(db, 'transactions'),
+            where('userId', '==', memberUser.uid),
+            where('status', '==', 'pending')
+          );
+          const snapPending = await getDocs(qPending);
+          await Promise.all(snapPending.docs.map(async (d) => {
+            const dData = d.data();
+            if (dData.category === 'samity_withdraw' || dData.type === 'withdraw' || (dData as any).isSavingsWithdraw || (dData.typeLabel || '').includes('সমবায়') || (dData.typeLabel || '').includes('সঞ্চয়')) {
+              await updateDoc(doc(db, 'transactions', d.id), {
+                status: 'rejected',
+                isApproved: false,
+                reviewStatus: 'rejected',
+                rejectReason: reason.trim(),
+                rejectionReason: reason.trim(),
+                updatedAt: nowIso
+              });
+            }
+          }));
+        } catch (e) {}
+
+        await addDoc(collection(db, 'user_notifications'), {
+          userId: memberUser.uid,
+          memberId: memberUser.memberId || '',
+          title: '❌ সঞ্চয় বন্ধের আবেদন বাতিল',
+          message: `আপনার সঞ্চয় বন্ধের আবেদনটি এডমিন কর্তৃক বাতিল করা হয়েছে এবং সঞ্চয় সচল রাখা হয়েছে।\nকারণ: ${reason.trim()}`,
+          body: `আপনার সঞ্চয় বন্ধের আবেদনটি এডমিন কর্তৃক বাতিল করা হয়েছে এবং সঞ্চয় সচল রাখা হয়েছে।\nকারণ: ${reason.trim()}`,
+          isPersonal: true,
+          read: false,
+          type: 'samity',
+          date: new Date().toLocaleDateString('en-GB'),
+          time: new Date().toLocaleTimeString(),
+          createdAt: serverTimestamp()
+        });
+
+        alert(`✅ আবেদন বাতিল সম্পন্ন হয়েছে এবং সদস্যকে অবহিত করা হয়েছে।`);
+      } catch (err: any) {
+        alert("বাতিল করতে সমস্যা হয়েছে: " + (err.message || err));
+      }
+    };
+
+    if (requestPrompt) {
+      requestPrompt(
+        '❌ সঞ্চয় বন্ধের আবেদন বাতিল',
+        `${memberUser.name || 'সদস্য'}-এর সঞ্চয় বন্ধের আবেদন বাতিলের কারণ লিখুন:`,
+        'নিয়ম অনুযায়ী চলতি মেয়াদ শেষে আবেদন প্রযোজ্য হবে',
+        (val) => {
+          void executeRejectOptOut(val);
+        },
+        { isDanger: true, confirmLabel: '🔒 পিন দিয়ে বাতিল করুন', requirePin: true }
+      );
+    } else {
+      await executeRejectOptOut('নিয়ম অনুযায়ী চলতি মেয়াদ শেষে আবেদন প্রযোজ্য হবে');
     }
   };
 
@@ -1512,346 +1869,294 @@ export function AdminSamitySection(props: any) {
                 ) : (
                   /* WHEN NO HUB TAB IS SELECTED -> SHOW MAIN SAMITY MASTER OVERVIEW DASHBOARD */
                   <div className="space-y-2.5 animate-fade-in">
-            {/* 1. 🌟 Member Statistics & Control Hub (১০টি সেকশন - ২টি লাইনে ৫টি করে) */}
-            {(() => {
-              const isSubAdminUser = (u: any) => Boolean(
-                u.role === 'sub_admin' ||
-                u.role === 'admin' ||
-                (Array.isArray(u.subAdminPermissions) && u.subAdminPermissions.length > 0) ||
-                u.isSubAdmin === true
-              );
+            {/* UNIFIED MASTER CONTROL FRAME: 8 KPI Cards + 12-Month Grid + 10 Filters + 3 Actions + 4 Master Tabs */}
+            <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-xs divide-y divide-slate-200/80">
+              {/* 1 & 2. 8 Capital KPI Cards + 12-Month Collection Strip */}
+              <AdminSectionAuditBar
+                adminTab="samity"
+                sectionAuditEngine={sectionAuditEngine}
+                openSectionAuditModal={openSectionAuditModal}
+                requestAlert={requestAlert}
+                embedded={true}
+              />
 
-              const isOwnerUser = (u: any) => getSamityMemberTier(u) === 'owner';
-              const isShareholderUser = (u: any) => getSamityMemberTier(u) === 'shareholder';
-              const isInvestorUser = (u: any) => getSamityMemberTier(u) === 'investor';
-              const isSupporterUser = (u: any) => getSamityMemberTier(u) === 'supporter';
+              {/* 3. 10-Section Member Category & Status Filter Hub (2 compact rows × 5 columns) */}
+              {(() => {
+                const isSubAdminUser = (u: any) => Boolean(
+                  u.role === 'sub_admin' ||
+                  u.role === 'admin' ||
+                  (Array.isArray(u.subAdminPermissions) && u.subAdminPermissions.length > 0) ||
+                  u.isSubAdmin === true
+                );
 
-              const isGeneralUser = (u: any) => Boolean(
-                getSamityMemberTier(u) === 'regular' &&
-                u.role !== 'admin' &&
-                u.role !== 'sub_admin'
-              );
+                const isOwnerUser = (u: any) => getSamityMemberTier(u) === 'owner';
+                const isShareholderUser = (u: any) => getSamityMemberTier(u) === 'shareholder';
+                const isInvestorUser = (u: any) => getSamityMemberTier(u) === 'investor';
+                const isSupporterUser = (u: any) => getSamityMemberTier(u) === 'supporter';
 
-              const isSamityMemberUser = (u: any) => isRegisteredSamityInvestor(u);
+                const isGeneralUser = (u: any) => Boolean(
+                  getSamityMemberTier(u) === 'regular' &&
+                  u.role !== 'admin' &&
+                  u.role !== 'sub_admin'
+                );
 
-              const isSwitchOffUser = (u: any) => isSamitySwitchOff(u);
+                const isSamityMemberUser = (u: any) => isRegisteredSamityInvestor(u);
+                const isSwitchOffUser = (u: any) => isSamitySwitchOff(u);
+                const currentMonthNumber = new Date().getMonth() + 1;
 
-              const isSwitchOnUser = (u: any) => isSamitySwitchOn(u);
+                const getPaidMonthsCountForUser = (u: any) => {
+                  if (Array.isArray(u.samityPaidMonths) && u.samityPaidMonths.length > 0) {
+                    return getUniquePaidMonthsCount(u.samityPaidMonths, u.savings, u.monthlySavingsTarget);
+                  }
+                  const monthlyRate = Number(u.monthlySavingsTarget) || (isOwnerUser(u) ? 5000 : isShareholderUser(u) ? 3000 : isInvestorUser(u) ? 2000 : isSupporterUser(u) ? 1000 : 1000);
+                  const savings = Number(u.savings) || Number(u.dpsBalance) || 0;
+                  return Math.floor(savings / monthlyRate);
+                };
 
-              const currentMonthNumber = new Date().getMonth() + 1;
+                const isPaidCurrentMonthUser = (u: any) => {
+                  if (!isSamityMemberUser(u)) return false;
+                  if (isSwitchOffUser(u)) return false;
+                  return getPaidMonthsCountForUser(u) >= currentMonthNumber;
+                };
 
-              const getPaidMonthsCountForUser = (u: any) => {
-                if (Array.isArray(u.samityPaidMonths) && u.samityPaidMonths.length > 0) {
-                  return getUniquePaidMonthsCount(u.samityPaidMonths, u.savings, u.monthlySavingsTarget);
-                }
-                const monthlyRate = Number(u.monthlySavingsTarget) || (isOwnerUser(u) ? 5000 : isShareholderUser(u) ? 3000 : isInvestorUser(u) ? 2000 : isSupporterUser(u) ? 1000 : 1000);
-                const savings = Number(u.savings) || Number(u.dpsBalance) || 0;
-                return Math.floor(savings / monthlyRate);
-              };
+                const isDueCurrentMonthUser = (u: any) => {
+                  if (!isSamityMemberUser(u)) return false;
+                  if (isSwitchOffUser(u)) return false;
+                  return getPaidMonthsCountForUser(u) < currentMonthNumber;
+                };
 
-              const isPaidCurrentMonthUser = (u: any) => {
-                if (!isSamityMemberUser(u)) return false;
-                if (isSwitchOffUser(u)) return false;
-                const paidCount = getPaidMonthsCountForUser(u);
-                return paidCount >= currentMonthNumber;
-              };
+                const isResetRequestedUser = (u: any) => Boolean(
+                  u.appLockResetRequested === true ||
+                  u.appLockResetStatus === 'pending' ||
+                  u.forgotPinRequested === true ||
+                  u.pinResetRequested === true ||
+                  (u.isAppLocked && (u.appLockResetStatus === 'pending' || u.appLockResetRequested === true))
+                );
 
-              const isDueCurrentMonthUser = (u: any) => {
-                if (!isSamityMemberUser(u)) return false;
-                if (isSwitchOffUser(u)) return false;
-                const paidCount = getPaidMonthsCountForUser(u);
-                return paidCount < currentMonthNumber;
-              };
+                const subAdminUsers = users.filter(isSubAdminUser);
+                const ownerUsers = users.filter(isOwnerUser);
+                const samityShareholderUsers = users.filter(isShareholderUser);
+                const investorUsers = users.filter(isInvestorUser);
+                const supporterUsers = users.filter(isSupporterUser);
+                const generalAppUsers = users.filter(isGeneralUser);
+                const switchOffUsers = users.filter(isSwitchOffUser);
+                const paidCurrentMonthUsers = users.filter(isPaidCurrentMonthUser);
+                const dueCurrentMonthUsers = users.filter(isDueCurrentMonthUser);
+                const appLockResetUsers = users.filter(isResetRequestedUser);
 
-              const isResetRequestedUser = (u: any) => Boolean(
-                u.appLockResetRequested === true ||
-                u.appLockResetStatus === 'pending' ||
-                u.forgotPinRequested === true ||
-                u.pinResetRequested === true ||
-                (u.isAppLocked && (u.appLockResetStatus === 'pending' || u.appLockResetRequested === true))
-              );
+                const fineMetricsList = users.map((u: any) => ({ u, fine: computeLateFineForMember(u) }));
+                const dueFineMembersCount = fineMetricsList.filter((x) => x.fine.hasDueFine).length;
+                const paidFineMembersCount = fineMetricsList.filter((x) => x.fine.hasPaidFine).length;
+                const totalDueFineHub = fineMetricsList.reduce((s, x) => s + x.fine.dueFine, 0);
+                const totalPaidFineHub = fineMetricsList.reduce((s, x) => s + x.fine.paidFineTotal, 0);
 
-              const subAdminUsers = users.filter(isSubAdminUser);
-              const ownerUsers = users.filter(isOwnerUser);
-              const samityShareholderUsers = users.filter(isShareholderUser);
-              const investorUsers = users.filter(isInvestorUser);
-              const supporterUsers = users.filter(isSupporterUser);
-              const generalAppUsers = users.filter(isGeneralUser);
-              const switchOffUsers = users.filter(isSwitchOffUser);
-              const switchOnUsers = users.filter(isSwitchOnUser);
-              const paidCurrentMonthUsers = users.filter(isPaidCurrentMonthUser);
-              const dueCurrentMonthUsers = users.filter(isDueCurrentMonthUser);
-              const appLockResetUsers = users.filter(isResetRequestedUser);
-              const totalSwitchOffRefundAmount = switchOffUsers.reduce((sum, u) => sum + (Number(u.savings) || 0) + (Number(u.samityBalance) || 0), 0);
-
-              return (
-                <div className="bg-slate-900 border border-slate-800 p-2 sm:p-2.5 rounded-xl text-white space-y-2 shadow-md">
-                  {/* Hub Header - Slim 1-line */}
-                  <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-1.5">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
-                      <h3 className="text-[11px] sm:text-xs font-bold text-slate-200 truncate">
-                        📊 সদস্য ক্যাটাগরি ও ফিল্টার হাব (১০টি সেকশন)
-                      </h3>
-                    </div>
-
+                return (
+                  <div className="bg-white px-2 py-2 sm:px-3 sm:py-2.5 text-slate-900 space-y-1.5 border-t border-emerald-200">
                     {appLockResetUsers.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => setGeneralMemberFilterTab('reset_requests')}
-                        className="bg-rose-950 hover:bg-rose-900 border border-rose-500/60 px-2 py-0.5 rounded-md flex items-center gap-1.5 cursor-pointer shadow-xs transition animate-pulse shrink-0"
-                      >
-                        <span className="w-1.5 h-1.5 rounded-full bg-rose-400 animate-ping" />
-                        <span className="text-[10px] font-black text-rose-200">
-                          🔒 {appLockResetUsers.length}টি রিসেট রিকোয়েস্ট!
-                        </span>
-                      </button>
+                      <div className="flex justify-end">
+                        <button
+                          type="button"
+                          onClick={() => setGeneralMemberFilterTab('reset_requests')}
+                          className="bg-rose-50 hover:bg-rose-100 border border-rose-300 px-2 py-0.5 rounded-md flex items-center gap-1 cursor-pointer transition shadow-2xs"
+                        >
+                          <span className="text-[10px] font-black text-rose-700 tabular-nums">
+                            🔒 {appLockResetUsers.length}টি রিসেট রিকোয়েস্ট
+                          </span>
+                        </button>
+                      </div>
                     )}
-                  </div>
 
-                  {/* ROW 1: 🔴🔵🟢🟡⚪ সদস্য ক্যাটাগরি — ১ সিরিয়ালে ৫টি সেকশন */}
-                  <div className="bg-slate-950/90 border border-slate-800 rounded-xl p-1.5 shadow-sm space-y-1">
-                    <div className="flex items-center justify-between px-1 text-[9.5px] font-black text-slate-300">
-                      <span>🔴🔵🟢🟡⚪ সদস্য ক্যাটাগরি ফিল্টার ও নিয়ন্ত্রণ (১ম সারিতে ৫টি ক্যাটাগরি):</span>
-                      <span className="text-[8px] font-mono text-emerald-400">রিয়েল-টাইম সিঙ্ক</span>
-                    </div>
-                    <div className="grid grid-cols-5 gap-1 sm:gap-1.5 p-1 bg-slate-900 rounded-lg border border-slate-800">
-                      {/* 1. 🔴 ওনার (৳৫,০০০/মাস) */}
+                    {/* Row 1: 5 Member Categories */}
+                    <div className="grid grid-cols-5 gap-1">
                       <button
                         type="button"
                         onClick={() => setGeneralMemberFilterTab(generalMemberFilterTab === 'owner' ? 'all' : 'owner')}
-                        className={`py-1.5 px-0.5 rounded-lg transition-all flex flex-col items-center justify-between text-center cursor-pointer min-h-[58px] ${
+                        className={`py-1.5 px-0.5 rounded-lg transition flex flex-col items-center justify-between text-center cursor-pointer min-h-[46px] ${
                           generalMemberFilterTab === 'owner'
-                            ? 'bg-rose-700 text-white ring-2 ring-rose-400 shadow-md font-black border-rose-500'
-                            : 'bg-slate-800 hover:bg-rose-950/60 text-slate-200 border border-slate-700'
+                            ? 'bg-rose-600 text-white ring-2 ring-rose-300 font-black shadow-xs'
+                            : 'bg-[#f4faf7] hover:bg-rose-50 text-slate-800 border border-emerald-200/90 hover:border-rose-300 shadow-2xs'
                         }`}
                       >
-                        <span className="text-[10px] sm:text-[11px] font-black leading-tight truncate max-w-full">🔴 ওনার</span>
-                        <span className="text-[8.5px] sm:text-[9.5px] font-mono font-bold text-rose-300 truncate max-w-full">৳৫,০০০/মাস</span>
-                        <span className="text-[8px] sm:text-[8.5px] bg-black/40 text-rose-200 px-1 py-0.2 rounded font-bold mt-0.5 truncate max-w-full">
-                          {ownerUsers.length} জন
-                        </span>
+                        <span className="text-[9.5px] sm:text-[10.5px] font-black leading-tight truncate max-w-full">🔴 ওনার</span>
+                        <span className={`text-[8px] font-mono tabular-nums font-bold truncate max-w-full ${generalMemberFilterTab === 'owner' ? 'text-rose-100' : 'text-rose-700'}`}>৳৫,০০০</span>
+                        <span className={`text-[9px] font-mono tabular-nums font-black ${generalMemberFilterTab === 'owner' ? 'text-white' : 'text-slate-900'}`}>{ownerUsers.length} জন</span>
                       </button>
 
-                      {/* 2. 🔵 শেয়ার হোল্ডার (৳৩,০০০/মাস) */}
                       <button
                         type="button"
                         onClick={() => setGeneralMemberFilterTab(generalMemberFilterTab === 'shareholder' ? 'all' : 'shareholder')}
-                        className={`py-1.5 px-0.5 rounded-lg transition-all flex flex-col items-center justify-between text-center cursor-pointer min-h-[58px] ${
+                        className={`py-1.5 px-0.5 rounded-lg transition flex flex-col items-center justify-between text-center cursor-pointer min-h-[46px] ${
                           generalMemberFilterTab === 'shareholder'
-                            ? 'bg-blue-600 text-white ring-2 ring-blue-400 shadow-md font-black border-blue-500'
-                            : 'bg-slate-800 hover:bg-blue-950/60 text-slate-200 border border-slate-700'
+                            ? 'bg-blue-600 text-white ring-2 ring-blue-300 font-black shadow-xs'
+                            : 'bg-[#f4faf7] hover:bg-blue-50 text-slate-800 border border-emerald-200/90 hover:border-blue-300 shadow-2xs'
                         }`}
                       >
-                        <span className="text-[10px] sm:text-[11px] font-black leading-tight truncate max-w-full">🔵 শেয়ার হোল্ডার</span>
-                        <span className="text-[8.5px] sm:text-[9.5px] font-mono font-bold text-blue-300 truncate max-w-full">৳৩,০০০/মাস</span>
-                        <span className="text-[8px] sm:text-[8.5px] bg-black/40 text-blue-200 px-1 py-0.2 rounded font-bold mt-0.5 truncate max-w-full">
-                          {samityShareholderUsers.length} জন
-                        </span>
+                        <span className="text-[9.5px] sm:text-[10.5px] font-black leading-tight truncate max-w-full">🔵 শেয়ার</span>
+                        <span className={`text-[8px] font-mono tabular-nums font-bold truncate max-w-full ${generalMemberFilterTab === 'shareholder' ? 'text-blue-100' : 'text-blue-700'}`}>৳৩,০০০</span>
+                        <span className={`text-[9px] font-mono tabular-nums font-black ${generalMemberFilterTab === 'shareholder' ? 'text-white' : 'text-slate-900'}`}>{samityShareholderUsers.length} জন</span>
                       </button>
 
-                      {/* 3. 🟢 ইনভেস্টার (৳২,০০০/মাস) */}
                       <button
                         type="button"
                         onClick={() => setGeneralMemberFilterTab(generalMemberFilterTab === 'investor' ? 'all' : 'investor')}
-                        className={`py-1.5 px-0.5 rounded-lg transition-all flex flex-col items-center justify-between text-center cursor-pointer min-h-[58px] ${
+                        className={`py-1.5 px-0.5 rounded-lg transition flex flex-col items-center justify-between text-center cursor-pointer min-h-[46px] ${
                           generalMemberFilterTab === 'investor'
-                            ? 'bg-emerald-600 text-white ring-2 ring-emerald-400 shadow-md font-black border-emerald-500'
-                            : 'bg-slate-800 hover:bg-emerald-950/60 text-slate-200 border border-slate-700'
+                            ? 'bg-[#007a5e] text-white ring-2 ring-emerald-300 font-black shadow-xs'
+                            : 'bg-[#f4faf7] hover:bg-emerald-50 text-slate-800 border border-emerald-200/90 hover:border-emerald-400 shadow-2xs'
                         }`}
                       >
-                        <span className="text-[10px] sm:text-[11px] font-black leading-tight truncate max-w-full">🟢 ইনভেস্টার</span>
-                        <span className="text-[8.5px] sm:text-[9.5px] font-mono font-bold text-emerald-300 truncate max-w-full">৳২,০০০/মাস</span>
-                        <span className="text-[8px] sm:text-[8.5px] bg-black/40 text-emerald-200 px-1 py-0.2 rounded font-bold mt-0.5 truncate max-w-full">
-                          {investorUsers.length} জন
-                        </span>
+                        <span className="text-[9.5px] sm:text-[10.5px] font-black leading-tight truncate max-w-full">🟢 ইনভেস্টার</span>
+                        <span className={`text-[8px] font-mono tabular-nums font-bold truncate max-w-full ${generalMemberFilterTab === 'investor' ? 'text-emerald-100' : 'text-emerald-700'}`}>৳২,০০০</span>
+                        <span className={`text-[9px] font-mono tabular-nums font-black ${generalMemberFilterTab === 'investor' ? 'text-white' : 'text-slate-900'}`}>{investorUsers.length} জন</span>
                       </button>
 
-                      {/* 4. 🟡 সাপোর্টার (৳১,০০০/মাস) */}
                       <button
                         type="button"
                         onClick={() => setGeneralMemberFilterTab(generalMemberFilterTab === 'supporter' ? 'all' : 'supporter')}
-                        className={`py-1.5 px-0.5 rounded-lg transition-all flex flex-col items-center justify-between text-center cursor-pointer min-h-[58px] ${
+                        className={`py-1.5 px-0.5 rounded-lg transition flex flex-col items-center justify-between text-center cursor-pointer min-h-[46px] ${
                           generalMemberFilterTab === 'supporter'
-                            ? 'bg-amber-500 text-slate-950 ring-2 ring-amber-300 shadow-md font-black border-amber-400'
-                            : 'bg-slate-800 hover:bg-amber-950/60 text-slate-200 border border-slate-700'
+                            ? 'bg-amber-500 text-slate-950 ring-2 ring-amber-300 font-black shadow-xs'
+                            : 'bg-[#f4faf7] hover:bg-amber-50 text-slate-800 border border-emerald-200/90 hover:border-amber-300 shadow-2xs'
                         }`}
                       >
-                        <span className="text-[10px] sm:text-[11px] font-black leading-tight truncate max-w-full">🟡 সাপোর্টার</span>
-                        <span className="text-[8.5px] sm:text-[9.5px] font-mono font-bold text-amber-300 truncate max-w-full">৳১,০০০/মাস</span>
-                        <span className="text-[8px] sm:text-[8.5px] bg-black/40 text-amber-200 px-1 py-0.2 rounded font-bold mt-0.5 truncate max-w-full">
-                          {supporterUsers.length} জন
-                        </span>
+                        <span className="text-[9.5px] sm:text-[10.5px] font-black leading-tight truncate max-w-full">🟡 সাপোর্টার</span>
+                        <span className={`text-[8px] font-mono tabular-nums font-bold truncate max-w-full ${generalMemberFilterTab === 'supporter' ? 'text-slate-900' : 'text-amber-700'}`}>৳১,০০০</span>
+                        <span className={`text-[9px] font-mono tabular-nums font-black ${generalMemberFilterTab === 'supporter' ? 'text-slate-950' : 'text-slate-900'}`}>{supporterUsers.length} জন</span>
                       </button>
 
-                      {/* 5. ⚪ সাধারণ সদস্য (সমবায় সমিতিতে নাই) */}
                       <button
                         type="button"
                         onClick={() => setGeneralMemberFilterTab(generalMemberFilterTab === 'general' ? 'all' : 'general')}
-                        className={`py-1.5 px-0.5 rounded-lg transition-all flex flex-col items-center justify-between text-center cursor-pointer min-h-[58px] ${
+                        className={`py-1.5 px-0.5 rounded-lg transition flex flex-col items-center justify-between text-center cursor-pointer min-h-[46px] ${
                           generalMemberFilterTab === 'general'
-                            ? 'bg-white text-slate-900 ring-2 ring-slate-300 shadow-md font-black border-white'
-                            : 'bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700'
+                            ? 'bg-slate-700 text-white ring-2 ring-slate-300 font-black shadow-xs'
+                            : 'bg-[#f4faf7] hover:bg-slate-100 text-slate-800 border border-emerald-200/90 hover:border-slate-400 shadow-2xs'
                         }`}
                       >
-                        <span className="text-[10px] sm:text-[11px] font-black leading-tight truncate max-w-full">⚪ সাধারণ সদস্য</span>
-                        <span className="text-[8.5px] sm:text-[9.5px] font-mono font-bold text-slate-300 truncate max-w-full">ফ্রি / বেসিক</span>
-                        <span className="text-[8px] sm:text-[8.5px] bg-black/40 text-slate-200 px-1 py-0.2 rounded font-bold mt-0.5 truncate max-w-full">
-                          {generalAppUsers.length} জন
-                        </span>
+                        <span className="text-[9.5px] sm:text-[10.5px] font-black leading-tight truncate max-w-full">⚪ সাধারণ</span>
+                        <span className={`text-[8px] font-mono font-bold truncate max-w-full ${generalMemberFilterTab === 'general' ? 'text-slate-200' : 'text-slate-500'}`}>ফ্রি</span>
+                        <span className={`text-[9px] font-mono tabular-nums font-black ${generalMemberFilterTab === 'general' ? 'text-white' : 'text-slate-900'}`}>{generalAppUsers.length} জন</span>
                       </button>
                     </div>
-                  </div>
 
-                  {/* ROW 2: 📌 অ্যাডমিন ও সমিতি পেমেন্ট ফিল্টার হাব (২য় সারিতে নতুন ৫টি সেকশন) */}
-                  <div className="bg-slate-950/90 border border-slate-800 rounded-xl p-1.5 shadow-sm space-y-1">
-                    <div className="flex items-center justify-between px-1 text-[9.5px] font-black text-slate-300">
-                      <span>📌 অ্যাডমিন ও রানিং মাস পেমেন্ট ফিল্টার হাব (২য় সারিতে ৫টি সেকশন):</span>
-                      <span className="text-[8px] font-mono text-emerald-400">অটো ট্র্যাকিং</span>
-                    </div>
-                    <div className="grid grid-cols-5 gap-1 sm:gap-1.5 p-1 bg-slate-900 rounded-lg border border-slate-800">
-                      {/* 1. 👥 সর্বমোট সদস্য */}
+                    {/* Row 2: 5 Status & Payment Filters (সাব এডমিন -> অটো জরিমানা) */}
+                    <div className="grid grid-cols-5 gap-1">
                       <button
                         type="button"
                         onClick={() => setGeneralMemberFilterTab('all')}
-                        className={`py-1.5 px-0.5 rounded-lg transition-all flex flex-col items-center justify-between text-center cursor-pointer min-h-[58px] ${
+                        className={`py-1.5 px-0.5 rounded-lg transition flex flex-col items-center justify-between text-center cursor-pointer min-h-[46px] ${
                           generalMemberFilterTab === 'all'
-                            ? 'bg-purple-600 text-white ring-2 ring-purple-400 shadow-md font-black border-purple-500'
-                            : 'bg-slate-800 hover:bg-purple-950/60 text-slate-200 border border-slate-700'
+                            ? 'bg-[#007a5e] text-white ring-2 ring-emerald-300 font-black shadow-xs'
+                            : 'bg-[#f4faf7] hover:bg-emerald-50 text-slate-800 border border-emerald-200/90 hover:border-emerald-400 shadow-2xs'
                         }`}
                       >
-                        <span className="text-[10px] sm:text-[11px] font-black leading-tight truncate max-w-full">👥 সর্বমোট সদস্য</span>
-                        <span className="text-[8.5px] sm:text-[9.5px] font-mono font-bold text-purple-300 truncate max-w-full">সকল মেম্বার</span>
-                        <span className="text-[8px] sm:text-[8.5px] bg-black/40 text-purple-200 px-1 py-0.2 rounded font-bold mt-0.5 truncate max-w-full">
-                          {users.length} জন
-                        </span>
+                        <span className="text-[9.5px] sm:text-[10.5px] font-black leading-tight truncate max-w-full">👥 সর্বমোট</span>
+                        <span className={`text-[8px] font-bold truncate max-w-full ${generalMemberFilterTab === 'all' ? 'text-emerald-100' : 'text-emerald-700'}`}>সকল</span>
+                        <span className={`text-[9px] font-mono tabular-nums font-black ${generalMemberFilterTab === 'all' ? 'text-white' : 'text-slate-900'}`}>{users.length} জন</span>
                       </button>
 
-                      {/* 2. 👑 সাব এডমিন / বিশেষ দায়িত্ব */}
                       <button
                         type="button"
-                        onClick={() => setGeneralMemberFilterTab(generalMemberFilterTab === 'sub_admin' ? 'all' : 'sub_admin')}
-                        className={`py-1.5 px-0.5 rounded-lg transition-all flex flex-col items-center justify-between text-center cursor-pointer min-h-[58px] ${
-                          generalMemberFilterTab === 'sub_admin'
-                            ? 'bg-indigo-600 text-white ring-2 ring-indigo-400 shadow-md font-black border-indigo-500'
-                            : 'bg-slate-800 hover:bg-indigo-950/60 text-slate-200 border border-slate-700'
+                        onClick={() => setGeneralMemberFilterTab(generalMemberFilterTab === 'late_fines' ? 'all' : 'late_fines')}
+                        className={`py-1.5 px-0.5 rounded-lg transition flex flex-col items-center justify-between text-center cursor-pointer min-h-[46px] ${
+                          generalMemberFilterTab === 'late_fines'
+                            ? 'bg-rose-600 text-white ring-2 ring-rose-300 font-black shadow-xs'
+                            : 'bg-[#f4faf7] hover:bg-rose-50 text-slate-800 border border-emerald-200/90 hover:border-rose-300 shadow-2xs'
                         }`}
                       >
-                        <span className="text-[10px] sm:text-[11px] font-black leading-tight truncate max-w-full">👑 সাব এডমিন</span>
-                        <span className="text-[8.5px] sm:text-[9.5px] font-mono font-bold text-indigo-300 truncate max-w-full">বিশেষ দায়িত্ব</span>
-                        <span className="text-[8px] sm:text-[8.5px] bg-black/40 text-indigo-200 px-1 py-0.2 rounded font-bold mt-0.5 truncate max-w-full">
-                          {subAdminUsers.length} জন
+                        <span className="text-[9.5px] sm:text-[10.5px] font-black leading-tight truncate max-w-full">⏰ জরিমানা</span>
+                        <span className={`text-[8px] font-mono tabular-nums font-bold truncate max-w-full ${generalMemberFilterTab === 'late_fines' ? 'text-rose-100' : 'text-rose-700'}`}>
+                          {totalDueFineHub > 0 ? `৳${totalDueFineHub.toLocaleString('en-US')}` : totalPaidFineHub > 0 ? `আদায় ৳${totalPaidFineHub.toLocaleString('en-US')}` : '১৬ তাং থেকে'}
+                        </span>
+                        <span className={`text-[9px] font-mono tabular-nums font-black ${generalMemberFilterTab === 'late_fines' ? 'text-white' : 'text-slate-900'}`}>
+                          {dueFineMembersCount > 0 ? `${dueFineMembersCount} জন` : `${paidFineMembersCount} জন`}
                         </span>
                       </button>
 
-                      {/* 3. 🔴 সমিতি সুইচ অফ */}
                       <button
                         type="button"
                         onClick={() => setGeneralMemberFilterTab(generalMemberFilterTab === 'switch_off' ? 'all' : 'switch_off')}
-                        className={`py-1.5 px-0.5 rounded-lg transition-all flex flex-col items-center justify-between text-center cursor-pointer min-h-[58px] ${
+                        className={`py-1.5 px-0.5 rounded-lg transition flex flex-col items-center justify-between text-center cursor-pointer min-h-[46px] ${
                           generalMemberFilterTab === 'switch_off'
-                            ? 'bg-rose-900 text-white ring-2 ring-rose-500 shadow-md font-black border-rose-600'
-                            : 'bg-slate-800 hover:bg-rose-950/60 text-slate-200 border border-slate-700'
+                            ? 'bg-rose-600 text-white ring-2 ring-rose-300 font-black shadow-xs'
+                            : 'bg-[#f4faf7] hover:bg-rose-50 text-slate-800 border border-emerald-200/90 hover:border-rose-300 shadow-2xs'
                         }`}
                       >
-                        <span className="text-[10px] sm:text-[11px] font-black leading-tight truncate max-w-full">🔴 সুইচ অফ</span>
-                        <span className="text-[8.5px] sm:text-[9.5px] font-mono font-bold text-rose-300 truncate max-w-full">বন্ধ সঞ্চয়</span>
-                        <span className="text-[8px] sm:text-[8.5px] bg-black/40 text-rose-200 px-1 py-0.2 rounded font-bold mt-0.5 truncate max-w-full">
-                          {switchOffUsers.length} জন
-                        </span>
+                        <span className="text-[9.5px] sm:text-[10.5px] font-black leading-tight truncate max-w-full">🔴 সুইচ অফ</span>
+                        <span className={`text-[8px] font-bold truncate max-w-full ${generalMemberFilterTab === 'switch_off' ? 'text-rose-100' : 'text-rose-700'}`}>বন্ধ</span>
+                        <span className={`text-[9px] font-mono tabular-nums font-black ${generalMemberFilterTab === 'switch_off' ? 'text-white' : 'text-slate-900'}`}>{switchOffUsers.length} জন</span>
                       </button>
 
-                      {/* 4. 🟢 চলতি মাস পরিশোধিত */}
                       <button
                         type="button"
                         onClick={() => setGeneralMemberFilterTab(generalMemberFilterTab === 'paid_current_month' ? 'all' : 'paid_current_month')}
-                        className={`py-1.5 px-0.5 rounded-lg transition-all flex flex-col items-center justify-between text-center cursor-pointer min-h-[58px] ${
+                        className={`py-1.5 px-0.5 rounded-lg transition flex flex-col items-center justify-between text-center cursor-pointer min-h-[46px] ${
                           generalMemberFilterTab === 'paid_current_month'
-                            ? 'bg-emerald-700 text-white ring-2 ring-emerald-400 shadow-md font-black border-emerald-500'
-                            : 'bg-slate-800 hover:bg-emerald-950/60 text-slate-200 border border-slate-700'
+                            ? 'bg-emerald-600 text-white ring-2 ring-emerald-300 font-black shadow-xs'
+                            : 'bg-[#f4faf7] hover:bg-emerald-50 text-slate-800 border border-emerald-200/90 hover:border-emerald-400 shadow-2xs'
                         }`}
                       >
-                        <span className="text-[10px] sm:text-[11px] font-black leading-tight truncate max-w-full">🟢 রানিং মাস ওকে</span>
-                        <span className="text-[8.5px] sm:text-[9.5px] font-mono font-bold text-emerald-300 truncate max-w-full">পরিশোধিত</span>
-                        <span className="text-[8px] sm:text-[8.5px] bg-black/40 text-emerald-200 px-1 py-0.2 rounded font-bold mt-0.5 truncate max-w-full">
-                          {paidCurrentMonthUsers.length} জন
-                        </span>
+                        <span className="text-[9.5px] sm:text-[10.5px] font-black leading-tight truncate max-w-full">🟢 মাস ওকে</span>
+                        <span className={`text-[8px] font-bold truncate max-w-full ${generalMemberFilterTab === 'paid_current_month' ? 'text-emerald-100' : 'text-emerald-700'}`}>পরিশোধিত</span>
+                        <span className={`text-[9px] font-mono tabular-nums font-black ${generalMemberFilterTab === 'paid_current_month' ? 'text-white' : 'text-slate-900'}`}>{paidCurrentMonthUsers.length} জন</span>
                       </button>
 
-                      {/* 5. ⚠️ রানিং মাস বকেয়া সদস্য */}
                       <button
                         type="button"
                         onClick={() => setGeneralMemberFilterTab(generalMemberFilterTab === 'due_current_month' ? 'all' : 'due_current_month')}
-                        className={`py-1.5 px-0.5 rounded-lg transition-all flex flex-col items-center justify-between text-center cursor-pointer min-h-[58px] ${
+                        className={`py-1.5 px-0.5 rounded-lg transition flex flex-col items-center justify-between text-center cursor-pointer min-h-[46px] ${
                           generalMemberFilterTab === 'due_current_month'
-                            ? 'bg-amber-600 text-slate-950 ring-2 ring-amber-300 shadow-md font-black border-amber-400 animate-pulse'
-                            : 'bg-slate-800 hover:bg-amber-950/60 text-slate-200 border border-slate-700'
+                            ? 'bg-amber-500 text-slate-950 ring-2 ring-amber-300 font-black shadow-xs'
+                            : 'bg-[#f4faf7] hover:bg-amber-50 text-slate-800 border border-emerald-200/90 hover:border-amber-300 shadow-2xs'
                         }`}
                       >
-                        <span className="text-[10px] sm:text-[11px] font-black leading-tight truncate max-w-full">⚠️ রানিং মাস বকেয়া</span>
-                        <span className="text-[8.5px] sm:text-[9.5px] font-mono font-bold text-amber-300 truncate max-w-full">অপরিশোধিত</span>
-                        <span className="text-[8px] sm:text-[8.5px] bg-black/40 text-amber-200 px-1 py-0.2 rounded font-bold mt-0.5 truncate max-w-full">
-                          {dueCurrentMonthUsers.length} জন
-                        </span>
+                        <span className="text-[9.5px] sm:text-[10.5px] font-black leading-tight truncate max-w-full">⚠️ বকেয়া</span>
+                        <span className={`text-[8px] font-bold truncate max-w-full ${generalMemberFilterTab === 'due_current_month' ? 'text-slate-900' : 'text-amber-700'}`}>অপরিশোধিত</span>
+                        <span className={`text-[9px] font-mono tabular-nums font-black ${generalMemberFilterTab === 'due_current_month' ? 'text-slate-950' : 'text-slate-900'}`}>{dueCurrentMonthUsers.length} জন</span>
                       </button>
                     </div>
                   </div>
+                );
+              })()}
 
+              {/* 4. Compact 3-Button Serial / Pending / Add Member Action Row */}
+              <div className="bg-slate-50/80 px-2 py-2 sm:px-3 space-y-2">
+                <div className="grid grid-cols-3 gap-1.5">
+                  <button
+                    type="button"
+                    disabled={isResequencing}
+                    onClick={handleResequenceAllMemberIds}
+                    className="px-2 py-1.5 bg-amber-500 hover:bg-amber-600 text-slate-950 font-black text-[10.5px] sm:text-[11px] rounded-lg transition cursor-pointer shadow-2xs flex items-center justify-center gap-1 disabled:opacity-50 whitespace-nowrap truncate"
+                    title="সকল সদস্যের সিরিয়াল নম্বর 1 থেকে পরপর ঠিক করুন"
+                  >
+                    <RefreshCw className={`w-3 h-3 shrink-0 ${isResequencing ? 'animate-spin' : ''}`} />
+                    <span className="truncate">{isResequencing ? 'ফিক্স হচ্ছে...' : 'সিরিয়াল ফিক্স'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setSamityActiveSubTab('pending_applications')}
+                    className="px-2 py-1.5 bg-rose-600 hover:bg-rose-700 text-white font-black text-[10.5px] sm:text-[11px] rounded-lg transition cursor-pointer shadow-2xs flex items-center justify-center gap-1 active:scale-95 whitespace-nowrap truncate"
+                    title="সমিতিতে যোগদানের অপেক্ষমান সদস্য আবেদনপত্রসমূহ যাচাই-বাছাই ও অনুমোদন করুন"
+                  >
+                    <span className="truncate">পেন্ডিং</span>
+                    <span className="bg-white text-rose-800 text-[9.5px] font-mono tabular-nums font-black px-1.5 py-0.2 rounded-full shrink-0">
+                      {users.filter((u: any) => u.samityStatus === 'pending' || (u.samityAppliedAt && u.samityStatus !== 'approved' && u.samityStatus !== 'rejected')).length}টি
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowAddMemberForm(!showAddMemberForm)}
+                    className={`px-2 py-1.5 text-[10.5px] sm:text-[11px] font-black rounded-lg transition cursor-pointer flex items-center justify-center gap-1 whitespace-nowrap truncate ${
+                      showAddMemberForm
+                        ? 'bg-rose-50 hover:bg-rose-100 text-rose-600 border border-rose-200'
+                        : 'bg-[#00a884] hover:bg-[#009675] text-white shadow-2xs active:scale-95'
+                    }`}
+                  >
+                    <span className="truncate">{showAddMemberForm ? '✕ ফর্ম বন্ধ' : '+ নতুন সদস্য'}</span>
+                  </button>
                 </div>
-              );
-            })()}
-
-
-
-            {/* 5. Header controls for Manual Member Registration Toggle & Serial ID Resequence - Slim Bar */}
-            <div className="bg-white border border-slate-150 rounded-xl px-3 py-2 sm:px-3.5 sm:py-2.5 flex flex-col sm:flex-row items-center justify-between gap-2">
-              <div className="min-w-0">
-                <h4 className="text-xs sm:text-sm font-black text-slate-800 flex items-center gap-1.5">
-                  <span>📌 সদস্য সিরিয়াল ও রেজিষ্ট্রেশন কন্ট্রোল</span>
-                </h4>
-                <p className="text-[10px] text-slate-500 truncate">
-                  সদস্যদের সিরিয়াল আইডি 1 থেকে পরপর (BNB00000001 - 1,00,000) সুবিন্যস্ত রাখুন বা নতুন সদস্য যোগ করুন।
-                </p>
-              </div>
-              <div className="flex items-center gap-1.5 w-full sm:w-auto shrink-0 flex-wrap">
-                <button
-                  type="button"
-                  disabled={isResequencing}
-                  onClick={handleResequenceAllMemberIds}
-                  className="flex-1 sm:flex-none px-3 py-1.5 bg-amber-500 hover:bg-amber-600 text-slate-950 font-black text-[11px] rounded-lg transition cursor-pointer shadow-xs flex items-center justify-center gap-1 disabled:opacity-50"
-                  title="সকল সদস্যের সিরিয়াল নম্বর 1 থেকে পরপর ঠিক করুন"
-                >
-                  <RefreshCw className={`w-3 h-3 ${isResequencing ? 'animate-spin' : ''}`} />
-                  {isResequencing ? 'ফিক্স হচ্ছে...' : '🔢 সিরিয়াল 1 থেকে ঠিক করুন'}
-                </button>
-
-                {/* ⏳ পেন্ডিং সমিতি সদস্য আবেদন রিকোয়েস্ট বাটন (লাল দাগ চিহ্নিত স্থান) */}
-                <button
-                  type="button"
-                  onClick={() => setSamityActiveSubTab('pending_applications')}
-                  className="flex-1 sm:flex-none px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white font-black text-[11px] rounded-lg transition cursor-pointer shadow-xs flex items-center justify-center gap-1.5 active:scale-95 border border-rose-400/40 relative"
-                  title="সমিতিতে যোগদানের অপেক্ষমান সদস্য আবেদনপত্রসমূহ যাচাই-বাছাই ও অনুমোদন করুন"
-                >
-                  <span className="w-1.5 h-1.5 rounded-full bg-white animate-ping shrink-0" />
-                  <span>⏳ পেন্ডিং রিকোয়েস্ট</span>
-                  <span className="bg-white text-rose-900 text-[10px] font-mono font-black px-1.5 py-0.2 rounded-full ml-0.5">
-                    {users.filter((u: any) => u.samityStatus === 'pending' || (u.samityAppliedAt && u.samityStatus !== 'approved' && u.samityStatus !== 'rejected')).length}টি
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setShowAddMemberForm(!showAddMemberForm)}
-                  className={`flex-1 sm:flex-none px-3 py-1.5 text-[11px] font-black rounded-lg transition cursor-pointer flex items-center justify-center gap-1 ${
-                    showAddMemberForm
-                      ? 'bg-rose-50 hover:bg-rose-100 text-rose-600 border border-rose-200'
-                      : 'bg-[#00a884] hover:bg-[#009675] text-white shadow-xs active:scale-95'
-                  }`}
-                >
-                  {showAddMemberForm ? '✕ ফর্ম বন্ধ' : '➕ নতুন সদস্য নিবন্ধন'}
-                </button>
-              </div>
-            </div>
 
             {/* Collapsing New Member Registration Form */}
             {showAddMemberForm && (
@@ -2031,60 +2336,47 @@ export function AdminSamitySection(props: any) {
                 </form>
               </div>
             )}
-
-            {/* ========================================================================= */}
-            {/* 🏛️ COMPACT 4-SECTION MASTER MANAGEMENT & PROFILE EDIT SWITCH (MOVED BELOW) */}
-            {/* ========================================================================= */}
-            <div className="bg-gradient-to-r from-[#00a884] via-emerald-700 to-teal-800 border border-emerald-600 rounded-2xl p-2.5 sm:p-3 text-white shadow-sm space-y-2">
-              <div className="flex items-center justify-between gap-2 border-b border-white/15 pb-1.5">
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <span className="text-sm shrink-0">🏛️</span>
-                  <h3 className="text-[11px] sm:text-xs font-black text-amber-200 tracking-wide truncate">
-                    BNB ইনভেস্টর কোম্পানি ও সমবায় সমিতি মাস্টার ম্যানেজমেন্ট
-                  </h3>
-                </div>
-                <span className="text-[9px] font-bold text-emerald-100/90 shrink-0 hidden sm:inline">
-                  মাস্টার কন্ট্রোল হাব
-                </span>
               </div>
 
-              {/* 4 Interactive Hub Navigation Tabs - STRICT SINGLE LINE (4 Columns) */}
-              <div className="grid grid-cols-4 gap-1 p-1 bg-emerald-950/40 rounded-xl border border-white/15">
-                <button
-                  type="button"
-                  onClick={() => setHubTab('investments')}
-                  className="px-1 sm:px-2 py-1.5 rounded-lg text-[9.5px] sm:text-[11px] font-black transition flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap min-w-0 text-white hover:bg-white/20 active:scale-95"
-                >
-                  <span className="text-xs shrink-0">📈</span>
-                  <span className="truncate">১. আমাদের ইনভেস্ট</span>
-                </button>
+              {/* 5. Compact 4-Tab Master Management Bar (Footer strip of unified frame) */}
+              <div className="bg-[#007a5e] p-1.5">
+                <div className="grid grid-cols-4 gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setHubTab('investments')}
+                    className="px-1 sm:px-2 py-1.5 rounded-lg text-[10px] sm:text-[11px] font-black transition flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap min-w-0 text-white bg-white/10 hover:bg-white/20 active:scale-95"
+                  >
+                    <span className="text-xs shrink-0">📈</span>
+                    <span className="truncate">১. ইনভেস্ট</span>
+                  </button>
 
-                <button
-                  type="button"
-                  onClick={() => setHubTab('policy_rules')}
-                  className="px-1 sm:px-2 py-1.5 rounded-lg text-[9.5px] sm:text-[11px] font-black transition flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap min-w-0 text-white hover:bg-white/20 active:scale-95"
-                >
-                  <span className="text-xs shrink-0">📜</span>
-                  <span className="truncate">২. নিয়মাবলী</span>
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => setHubTab('policy_rules')}
+                    className="px-1 sm:px-2 py-1.5 rounded-lg text-[10px] sm:text-[11px] font-black transition flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap min-w-0 text-white bg-white/10 hover:bg-white/20 active:scale-95"
+                  >
+                    <span className="text-xs shrink-0">📜</span>
+                    <span className="truncate">২. নিয়মাবলী</span>
+                  </button>
 
-                <button
-                  type="button"
-                  onClick={() => setHubTab('fine_schedule')}
-                  className="px-1 sm:px-2 py-1.5 rounded-lg text-[9.5px] sm:text-[11px] font-black transition flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap min-w-0 text-white hover:bg-white/20 active:scale-95"
-                >
-                  <span className="text-xs shrink-0">⏰</span>
-                  <span className="truncate">৩. জরিমানা/তারিখ</span>
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => setHubTab('fine_schedule')}
+                    className="px-1 sm:px-2 py-1.5 rounded-lg text-[10px] sm:text-[11px] font-black transition flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap min-w-0 text-white bg-white/10 hover:bg-white/20 active:scale-95"
+                  >
+                    <span className="text-xs shrink-0">⏰</span>
+                    <span className="truncate">৩. জরিমানা</span>
+                  </button>
 
-                <button
-                  type="button"
-                  onClick={() => setHubTab('dividend_policy')}
-                  className="px-1 sm:px-2 py-1.5 rounded-lg text-[9.5px] sm:text-[11px] font-black transition flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap min-w-0 text-white hover:bg-white/20 active:scale-95"
-                >
-                  <span className="text-xs shrink-0">📊</span>
-                  <span className="truncate">৪. লভ্যাংশ/মুনাফা</span>
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => setHubTab('dividend_policy')}
+                    className="px-1 sm:px-2 py-1.5 rounded-lg text-[10px] sm:text-[11px] font-black transition flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap min-w-0 text-white bg-white/10 hover:bg-white/20 active:scale-95"
+                  >
+                    <span className="text-xs shrink-0">📊</span>
+                    <span className="truncate">৪. লভ্যাংশ</span>
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -2120,12 +2412,82 @@ export function AdminSamitySection(props: any) {
             {(() => {
               const isSamityMemberUser = (u: any) => isRegisteredSamityInvestor(u);
 
-              const samityRegisteredCount = users.filter(isSamityMemberUser).length;
+              const samityMembersOnly = users.filter(isSamityMemberUser);
+              const samityRegisteredCount = samityMembersOnly.length;
               const generalAppCount = users.filter(u => !isSamityMemberUser(u) && u.samityStatus !== 'pending' && u.approved !== false).length;
               const samityPendingCount = users.filter(u => u.samityStatus === 'pending' || u.approved === false).length;
 
+              let totalSamityDepositAll = 0;
+              let totalRegularSavingsAll = 0;
+              let totalExtraInvestAll = 0;
+              let totalSamityDueFineBar = 0;
+              let totalSamityUnpaidInstallmentBar = 0;
+              let totalSamityDueFineMembersBar = 0;
+
+              samityMembersOnly.forEach((u) => {
+                const s = getMemberSamitySummary(u, appConfig);
+                totalSamityDepositAll += s.totalDepositWithInvest;
+                totalRegularSavingsAll += s.regularSavingsOnly;
+                totalExtraInvestAll += s.totalExtraInvest;
+                totalSamityDueFineBar += s.totalDueFine;
+                totalSamityUnpaidInstallmentBar += s.unpaidInstallmentTotal;
+                if (s.totalDueFine > 0) totalSamityDueFineMembersBar += 1;
+              });
+
               return (
                 <div className="bg-white border border-slate-150 rounded-3xl p-3.5 sm:p-4.5 space-y-3.5 pb-12">
+
+                  {/* 2-Column Samity Balance Summary: Left Green (Total Deposit with Invest) | Right Red (Overdue & Late Fine 1 BDT/1000/day after 15th) */}
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div className="rounded-2xl border-2 border-emerald-300 bg-gradient-to-br from-emerald-50 via-white to-teal-50/70 p-2.5 sm:p-3 shadow-2xs flex flex-col justify-between">
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-[10px] sm:text-[11px] font-black text-emerald-900 leading-tight">
+                          💚 সমিতির মোট জমা (ইনভেস্ট সহ)
+                        </span>
+                        <span className="text-[8.5px] font-black bg-emerald-600 text-white px-1.5 py-0.5 rounded-md shrink-0">
+                          {samityRegisteredCount} জন
+                        </span>
+                      </div>
+                      <div className="mt-1.5">
+                        <div className="text-base sm:text-xl font-black font-mono tabular-nums text-emerald-950 tracking-tight">
+                          ৳{totalSamityDepositAll.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[9.5px] font-bold text-emerald-800">
+                          <span>সঞ্চয়: ৳{totalRegularSavingsAll.toLocaleString('en-US')}</span>
+                          <span>•</span>
+                          <span className="text-amber-700">এক্সট্রা ইনভেস্ট: ৳{totalExtraInvestAll.toLocaleString('en-US')}</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => setGeneralMemberFilterTab('late_fines')}
+                      className="text-left rounded-2xl border-2 border-rose-300 bg-gradient-to-br from-rose-50 via-white to-red-50/80 hover:border-rose-400 p-2.5 sm:p-3 shadow-2xs transition cursor-pointer flex flex-col justify-between"
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-[10px] sm:text-[11px] font-black text-rose-900 leading-tight">
+                          ⚠️ বকেয়া ও বিলম্ব জরিমানা
+                        </span>
+                        <span className="text-[8.5px] font-black bg-rose-600 text-white px-1.5 py-0.5 rounded-md shrink-0">
+                          হাজারে ৳{Math.max(1, Number(appConfig?.lateFineAmount) || 1)}/দিন
+                        </span>
+                      </div>
+                      <div className="mt-1.5">
+                        <div className="text-base sm:text-xl font-black font-mono tabular-nums text-rose-700 tracking-tight">
+                          ৳{totalSamityDueFineBar.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[9.5px] font-bold text-rose-800">
+                          <span>জরিমানা বকেয়া: {totalSamityDueFineMembersBar} জন</span>
+                          <span>•</span>
+                          <span>বকেয়া কিস্তি: ৳{totalSamityUnpaidInstallmentBar.toLocaleString('en-US')}</span>
+                        </div>
+                        <p className="text-[8.5px] font-extrabold text-rose-600 mt-0.5">
+                          ১৫ তারিখের ভিতরে পরিশোধ বাধ্যতামূলক • জরিমানা তালিকা দেখতে ক্লিক করুন →
+                        </p>
+                      </div>
+                    </button>
+                  </div>
 
                   <div className="flex flex-col sm:flex-row items-center justify-between gap-2.5">
                     <div className="w-full sm:flex-1 relative">
@@ -2232,8 +2594,39 @@ export function AdminSamitySection(props: any) {
                         .filter(isSwitchOffUser)
                         .reduce((sum, u) => sum + (Number(u.savings) || 0) + (Number(u.samityBalance) || 0), 0);
 
+                      const fineMapByUid: Record<string, ReturnType<typeof computeLateFineForMember>> = {};
+                      let totalDueFineAll = 0;
+                      let totalPaidFineAll = 0;
+                      let dueFineCountAll = 0;
+                      let paidFineCountAll = 0;
+                      let allFineCountAll = 0;
+                      users.forEach((u) => {
+                        const fm = computeLateFineForMember(u);
+                        fineMapByUid[u.uid] = fm;
+                        if (fm.hasDueFine) {
+                          totalDueFineAll += fm.dueFine;
+                          dueFineCountAll += 1;
+                        }
+                        if (fm.hasPaidFine) {
+                          totalPaidFineAll += fm.paidFineTotal;
+                          paidFineCountAll += 1;
+                        }
+                        if (fm.hasDueFine || fm.hasPaidFine) {
+                          allFineCountAll += 1;
+                        }
+                      });
+
                       const filtered = users
                         .filter((u) => {
+                          if (
+                            u.uid === 'admin_master' ||
+                            u.phone === '+8801111222233' ||
+                            u.name === 'Bangladesh BNB Administrator' ||
+                            (u as any).isArchivedDuplicate === true ||
+                            (u as any).status === 'archived_duplicate'
+                          ) {
+                            return false;
+                          }
                           const isSubAdmin = isSubAdminUser(u);
                           const isOwner = isOwnerUser(u);
                           const isShareholder = isShareholderUser(u);
@@ -2246,6 +2639,7 @@ export function AdminSamitySection(props: any) {
                           const isPaidCur = isPaidCurrentMonthUser(u);
                           const isDueCur = isDueCurrentMonthUser(u);
                           const isResetReq = isResetRequestedUser(u);
+                          const fm = fineMapByUid[u.uid];
 
                           if (generalMemberFilterTab === 'reset_requests' && !isResetReq) return false;
                           if (generalMemberFilterTab === 'switch_off' && !isSwOff) return false;
@@ -2259,28 +2653,52 @@ export function AdminSamitySection(props: any) {
                           if (generalMemberFilterTab === 'samity' && !isSamity) return false;
                           if (generalMemberFilterTab === 'paid_current_month' && !isPaidCur) return false;
                           if (generalMemberFilterTab === 'due_current_month' && !isDueCur) return false;
+                          if (generalMemberFilterTab === 'late_fines') {
+                            if (fineSubTab === 'due' && !fm?.hasDueFine) return false;
+                            if (fineSubTab === 'paid' && !fm?.hasPaidFine) return false;
+                            if (fineSubTab === 'all' && !(fm?.hasDueFine || fm?.hasPaidFine)) return false;
+                          }
 
                           if (!generalMemberSearch.trim()) return true;
                           const q = generalMemberSearch.toLowerCase();
                           return (
                             (u.name || '').toLowerCase().includes(q) ||
                             (u.phone || '').includes(q) ||
+                            (u.email || '').toLowerCase().includes(q) ||
                             (u.memberId || '').toLowerCase().includes(q)
                           );
                         })
                         .sort((a, b) => {
+                          if (generalMemberFilterTab === 'late_fines') {
+                            const fa = fineMapByUid[a.uid];
+                            const fb = fineMapByUid[b.uid];
+                            const scoreA = fineSubTab === 'paid' ? (fa?.paidFineTotal || 0) : (fa?.dueFine || 0) + (fa?.paidFineTotal || 0);
+                            const scoreB = fineSubTab === 'paid' ? (fb?.paidFineTotal || 0) : (fb?.dueFine || 0) + (fb?.paidFineTotal || 0);
+                            if (scoreB !== scoreA) return scoreB - scoreA;
+                          }
+                          const isAdminA = isOfficialAdminEmail(a.email);
+                          const isAdminB = isOfficialAdminEmail(b.email);
+
                           if (memberSortOrder === 'id_asc') {
-                            const numA = parseInt((a.memberId || '').replace(/\D/g, ''), 10) || 0;
-                            const numB = parseInt((b.memberId || '').replace(/\D/g, ''), 10) || 0;
-                            return numA - numB;
+                            if (isAdminA && !isAdminB) return -1;
+                            if (!isAdminA && isAdminB) return 1;
+                            const numA = parseInt((a.memberId || '').replace(/\D/g, ''), 10) || 99999999;
+                            const numB = parseInt((b.memberId || '').replace(/\D/g, ''), 10) || 99999999;
+                            if (numA !== numB) return numA - numB;
+                            return getUserCreationTimestampMs(a, a.uid) - getUserCreationTimestampMs(b, b.uid);
                           } else if (memberSortOrder === 'id_desc') {
+                            if (isAdminA && !isAdminB) return -1;
+                            if (!isAdminA && isAdminB) return 1;
                             const numA = parseInt((a.memberId || '').replace(/\D/g, ''), 10) || 0;
                             const numB = parseInt((b.memberId || '').replace(/\D/g, ''), 10) || 0;
-                            return numB - numA;
+                            if (numA !== numB) return numB - numA;
+                            return getUserCreationTimestampMs(b, b.uid) - getUserCreationTimestampMs(a, a.uid);
                           } else if (memberSortOrder === 'newest') {
-                            const timeA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
-                            const timeB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
-                            return timeB - timeA;
+                            const timeA = getUserCreationTimestampMs(a, a.uid);
+                            const timeB = getUserCreationTimestampMs(b, b.uid);
+                            const safeA = timeA === Number.MAX_SAFE_INTEGER ? 0 : timeA;
+                            const safeB = timeB === Number.MAX_SAFE_INTEGER ? 0 : timeB;
+                            return safeB - safeA;
                           } else {
                             const valA = (Number(a.balance) || 0) + (Number(a.savings) || 0) + (Number(a.telecomBalance) || 0) + (Number(a.superShopBalance) || 0);
                             const valB = (Number(b.balance) || 0) + (Number(b.savings) || 0) + (Number(b.telecomBalance) || 0) + (Number(b.superShopBalance) || 0);
@@ -2288,97 +2706,203 @@ export function AdminSamitySection(props: any) {
                           }
                         });
 
-                      if (filtered.length === 0) {
-                        return (
-                          <div className="text-center py-10 text-slate-400">
-                            <Users className="w-8 h-8 mx-auto mb-2 opacity-40" />
-                            <p className="text-xs font-black">নির্ধারিত ক্যাটাগরিতে কোনো সদস্য পাওয়া যায়নি!</p>
-                          </div>
-                        );
-                      }
-
                       return (
                         <div className="space-y-3">
+                          {/* ⏰ Automatic Late Fine Dashboard (16th onwards every month) */}
+                          {generalMemberFilterTab === 'late_fines' && (
+                            <div className="bg-white border-2 border-rose-200 rounded-2xl p-3 sm:p-3.5 space-y-2.5 shadow-2xs text-slate-900">
+                              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-rose-100 pb-2">
+                                <div>
+                                  <h4 className="font-black text-rose-900 text-xs sm:text-sm flex items-center gap-1.5">
+                                    <span>⏰</span>
+                                    <span>মাসিক অটো বিলম্ব জরিমানা খাতা ({lateFineCurMonthObj.name} {lateFineCurYear})</span>
+                                  </h4>
+                                  <p className="text-[10.5px] text-slate-600 font-bold mt-0.5">
+                                    প্রতি মাসের ১৫ তারিখের ভিতরে কিস্তি পরিশোধ বাধ্যতামূলক। ১৬ তারিখ থেকে প্রতিটি বকেয়া কিস্তির জন্য প্রতিদিন হাজারে ৳{Math.max(1, Number(appConfig?.lateFineAmount) || 1)} হারে (৳১,০০০-এ ৳১/দিন, ৳২,০০০-এ ৳২/দিন, ৳৩,০০০-এ ৳৩/দিন, ৳৫,০০০-এ ৳৫/দিন) অটো জরিমানা যুক্ত হয় (আজ {lateFineCurDay} তারিখ{lateFineCurDay >= 16 ? ` • ${lateFineCurDay - 15} দিন বিলম্ব` : ' • নিয়মিত সময়'})।
+                                  </p>
+                                </div>
+                                <button
+                                  type="button"
+                                  disabled={isSavingConfig}
+                                  onClick={handleToggleGlobalFineSystem}
+                                  className={`text-[10px] font-black px-2.5 py-1 rounded-lg border shrink-0 cursor-pointer transition active:scale-95 ${
+                                    appConfig?.autoFineEnabled !== false && appConfig?.lateFineEnabled !== false
+                                      ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-300'
+                                      : 'bg-rose-50 hover:bg-rose-100 text-rose-700 border-rose-300'
+                                  }`}
+                                  title="অটো জরিমানা সিস্টেম চালু বা বন্ধ করতে ক্লিক করুন"
+                                >
+                                  {appConfig?.autoFineEnabled !== false && appConfig?.lateFineEnabled !== false ? '🟢 অটো জরিমানা চালু (ক্লিক)' : '🔴 অটো জরিমানা বন্ধ (চালু করুন)'}
+                                </button>
+                              </div>
+
+                              {/* 3 KPI Summary Cards */}
+                              <div className="grid grid-cols-3 gap-1.5 sm:gap-2">
+                                <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-2 text-center">
+                                  <div className="text-[9.5px] font-black text-emerald-800">✅ জরিমানা পাওয়া গেছে</div>
+                                  <div className="text-sm sm:text-base font-black font-mono text-emerald-950 tabular-nums mt-0.5">
+                                    ৳{totalPaidFineAll.toLocaleString('en-US')}
+                                  </div>
+                                  <div className="text-[9px] font-bold text-emerald-700">{paidFineCountAll} জন সদস্য থেকে</div>
+                                </div>
+                                <div className="bg-rose-50 border border-rose-200 rounded-xl p-2 text-center">
+                                  <div className="text-[9.5px] font-black text-rose-800">⏳ জরিমানা বকেয়া আছে</div>
+                                  <div className="text-sm sm:text-base font-black font-mono text-rose-950 tabular-nums mt-0.5">
+                                    ৳{totalDueFineAll.toLocaleString('en-US')}
+                                  </div>
+                                  <div className="text-[9px] font-bold text-rose-700">{dueFineCountAll} জন সদস্যের কাছে</div>
+                                </div>
+                                <div className="bg-amber-50 border border-amber-200 rounded-xl p-2 text-center">
+                                  <div className="text-[9.5px] font-black text-amber-900">📊 মোট জরিমানা হিসাব</div>
+                                  <div className="text-sm sm:text-base font-black font-mono text-amber-950 tabular-nums mt-0.5">
+                                    ৳{(totalPaidFineAll + totalDueFineAll).toLocaleString('en-US')}
+                                  </div>
+                                  <div className="text-[9px] font-bold text-amber-800">{allFineCountAll} জন মোট</div>
+                                </div>
+                              </div>
+
+                              {/* Sub-filter Tabs */}
+                              <div className="grid grid-cols-3 gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setFineSubTab('due')}
+                                  className={`py-1.5 px-2 rounded-xl text-[10.5px] font-black border transition cursor-pointer ${
+                                    fineSubTab === 'due'
+                                      ? 'bg-rose-600 text-white border-rose-700 shadow-2xs'
+                                      : 'bg-rose-50/70 text-rose-800 border-rose-200 hover:bg-rose-100'
+                                  }`}
+                                >
+                                  ⏳ বকেয়া জরিমানা ({dueFineCountAll})
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setFineSubTab('paid')}
+                                  className={`py-1.5 px-2 rounded-xl text-[10.5px] font-black border transition cursor-pointer ${
+                                    fineSubTab === 'paid'
+                                      ? 'bg-[#007a5e] text-white border-[#006e55] shadow-2xs'
+                                      : 'bg-emerald-50/70 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                                  }`}
+                                >
+                                  ✅ পাওয়া গেছে ({paidFineCountAll})
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setFineSubTab('all')}
+                                  className={`py-1.5 px-2 rounded-xl text-[10.5px] font-black border transition cursor-pointer ${
+                                    fineSubTab === 'all'
+                                      ? 'bg-slate-800 text-white border-slate-900 shadow-2xs'
+                                      : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                                  }`}
+                                >
+                                  📋 সকল ({allFineCountAll})
+                                </button>
+                              </div>
+
+                              {fineFeedback && (
+                                <div className={`text-[11px] font-bold px-3 py-1.5 rounded-xl border ${
+                                  fineFeedback.type === 'ok'
+                                    ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
+                                    : 'bg-rose-50 text-rose-800 border-rose-200'
+                                }`}>
+                                  {fineFeedback.text}
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {filtered.length === 0 ? (
+                            <div className="text-center py-10 text-slate-400 bg-white rounded-2xl border border-slate-200">
+                              <Users className="w-8 h-8 mx-auto mb-2 opacity-40" />
+                              <p className="text-xs font-black">
+                                {generalMemberFilterTab === 'late_fines'
+                                  ? fineSubTab === 'paid'
+                                    ? 'এখনো কোনো সদস্যের কাছ থেকে জরিমানা আদায়ের রেকর্ড নেই।'
+                                    : 'বর্তমানে এই তালিকায় কোনো বকেয়া জরিমানা নেই!'
+                                  : 'নির্ধারিত ক্যাটাগরিতে কোনো সদস্য পাওয়া যায়নি!'}
+                              </p>
+                            </div>
+                          ) : (
+                            <>
                           {/* 📢 Contextual Banner for Switch OFF (25 Dec Refund) */}
                           {generalMemberFilterTab === 'switch_off' && (
-                            <div className="bg-gradient-to-r from-rose-950/90 via-slate-900 to-amber-950/90 border border-amber-500/40 rounded-2xl p-3 sm:p-3.5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2.5 text-xs text-white shadow-lg">
+                            <div className="bg-amber-50 border border-amber-300 rounded-2xl p-3 sm:p-3.5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2.5 text-xs text-slate-900 shadow-2xs">
                               <div className="flex items-center gap-2.5 min-w-0">
-                                <span className="text-amber-400 text-xl shrink-0">🛡️</span>
+                                <span className="text-amber-600 text-xl shrink-0">🛡️</span>
                                 <div>
-                                  <h4 className="font-black text-amber-300 text-xs sm:text-sm">
+                                  <h4 className="font-black text-amber-900 text-xs sm:text-sm">
                                     ২৫শে ডিসেম্বর রিফান্ড ফান্ড পলিসি ও সুইচ অফ সদস্য তালিকা
                                   </h4>
-                                  <p className="text-[11px] text-slate-300 leading-tight mt-0.5">
-                                    সুইচ অফ সদস্যদের জমাকৃত মোট <strong className="text-amber-300">৳{totalSwitchOffRefundAmount.toLocaleString('bn-BD')}</strong> টাকা আগামী <strong>২৫শে ডিসেম্বর</strong> কোনো প্রকার ফি ছাড়াই স্ব-স্ব মেইন ওয়ালেটে স্বয়ংক্রিয়ভাবে রিফান্ড প্রদান করা হবে।
+                                  <p className="text-[11px] text-slate-700 leading-tight mt-0.5">
+                                    সুইচ অফ সদস্যদের জমাকৃত মোট <strong className="text-amber-800">৳{totalSwitchOffRefundAmount.toLocaleString('bn-BD')}</strong> টাকা আগামী <strong>২৫শে ডিসেম্বর</strong> কোনো প্রকার ফি ছাড়াই স্ব-স্ব মেইন ওয়ালেটে স্বয়ংক্রিয়ভাবে রিফান্ড প্রদান করা হবে।
                                   </p>
                                 </div>
                               </div>
-                              <div className="bg-slate-950/90 border border-amber-500/40 px-3 py-1.5 rounded-xl shrink-0 flex items-center gap-2">
-                                <span className="text-[10px] text-amber-400 font-bold uppercase">মোট রিফান্ড তহবিলঃ</span>
-                                <span className="text-sm font-black text-amber-300 font-mono">৳{totalSwitchOffRefundAmount.toLocaleString('bn-BD')}</span>
+                              <div className="bg-white border border-amber-300 px-3 py-1.5 rounded-xl shrink-0 flex items-center gap-2">
+                                <span className="text-[10px] text-amber-800 font-bold uppercase">মোট রিফান্ড তহবিলঃ</span>
+                                <span className="text-sm font-black text-amber-900 font-mono tabular-nums">৳{totalSwitchOffRefundAmount.toLocaleString('bn-BD')}</span>
                               </div>
                             </div>
                           )}
 
                           {/* 📢 Contextual Banner for Password/PIN Reset Requests */}
                           {generalMemberFilterTab === 'reset_requests' && (
-                            <div className="bg-gradient-to-r from-rose-950/90 via-slate-900 to-rose-950/90 border border-rose-500/50 rounded-2xl p-3 sm:p-3.5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2.5 text-xs text-white shadow-lg">
+                            <div className="bg-rose-50 border border-rose-300 rounded-2xl p-3 sm:p-3.5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2.5 text-xs text-slate-900 shadow-2xs">
                               <div className="flex items-center gap-2.5 min-w-0">
-                                <span className="text-rose-400 text-xl shrink-0">🔒</span>
+                                <span className="text-rose-600 text-xl shrink-0">🔒</span>
                                 <div>
-                                  <h4 className="font-black text-rose-300 text-xs sm:text-sm">
+                                  <h4 className="font-black text-rose-900 text-xs sm:text-sm">
                                     পাসওয়ার্ড / পিন ও অ্যাপ লক রিসেট রিকোয়েস্ট তালিকা
                                   </h4>
-                                  <p className="text-[11px] text-slate-300 leading-tight mt-0.5">
+                                  <p className="text-[11px] text-slate-700 leading-tight mt-0.5">
                                     যেসব সদস্য পাসওয়ার্ড বা পিন ভুলে গিয়ে অ্যাপ লক আনলকের রিকোয়েস্ট পাঠিয়েছেন তাদের তালিকা নিচে প্রদর্শিত হচ্ছে।
                                   </p>
                                 </div>
                               </div>
-                              <div className="bg-slate-950/90 border border-rose-500/50 px-3 py-1.5 rounded-xl shrink-0 flex items-center gap-2">
-                                <span className="text-[10px] text-rose-300 font-bold uppercase">অপেক্ষমান রিকোয়েস্টঃ</span>
-                                <span className="text-sm font-black text-rose-200 font-mono">{filtered.length} জন</span>
+                              <div className="bg-white border border-rose-300 px-3 py-1.5 rounded-xl shrink-0 flex items-center gap-2">
+                                <span className="text-[10px] text-rose-700 font-bold uppercase">অপেক্ষমান রিকোয়েস্টঃ</span>
+                                <span className="text-sm font-black text-rose-800 font-mono tabular-nums">{filtered.length} জন</span>
                               </div>
                             </div>
                           )}
 
                           {/* 📢 Contextual Banner for Due Current Month */}
                           {generalMemberFilterTab === 'due_current_month' && (
-                            <div className="bg-gradient-to-r from-amber-950/90 via-slate-900 to-red-950/90 border border-amber-500/50 rounded-2xl p-3 sm:p-3.5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2.5 text-xs text-white shadow-lg">
+                            <div className="bg-amber-50 border border-amber-300 rounded-2xl p-3 sm:p-3.5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2.5 text-xs text-slate-900 shadow-2xs">
                               <div className="flex items-center gap-2.5 min-w-0">
-                                <span className="text-amber-400 text-xl shrink-0">⚠️</span>
+                                <span className="text-amber-600 text-xl shrink-0">⚠️</span>
                                 <div>
-                                  <h4 className="font-black text-amber-300 text-xs sm:text-sm">
+                                  <h4 className="font-black text-amber-900 text-xs sm:text-sm">
                                     রানি মাস সঞ্চয় কিস্তি অপরিশোধিত / বকেয়া সদস্য তালিকা
                                   </h4>
-                                  <p className="text-[11px] text-slate-300 leading-tight mt-0.5">
+                                  <p className="text-[11px] text-slate-700 leading-tight mt-0.5">
                                     যেসব সমবায় সদস্য চলমান মাসের নির্ধারিত সঞ্চয় কিস্তি এখনো জমা প্রদান করেননি তাদের তালিকা নিচে দেখানো হচ্ছে।
                                   </p>
                                 </div>
                               </div>
-                              <div className="bg-slate-950/90 border border-amber-500/50 px-3 py-1.5 rounded-xl shrink-0 flex items-center gap-2">
-                                <span className="text-[10px] text-amber-300 font-bold uppercase">মোট বকেয়া সদস্যঃ</span>
-                                <span className="text-sm font-black text-amber-200 font-mono">{filtered.length} জন</span>
+                              <div className="bg-white border border-amber-300 px-3 py-1.5 rounded-xl shrink-0 flex items-center gap-2">
+                                <span className="text-[10px] text-amber-800 font-bold uppercase">মোট বকেয়া সদস্যঃ</span>
+                                <span className="text-sm font-black text-amber-900 font-mono tabular-nums">{filtered.length} জন</span>
                               </div>
                             </div>
                           )}
 
                           {/* 📢 Contextual Banner for Paid Current Month */}
                           {generalMemberFilterTab === 'paid_current_month' && (
-                            <div className="bg-gradient-to-r from-emerald-950/90 via-slate-900 to-teal-950/90 border border-emerald-500/50 rounded-2xl p-3 sm:p-3.5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2.5 text-xs text-white shadow-lg">
+                            <div className="bg-emerald-50 border border-emerald-300 rounded-2xl p-3 sm:p-3.5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2.5 text-xs text-slate-900 shadow-2xs">
                               <div className="flex items-center gap-2.5 min-w-0">
-                                <span className="text-emerald-400 text-xl shrink-0">🟢</span>
+                                <span className="text-emerald-600 text-xl shrink-0">🟢</span>
                                 <div>
-                                  <h4 className="font-black text-emerald-300 text-xs sm:text-sm">
+                                  <h4 className="font-black text-emerald-900 text-xs sm:text-sm">
                                     রানি মাস সঞ্চয় কিস্তি পরিশোধিত সদস্য তালিকা
                                   </h4>
-                                  <p className="text-[11px] text-slate-300 leading-tight mt-0.5">
+                                  <p className="text-[11px] text-slate-700 leading-tight mt-0.5">
                                     চলমান মাস পর্যন্ত সফলভাবে সঞ্চয় কিস্তি জমা সম্পন্ন করা সকল সম্মানিত সদস্যের তালিকা।
                                   </p>
                                 </div>
                               </div>
-                              <div className="bg-slate-950/90 border border-emerald-500/50 px-3 py-1.5 rounded-xl shrink-0 flex items-center gap-2">
-                                <span className="text-[10px] text-emerald-300 font-bold uppercase">পরিশোধিত সদস্যঃ</span>
-                                <span className="text-sm font-black text-emerald-200 font-mono">{filtered.length} জন</span>
+                              <div className="bg-white border border-emerald-300 px-3 py-1.5 rounded-xl shrink-0 flex items-center gap-2">
+                                <span className="text-[10px] text-emerald-700 font-bold uppercase">পরিশোধিত সদস্যঃ</span>
+                                <span className="text-sm font-black text-emerald-900 font-mono tabular-nums">{filtered.length} জন</span>
                               </div>
                             </div>
                           )}
@@ -2484,8 +3008,8 @@ export function AdminSamitySection(props: any) {
                                         {/* 🔘 সুইচ অবস্থা ও নমিনি ব্যাজ */}
                                         <span className={`text-[8px] font-black px-1.5 py-0.2 rounded border shadow-2xs ${
                                           (u.samityAutoSavingsActive === false || u.samitySwitchStatus === 'OFF' || u.samityDeactivateStatus === 'self_opted_out')
-                                            ? 'bg-rose-950 text-rose-200 border-rose-500'
-                                            : 'bg-emerald-950 text-emerald-200 border-emerald-600'
+                                            ? 'bg-rose-50 text-rose-700 border-rose-300'
+                                            : 'bg-emerald-100 text-emerald-800 border-emerald-300'
                                         }`}>
                                           {(u.samityAutoSavingsActive === false || u.samitySwitchStatus === 'OFF' || u.samityDeactivateStatus === 'self_opted_out')
                                             ? '🔴 সুইচ OFF'
@@ -2536,7 +3060,7 @@ export function AdminSamitySection(props: any) {
 
                                   {/* Status & ID Badges */}
                                   <div className="text-right flex flex-col items-end gap-1 shrink-0">
-                                    {u.uid === 'admin_master' || u.phone === '+8801111222233' || u.memberId === 'MAIN_ADMIN' ? (
+                                    {isOfficialAdminEmail(u.email) ? (
                                       <span className="text-[9px] font-black px-2 py-0.5 rounded-md inline-block uppercase leading-none font-mono shadow-2xs bg-purple-700 text-white">
                                         👑 মেইন এডমিন
                                       </span>
@@ -2555,7 +3079,7 @@ export function AdminSamitySection(props: any) {
                                   </div>
                                 </div>
 
-                                {/* Quick Wallet Balances Panel */}
+                                {/* Quick Wallet Balances Panel (with Samity Deposit incl. Invest & Due Fine) */}
                                 <div className="bg-white/90 border border-slate-200/80 rounded-xl p-2 grid grid-cols-3 gap-1 text-center shadow-2xs">
                                   <div>
                                     <span className="text-[8.5px] font-bold text-slate-500 block uppercase leading-none">
@@ -2564,14 +3088,26 @@ export function AdminSamitySection(props: any) {
                                     <span className="text-xs font-black text-slate-900 block mt-0.5">৳{getUserMainWalletBalance(u).toLocaleString('bn-BD')}</span>
                                   </div>
                                   <div>
-                                    <span className="text-[8.5px] font-bold text-slate-500 block uppercase leading-none">শেয়ার সঞ্চয়</span>
-                                    <span className="text-xs font-black text-emerald-700 block mt-0.5">৳{(u.savings || 0).toLocaleString('bn-BD')}</span>
+                                    <span className="text-[8.5px] font-bold text-emerald-700 block uppercase leading-none">সমিতি জমা (ইনভেস্ট সহ)</span>
+                                    <span className="text-xs font-black text-emerald-700 block mt-0.5">
+                                      ৳{(fineMapByUid[u.uid]?.totalDepositWithInvest ?? (u.savings || 0)).toLocaleString('bn-BD')}
+                                    </span>
+                                    {(fineMapByUid[u.uid]?.totalExtraInvest || 0) > 0 && (
+                                      <span className="text-[8px] font-bold text-amber-700 block">
+                                        ইনভেস্ট: ৳{fineMapByUid[u.uid].totalExtraInvest.toLocaleString('bn-BD')}
+                                      </span>
+                                    )}
                                   </div>
                                   <div>
-                                    <span className="text-[8.5px] font-bold text-slate-500 block uppercase leading-none">বকেয়া ঋণ</span>
-                                    <span className={`text-xs font-black block mt-0.5 ${u.dueLoan > 0 ? 'text-rose-600' : 'text-slate-500'}`}>
-                                      ৳{(u.dueLoan || 0).toLocaleString('bn-BD')}
+                                    <span className="text-[8.5px] font-bold text-rose-700 block uppercase leading-none">বকেয়া জরিমানা</span>
+                                    <span className={`text-xs font-black block mt-0.5 ${(fineMapByUid[u.uid]?.dueFine || 0) > 0 ? 'text-rose-600' : 'text-slate-500'}`}>
+                                      ৳{(fineMapByUid[u.uid]?.dueFine || 0).toLocaleString('bn-BD')}
                                     </span>
+                                    {(fineMapByUid[u.uid]?.unpaidMonthsCount || 0) > 0 && (
+                                      <span className="text-[8px] font-bold text-rose-600 block">
+                                        {fineMapByUid[u.uid].unpaidMonthsCount} মাস বকেয়া
+                                      </span>
+                                    )}
                                   </div>
                                 </div>
 
@@ -2583,31 +3119,135 @@ export function AdminSamitySection(props: any) {
                                   <span className="bg-amber-50 border border-amber-100 text-amber-900 px-1.5 py-0.2 rounded">
                                     🛒 শপ ওয়ালেটঃ ৳{(u.superShopBalance || 0).toLocaleString('bn-BD')}
                                   </span>
-                                  <span className="bg-slate-100 border border-slate-200 text-slate-700 px-1.5 py-0.2 rounded uppercase">
-                                    🛡️ {u.role === 'admin' ? 'মাস্টার এডমিন' : u.role === 'sub_admin' ? 'ছাপ এডমিন' : 'কো-অপারেティブ সদস্য'}
+                                  {(u.dueLoan || 0) > 0 && (
+                                    <span className="bg-rose-50 border border-rose-200 text-rose-800 px-1.5 py-0.2 rounded">
+                                      💳 বকেয়া ঋণঃ ৳{(u.dueLoan || 0).toLocaleString('bn-BD')}
+                                    </span>
+                                  )}
+                                  <span className={`border px-1.5 py-0.2 rounded uppercase ${
+                                    isOfficialAdminEmail(u.email)
+                                      ? 'bg-purple-100 border-purple-300 text-purple-900 font-black'
+                                      : 'bg-slate-100 border-slate-200 text-slate-700'
+                                  }`}>
+                                    🛡️ {isOfficialAdminEmail(u.email) ? 'অফিসিয়াল মেইন এডমিন (Gmail OTP + PIN)' : u.role === 'sub_admin' ? 'সাব-এডমিন' : 'কো-অপারেটিভ সদস্য'}
                                   </span>
                                 </div>
 
+                                {/* ⏰ Late Fine Details & Admin Actions Box (shown in Late Fines tab or when member has due/paid fine) */}
+                                {(generalMemberFilterTab === 'late_fines' || (fineMapByUid[u.uid]?.hasDueFine)) && (() => {
+                                  const fm = fineMapByUid[u.uid];
+                                  if (!fm || (!fm.hasDueFine && !fm.hasPaidFine)) return null;
+                                  const isBusy = fineActionUid === u.uid;
+                                  return (
+                                    <div className="bg-rose-50/80 border border-rose-200 rounded-xl p-2 space-y-1.5 text-left">
+                                      <div className="flex items-center justify-between gap-1.5 flex-wrap">
+                                        <span className="text-[10.5px] font-black text-rose-900">
+                                          ⏰ বিলম্ব জরিমানা ({fm.activeDailyFineRate > 0 ? `চলমান +৳${fm.activeDailyFineRate}/দিন` : `হাজারে ৳${fm.ratePerThousand}/দিন • ৳${fm.dailyFineRate}/দিন`})
+                                        </span>
+                                        <div className="flex items-center gap-1 flex-wrap">
+                                          {fm.hasDueFine && (
+                                            <span className="text-[10px] font-black font-mono bg-rose-600 text-white px-2 py-0.5 rounded-md">
+                                              বকেয়া: ৳{fm.dueFine.toLocaleString('bn-BD')} ({fm.daysLate > 0 ? `${fm.daysLate} দিন` : 'ম্যানুয়াল'})
+                                            </span>
+                                          )}
+                                          {fm.hasPaidFine && (
+                                            <span className="text-[10px] font-black font-mono bg-emerald-600 text-white px-2 py-0.5 rounded-md">
+                                              আদায়: ৳{fm.paidFineTotal.toLocaleString('bn-BD')}
+                                            </span>
+                                          )}
+                                        </div>
+                                      </div>
+
+                                      {(fm.overdueMonthsForFine.length > 0 || fm.frozenFinesDue.length > 0 || fm.manualDueFine > 0) && (
+                                        <div className="flex flex-wrap gap-1">
+                                          {fm.overdueMonthsForFine.map((om) => (
+                                            <span key={om.monthKey} className="text-[9px] font-bold bg-white border border-rose-200 text-rose-800 px-1.5 py-0.5 rounded-md">
+                                              {om.name}: {om.daysLate} দিন = ৳{om.fineAmount}
+                                            </span>
+                                          ))}
+                                          {fm.frozenFinesDue.map((ff) => (
+                                            <span key={ff.id} className="text-[9px] font-bold bg-amber-50 border border-amber-300 text-amber-900 px-1.5 py-0.5 rounded-md">
+                                              🔒 {ff.monthLabel}: স্থির ৳{ff.amount}
+                                            </span>
+                                          ))}
+                                          {fm.manualDueFine > 0 && (
+                                            <span className="text-[9px] font-bold bg-amber-50 border border-amber-200 text-amber-900 px-1.5 py-0.5 rounded-md">
+                                              এডমিন নির্ধারিত: ৳{fm.manualDueFine}
+                                            </span>
+                                          )}
+                                        </div>
+                                      )}
+
+                                      {fm.paidList.length > 0 && (
+                                        <div className="space-y-1">
+                                          {fm.paidList.slice(0, 3).map((pf) => (
+                                            <div key={pf.id} className="flex items-center justify-between bg-white px-2 py-1 rounded-lg border border-emerald-200 text-[9.5px] font-bold text-slate-700">
+                                              <span className="truncate">✅ {pf.monthLabel} • {pf.method}</span>
+                                              <span className="font-mono font-black text-emerald-700 shrink-0 ml-1">৳{pf.amount}</span>
+                                            </div>
+                                          ))}
+                                        </div>
+                                      )}
+
+                                      {fm.hasDueFine && (
+                                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 pt-0.5">
+                                          <button
+                                            type="button"
+                                            disabled={isBusy}
+                                            onClick={() => handleSendMemberLateFineNotice(u, fm.summary)}
+                                            className="py-1.5 px-1.5 bg-amber-500 hover:bg-amber-600 disabled:opacity-50 text-slate-950 text-[9.5px] font-black rounded-lg transition cursor-pointer truncate"
+                                          >
+                                            {isBusy ? '...' : '📩 সতর্কতা নোটিশ'}
+                                          </button>
+                                          <button
+                                            type="button"
+                                            disabled={isBusy}
+                                            onClick={() => handleCollectMemberLateFine(u, fm.dueFine, fm.daysLate, 'wallet', fm.overdueMonthsForFine)}
+                                            className="py-1.5 px-1.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-[9.5px] font-black rounded-lg transition cursor-pointer truncate"
+                                          >
+                                            {isBusy ? '...' : '⚡ ওয়ালেট কর্তন'}
+                                          </button>
+                                          <button
+                                            type="button"
+                                            disabled={isBusy}
+                                            onClick={() => handleCollectMemberLateFine(u, fm.dueFine, fm.daysLate, 'cash', fm.overdueMonthsForFine)}
+                                            className="py-1.5 px-1.5 bg-[#007a5e] hover:bg-[#006e55] disabled:opacity-50 text-white text-[9.5px] font-black rounded-lg transition cursor-pointer truncate"
+                                          >
+                                            ✅ নগদ আদায়
+                                          </button>
+                                          <button
+                                            type="button"
+                                            disabled={isBusy}
+                                            onClick={() => handleWaiveMemberLateFine(u, fm.overdueMonthsForFine)}
+                                            className="py-1.5 px-1.5 bg-white hover:bg-slate-100 disabled:opacity-50 text-slate-700 border border-slate-300 text-[9.5px] font-black rounded-lg transition cursor-pointer truncate"
+                                          >
+                                            🛡️ মওকুফ
+                                          </button>
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })()}
+
                                  {/* Samity Switch Status & Admin Action Box */}
                                  {(u.samityAutoSavingsActive === false || u.samityDeactivateStatus === 'self_opted_out' || u.samitySwitchStatus === 'OFF') ? (
-                                   <div className="bg-gradient-to-r from-rose-950 via-slate-950 to-amber-950 border-2 border-rose-500/80 rounded-xl p-2.5 text-left space-y-2 text-white shadow-md">
+                                   <div className="bg-rose-50 border border-rose-300 rounded-xl p-2.5 text-left space-y-2 text-slate-900 shadow-2xs">
                                      <div className="flex items-center justify-between flex-wrap gap-1">
-                                       <span className="text-[11px] font-black text-rose-300 flex items-center gap-1.5">
-                                         <span className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-ping" />
+                                       <span className="text-[11px] font-black text-rose-700 flex items-center gap-1.5">
                                          ⏸️ সঞ্চয় বন্ধ ও টাকা উত্তোলন আবেদন
                                        </span>
-                                       <span className="text-[10px] font-mono font-black text-amber-300 bg-black/40 px-2 py-0.5 rounded border border-amber-500/40">
+                                       <span className="text-[10px] font-mono font-black text-amber-800 bg-amber-50 px-2 py-0.5 rounded border border-amber-300">
                                          জমানো মোট: ৳{(Number(u.savings !== undefined ? u.savings : (u as any).dpsBalance) || 0).toLocaleString('bn-BD')} টাকা
                                        </span>
                                      </div>
                                      {u.samityOptOutReason && (
-                                       <div className="bg-black/30 p-1.5 rounded-lg border border-amber-500/20 text-[10px] text-amber-200 leading-tight">
-                                         <strong className="text-amber-400">📝 আবেদনের কারণ:</strong> "{u.samityOptOutReason}"
+                                       <div className="bg-white p-1.5 rounded-lg border border-amber-200 text-[10px] text-slate-700 leading-tight">
+                                         <strong className="text-amber-800">📝 আবেদনের কারণ:</strong> "{u.samityOptOutReason}"
                                        </div>
                                      )}
 
                                      {/* 🚀 Interactive Action Buttons for Admin */}
-                                     <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-rose-900/60">
+                                     <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-rose-200">
                                        {(Number(u.savings !== undefined ? u.savings : (u as any).dpsBalance) || 0) > 0 ? (
                                          <>
                                            {/* Button 1: Refund to Main Wallet */}
@@ -2615,7 +3255,7 @@ export function AdminSamitySection(props: any) {
                                              type="button"
                                              disabled={processingRefundUid === u.uid}
                                              onClick={() => handleApproveSamityRefund(u)}
-                                             className="flex-1 py-1.5 px-2 bg-emerald-600 hover:bg-emerald-500 text-white font-black text-[10.5px] rounded-lg transition cursor-pointer shadow-xs flex items-center justify-center gap-1 disabled:opacity-50 active:scale-95"
+                                             className="flex-1 py-1.5 px-2 bg-[#007a5e] hover:bg-[#00664e] text-white font-black text-[10.5px] rounded-lg transition cursor-pointer shadow-xs flex items-center justify-center gap-1 disabled:opacity-50 active:scale-95"
                                              title="জমানো টাকা মেইন ওয়ালেটে রিফান্ড অনুমোদন করুন"
                                            >
                                              <span>✅ মেইন ব্যালেন্সে রিফান্ড অনুমোদন</span>
@@ -2626,14 +3266,14 @@ export function AdminSamitySection(props: any) {
                                              type="button"
                                              disabled={processingRefundUid === u.uid}
                                              onClick={() => handleApproveSamityCashPayout(u)}
-                                             className="py-1.5 px-2 bg-amber-700 hover:bg-amber-600 text-amber-100 font-black text-[10.5px] rounded-lg transition cursor-pointer border border-amber-500/60 flex items-center justify-center gap-1 disabled:opacity-50 active:scale-95"
+                                             className="py-1.5 px-2 bg-amber-500 hover:bg-amber-600 text-slate-950 font-black text-[10.5px] rounded-lg transition cursor-pointer border border-amber-400 flex items-center justify-center gap-1 disabled:opacity-50 active:scale-95"
                                              title="সরাসরি ক্যাশ দিয়ে একাউন্ট সেটেল করুন"
                                            >
                                              <span>💵 ক্যাশ প্রদান ও সেটেল</span>
                                            </button>
                                          </>
                                        ) : (
-                                         <div className="text-[10px] text-emerald-300 font-bold bg-emerald-950/60 px-2 py-1 rounded border border-emerald-700/60 flex items-center gap-1">
+                                         <div className="text-[10px] text-emerald-800 font-bold bg-emerald-50 px-2 py-1 rounded border border-emerald-200 flex items-center gap-1">
                                            <span>✓</span>
                                            <span>সঞ্চয় রিফান্ড / সেটেল সম্পন্ন হয়েছে (ব্যালেন্স ৳০)</span>
                                          </div>
@@ -2643,7 +3283,7 @@ export function AdminSamitySection(props: any) {
                                        <button
                                          type="button"
                                          onClick={() => handleReactivateSamitySavings(u)}
-                                         className="py-1.5 px-2 bg-sky-800 hover:bg-sky-700 text-white font-bold text-[10.5px] rounded-lg transition cursor-pointer flex items-center justify-center gap-1 active:scale-95"
+                                         className="py-1.5 px-2 bg-sky-600 hover:bg-sky-700 text-white font-bold text-[10.5px] rounded-lg transition cursor-pointer flex items-center justify-center gap-1 active:scale-95"
                                          title="পুনরায় অটো সঞ্চয় সচল করুন"
                                        >
                                          <span>🔄 পুনরায় চালু (ON)</span>
@@ -2653,7 +3293,7 @@ export function AdminSamitySection(props: any) {
                                        <button
                                          type="button"
                                          onClick={() => handleRejectSamityOptOut(u)}
-                                         className="py-1.5 px-2 bg-rose-900 hover:bg-rose-800 text-rose-200 font-bold text-[10.5px] rounded-lg transition cursor-pointer border border-rose-700/60 active:scale-95"
+                                         className="py-1.5 px-2 bg-white hover:bg-rose-100 text-rose-700 font-bold text-[10.5px] rounded-lg transition cursor-pointer border border-rose-300 active:scale-95"
                                          title="আবেদন বাতিল করুন"
                                        >
                                          <span>❌ বাতিল</span>
@@ -2661,53 +3301,52 @@ export function AdminSamitySection(props: any) {
 
                                        <a
                                          href={`tel:${u.phone}`}
-                                         className="py-1.5 px-2 bg-slate-800 hover:bg-slate-700 text-white font-bold text-[10.5px] rounded-lg transition cursor-pointer flex items-center gap-1"
+                                         className="py-1.5 px-2 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 font-bold text-[10.5px] rounded-lg transition cursor-pointer flex items-center gap-1"
                                        >
                                          <span>📞 কল</span>
                                        </a>
                                      </div>
                                    </div>
                                  ) : u.samityOptInReason ? (
-                                   <div className="bg-teal-950/80 border border-teal-500/40 rounded-xl p-1.5 text-left text-teal-200 text-[9.5px]">
-                                     <span className="font-bold text-teal-400">🔄 সচল কারণ:</span> "{u.samityOptInReason}"
+                                   <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-1.5 text-left text-emerald-900 text-[9.5px]">
+                                     <span className="font-bold text-[#007a5e]">🔄 সচল কারণ:</span> "{u.samityOptInReason}"
                                    </div>
                                  ) : null}
 
                                 {/* 🚨 পেন্ডিং পাসওয়ার্ড / পিন / অ্যাপ লক রিসেট বক্স */}
                                  {(u.appLockResetRequested || u.appLockResetStatus === 'pending' || u.forgotPinRequested || u.pinResetRequested) && (
-                                   <div className="bg-gradient-to-r from-rose-950 to-slate-950 border-2 border-rose-500 rounded-xl p-2.5 text-white space-y-2 shadow-md">
+                                   <div className="bg-rose-50 border border-rose-300 rounded-xl p-2.5 text-slate-900 space-y-2 shadow-2xs">
                                      <div className="flex items-center justify-between">
-                                       <span className="text-[10.5px] font-black text-rose-300 flex items-center gap-1.5">
-                                         <span className="w-2 h-2 rounded-full bg-rose-500 animate-ping" />
-                                         🔒 পাসওয়ার্ড / পিন ভুলে গেছেন (লক রিকোয়েস্ট)
+                                       <span className="text-[10.5px] font-black text-rose-700 flex items-center gap-1.5">
+                                         🔒 পাসওয়ার্ড / পিন আনলক রিকোয়েস্ট
                                        </span>
                                        {u.appLockResetRequestedAt && (
-                                         <span className="text-[8.5px] text-slate-400 font-mono">
+                                         <span className="text-[8.5px] text-slate-500 font-mono">
                                            🕒 {new Date(u.appLockResetRequestedAt).toLocaleTimeString('bn-BD')}
                                          </span>
                                        )}
                                      </div>
-                                     <p className="text-[10px] text-rose-200/90 leading-tight">
-                                       সদস্য পাসওয়ার্ড/পিন মনে নেই বলে রিকোয়েস্ট পাঠিয়েছেন। অনুমোদন দিলে অ্যাপ তাৎক্ষণিক আনলক হবে এবং পিন <strong className="text-amber-300">১২৩৪</strong> এ রিসেট হবে।
+                                     <p className="text-[10px] text-rose-800 leading-tight">
+                                       সদস্য লক খোলার রিকোয়েস্ট পাঠিয়েছেন। অনুমোদন দিলে অ্যাপ তাৎক্ষণিক আনলক হবে (তাঁর নিজস্ব পিন অপরিবর্তিত থাকবে)।
                                      </p>
-                                     <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-rose-900/60">
+                                     <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-rose-200">
                                        <button
                                          type="button"
                                          onClick={() => handleApproveAppLockReset(u)}
-                                         className="flex-1 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white font-black text-[10.5px] rounded-lg transition cursor-pointer shadow-xs flex items-center justify-center gap-1"
+                                         className="flex-1 py-1.5 bg-[#007a5e] hover:bg-[#00664e] text-white font-black text-[10.5px] rounded-lg transition cursor-pointer shadow-xs flex items-center justify-center gap-1"
                                        >
-                                         <span>✓ অনুমোদন ও আনলক (পিন ১২৩৪)</span>
+                                         <span>✓ অনুমোদন ও আনলক</span>
                                        </button>
                                        <button
                                          type="button"
                                          onClick={() => handleRejectAppLockReset(u)}
-                                         className="px-2 py-1.5 bg-rose-900 hover:bg-rose-800 text-rose-200 font-bold text-[10.5px] rounded-lg transition cursor-pointer border border-rose-700/60"
+                                         className="px-2 py-1.5 bg-white hover:bg-rose-100 text-rose-700 font-bold text-[10.5px] rounded-lg transition cursor-pointer border border-rose-300"
                                        >
                                          ❌ বাতিল
                                        </button>
                                        <a
                                          href={`tel:${u.phone}`}
-                                         className="px-2.5 py-1.5 bg-sky-800 hover:bg-sky-700 text-white font-bold text-[10.5px] rounded-lg transition cursor-pointer flex items-center gap-1"
+                                         className="px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 font-bold text-[10.5px] rounded-lg transition cursor-pointer flex items-center gap-1"
                                        >
                                          <span>📞 কল</span>
                                        </a>
@@ -2716,30 +3355,30 @@ export function AdminSamitySection(props: any) {
                                  )}
 
                                  {/* 🔐 সদস্য সিকিউরিটি ও লাস্ট গোপন অ্যাপ লক পাসওয়ার্ড বার */}
-                                <div className="bg-slate-900 text-white border border-slate-800 rounded-xl p-2 space-y-1.5 shadow-2xs text-left">
+                                <div className="bg-white text-slate-900 border border-emerald-200 rounded-xl p-2 space-y-1.5 shadow-2xs text-left">
                                   <div className="flex items-center justify-between gap-1 text-[10px]">
                                     <div className="flex items-center gap-1.5 font-mono">
-                                      <span className="text-amber-400 font-bold">🔑 পিন:</span>
-                                      <span className="font-black bg-slate-800 px-1.5 py-0.5 rounded text-amber-300 border border-slate-700 tracking-wider">
-                                        {u.pin || '1234'}
+                                      <span className="text-emerald-800 font-bold">🔑 পিন:</span>
+                                      <span className="font-black bg-emerald-50 px-1.5 py-0.5 rounded text-[#007a5e] border border-emerald-200 tracking-wider tabular-nums">
+                                        {u.pin ? u.pin : ((u as any).pinHash || (u as any).pinSet ? 'সেট করা (••••)' : 'সেট করা নেই')}
                                       </span>
                                     </div>
                                     <div className="flex items-center gap-1">
                                       <span className={`text-[8.5px] font-black px-1.5 py-0.5 rounded flex items-center gap-1 ${
                                         u.isAppLocked 
-                                          ? 'bg-rose-900/90 text-rose-200 border border-rose-600 animate-pulse' 
-                                          : 'bg-emerald-950 text-emerald-300 border border-emerald-700/60'
+                                          ? 'bg-rose-50 text-rose-700 border border-rose-300' 
+                                          : 'bg-emerald-50 text-emerald-800 border border-emerald-200'
                                       }`}>
                                         {u.isAppLocked ? '🔒 লক সক্রিয়' : '🔓 আনলক'}
                                       </span>
                                     </div>
                                   </div>
 
-                                  <div className="flex items-center justify-between gap-1 text-[10px] pt-1 border-t border-slate-800/80">
+                                  <div className="flex items-center justify-between gap-1 text-[10px] pt-1 border-t border-emerald-100">
                                     <div className="flex items-center gap-1.5 min-w-0">
-                                      <span className="text-cyan-300 font-bold shrink-0">🔒 লাস্ট লক পাসওয়ার্ড:</span>
+                                      <span className="text-slate-600 font-bold shrink-0">🔒 লাস্ট লক পাসওয়ার্ড:</span>
                                       {u.appLockCode ? (
-                                        <span className="font-mono font-black text-cyan-200 bg-cyan-950/90 px-1.5 py-0.5 rounded border border-cyan-700/60 truncate">
+                                        <span className="font-mono font-black text-emerald-900 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200 truncate">
                                           {showAppLockCodeMap[u.uid || u.id || (u as any).docId] ? u.appLockCode : '••••••'}
                                         </span>
                                       ) : (
@@ -2755,7 +3394,7 @@ export function AdminSamitySection(props: any) {
                                             const uidKey = u.uid || u.id || (u as any).docId;
                                             setShowAppLockCodeMap(prev => ({ ...prev, [uidKey]: !prev[uidKey] }));
                                           }}
-                                          className="p-1 text-slate-400 hover:text-white bg-slate-800 hover:bg-slate-700 rounded transition cursor-pointer text-[9px]"
+                                          className="p-1 text-emerald-800 hover:text-emerald-950 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded transition cursor-pointer text-[9px]"
                                           title="পাসওয়ার্ড দেখুন/লুকান"
                                         >
                                           {showAppLockCodeMap[u.uid || u.id || (u as any).docId] ? '🙈' : '👁️'}
@@ -2770,7 +3409,7 @@ export function AdminSamitySection(props: any) {
                                               setTimeout(() => setCopiedAppLockUid(null), 2000);
                                             }
                                           }}
-                                          className="px-1.5 py-0.5 bg-cyan-800 hover:bg-cyan-700 text-cyan-100 font-bold rounded text-[9px] transition cursor-pointer flex items-center gap-0.5"
+                                          className="px-1.5 py-0.5 bg-[#007a5e] hover:bg-[#00664e] text-white font-bold rounded text-[9px] transition cursor-pointer flex items-center gap-0.5"
                                           title="পাসওয়ার্ড কপি করুন"
                                         >
                                           {copiedAppLockUid === (u.uid || u.id || (u as any).docId) ? '✓ কপিড' : '📋 কপি'}
@@ -2780,12 +3419,12 @@ export function AdminSamitySection(props: any) {
                                   </div>
 
                                   {u.isAppLocked && (
-                                    <div className="pt-1 flex items-center justify-between gap-1 border-t border-slate-800/80">
-                                      <span className="text-[9px] text-amber-300/90 font-medium">গ্রাহক লক খুলতে না পারলে:</span>
+                                    <div className="pt-1 flex items-center justify-between gap-1 border-t border-emerald-100">
+                                      <span className="text-[9px] text-amber-800 font-medium">গ্রাহক লক খুলতে না পারলে:</span>
                                       <button
                                         type="button"
                                         onClick={() => handleAdminInstantUnlockUser(u)}
-                                        className="px-2 py-0.5 bg-emerald-600 hover:bg-emerald-500 text-white font-black text-[9px] rounded-md transition cursor-pointer shadow-2xs"
+                                        className="px-2 py-0.5 bg-[#007a5e] hover:bg-[#00664e] text-white font-black text-[9px] rounded-md transition cursor-pointer shadow-2xs"
                                       >
                                         🔓 সরাসরি আনলক করুন
                                       </button>
@@ -2794,11 +3433,11 @@ export function AdminSamitySection(props: any) {
                                 </div>
 
                                 {/* Actions Bar */}
-                                <div className="flex gap-1.5 pt-1.5 border-t border-slate-200/80">
+                                <div className="flex gap-1.5 pt-1.5 border-t border-emerald-200/70">
                                   <button
                                     type="button"
                                     onClick={() => openUserEditModal(u)}
-                                    className="flex-1 py-1.5 bg-slate-900 hover:bg-slate-800 text-white font-black text-[11px] rounded-lg transition cursor-pointer text-center flex items-center justify-center gap-1 active:scale-98 shadow-2xs"
+                                    className="flex-1 py-1.5 bg-[#007a5e] hover:bg-[#00664e] text-white font-black text-[11px] rounded-lg transition cursor-pointer text-center flex items-center justify-center gap-1 active:scale-98 shadow-2xs"
                                   >
                                     ✏️ তথ্য ও ব্যালেন্স সংশোধন
                                   </button>
@@ -2815,6 +3454,8 @@ export function AdminSamitySection(props: any) {
                             );
                           })}
                           </div>
+                            </>
+                          )}
                         </div>
                       );
                     })()}

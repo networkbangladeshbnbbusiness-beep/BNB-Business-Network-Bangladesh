@@ -9,6 +9,8 @@ import { NotificationInboxModal, isGeneralTransactionNotif, isOtpNotification } 
 import { BNBVirtualAssistant } from './BNBVirtualAssistant';
 import TransactionExchangeIcon from './TransactionExchangeIcon';
 import { filterTransactionsLast60Days, cleanupExpiredTransactions } from '../lib/transactionCleanup';
+import { toEnglishDigits, t as i18nT, Language } from '../lib/i18n';
+import { translateBnbText } from '../lib/bnbTranslator';
 import { db } from '../lib/firebase';
 import { 
   SamityIcon,
@@ -614,9 +616,12 @@ export const Dashboard = React.memo(function Dashboard({
     bottomNavClass += "pb-[env(safe-area-inset-bottom,4px)] pt-1 px-3"; // medium
   }
 
-  // Comprehensive Bilingual Translation helper
+  const activeLang: Language = appLanguage === 'en' ? 'en' : 'bn';
+
+  // Comprehensive Bilingual Translation helper backed by global bnbTranslator & i18n
   const t = (str: string) => {
-    if (appLanguage === 'en') {
+    if (!str) return '';
+    if (activeLang === 'en') {
       const dict: Record<string, string> = {
         // App Core Labels & Tabs
         'হোম': 'Home',
@@ -660,8 +665,8 @@ export const Dashboard = React.memo(function Dashboard({
         'পেমেন্ট করুন': 'Scan & Pay',
         'টেলিকম রিচার্জ': 'Mobile Recharge',
         'রিচার্জ প্যানেল': 'Telecom Panel',
-        'করজে হাসানা': 'Qard Screen',
-        'বিনাসুদে লোন': 'Qard Panel',
+        'করজে হাসানা': 'Qard Hasana',
+        'বিনাসুদে লোন': 'Interest-Free Loan',
         'রেশন কার্ড': 'Ration Card',
         'ফ্যামিলি কার্ড': 'Ration Panel',
         'নিরাপদ ডিল': 'Escrow Deals',
@@ -674,7 +679,7 @@ export const Dashboard = React.memo(function Dashboard({
         'সাপ্তাহিক সঞ্চয়': 'Weekly Savings',
         'মাসিক লোন কিস্তি': 'Monthly Loan Installment',
         'চলতি সপ্তাহে সমবায়ের সঞ্চয় জমার শেষ সময় আগামী শুক্রবার রাত 10টা পর্যন্ত।': 'Savings deposit deadline for this week is next Friday 10:00 PM.',
-        
+
         // Statements / Transaction History
         'সাম্প্রতিক লেনদেন সমূহ': 'Recent Transactions',
         'সব লেনদেন দেখুন': 'View all transactions',
@@ -686,13 +691,12 @@ export const Dashboard = React.memo(function Dashboard({
         'পরিমাণ': 'Amount',
         'তারিখ ও সময়': 'Date & Time',
         'স্ট্যাটাস': 'Status',
-        
+
         // Popups and Forms
         'অ্যাড মানি (টাকা জমা)': 'Add Money (Deposit)',
         'টাকা উত্তোলন (ক্যাশআউট)': 'Withdraw Money (Cashout)',
         'পিন নম্বর দিন': 'Enter Security PIN',
         'নিশ্চিত করুন': 'Confirm Transaction',
-        ' hiseab': ' Ledger',
         'বাতিল': 'Cancel',
         'পরিমাণ লিখুন': 'Enter Amount',
         '4 ডিজিটের পিন': '4-digit PIN',
@@ -721,9 +725,10 @@ export const Dashboard = React.memo(function Dashboard({
         'কিল্যাণ ঋণ আবেদন': 'Welfare Loan Application',
         'ডিজিটাল রেশন কার্ডের আবেদন': 'Digital Ration Card Application'
       };
-      return dict[str] || str;
+      if (dict[str]) return toEnglishDigits(dict[str]);
+      return translateBnbText(str, 'en');
     }
-    return str;
+    return toEnglishDigits(str);
   };
 
   
@@ -745,9 +750,31 @@ export const Dashboard = React.memo(function Dashboard({
     return <DefaultIconComponent className="w-11 h-11 sm:w-13 sm:h-13 transition-transform group-hover:scale-105" />;
   };
 
-const getTxt = (key: string, fallback: string) => {
+  const getTxt = (key: string, fallback: string) => {
     const rawVal = appConfig?.globalTexts?.[key] || fallback;
-    return appLanguage === 'en' ? t(rawVal) : rawVal;
+    if (activeLang === 'en') {
+      const i18nKeyMap: Record<string, Parameters<typeof i18nT>[0]> = {
+        cardSamityTitle: 'cardSamityTitle',
+        cardSafeDealsTitle: 'cardSafeDealsTitle',
+        cardQardTitle: 'cardQardTitle',
+        cardBankTitle: 'cardBankTitle',
+        cardTelecomTitle: 'cardTelecomTitle',
+        cardRationTitle: 'cardRationTitle',
+        cardSalaryTitle: 'cardSalaryTitle',
+        cardSafiTitle: 'cardSafiTitle',
+        cardAutoRechargeTitle: 'cardAutoRechargeTitle',
+        cardBillPayTitle: 'cardBillPayTitle',
+        cardAgentTitle: 'cardAgentTitle',
+        cardAboutTitle: 'cardTargetTitle',
+      };
+      // If admin did not customize the key (or customized in Bangla), translate cleanly
+      const mappedKey = i18nKeyMap[key];
+      if (!appConfig?.globalTexts?.[key] && mappedKey) {
+        return i18nT(mappedKey, 'en');
+      }
+      return translateBnbText(rawVal, 'en');
+    }
+    return toEnglishDigits(rawVal);
   };
 
   const [showBalance, setShowBalance] = useState(false);
@@ -848,7 +875,7 @@ const getTxt = (key: string, fallback: string) => {
   }, [user, user?.uid, user?.balance, (user as any)?.mainBalance]);
   const [allTransactions, setAllTransactions] = useState<Transaction[]>(() => {
     try {
-      const cacheKey = `amb_tx_cache_${user.memberId || user.phone || user.uid}`;
+      const cacheKey = `amb_tx_cache_v2_${user.uid}`;
       const saved = localStorage.getItem(cacheKey);
       if (saved) {
         const parsed = JSON.parse(saved);
@@ -869,6 +896,10 @@ const getTxt = (key: string, fallback: string) => {
 
   const playNotificationChime = () => {
     try {
+      if (typeof window !== 'undefined') {
+        if (localStorage.getItem('amb_notify_enabled') === 'false') return;
+        if (localStorage.getItem('amb_notify_muted') === 'true') return;
+      }
       const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
       if (!AudioCtx) return;
       const ctx = new AudioCtx();
@@ -888,10 +919,13 @@ const getTxt = (key: string, fallback: string) => {
     }
   };
 
+  const readGlobalStorageKey = `read_global_notifications_${user.uid}`;
+  const deletedGlobalStorageKey = `deleted_global_notifications_${user.uid}`;
+
   const isNotificationRead = (n: UserNotification) => {
     if (n.read === true) return true;
     if (n.userId === 'all') {
-      const readGlobalIds = JSON.parse(localStorage.getItem('read_global_notifications') || '[]');
+      const readGlobalIds = JSON.parse(localStorage.getItem(readGlobalStorageKey) || '[]');
       return readGlobalIds.includes(n.id) || (!!n.docId && readGlobalIds.includes(n.docId));
     }
     return false;
@@ -909,14 +943,14 @@ const getTxt = (key: string, fallback: string) => {
 
       const n = userNotifications.find(x => x.id === id || x.docId === id);
       if (n && n.userId === 'all') {
-        const readGlobalIds = JSON.parse(localStorage.getItem('read_global_notifications') || '[]');
+        const readGlobalIds = JSON.parse(localStorage.getItem(readGlobalStorageKey) || '[]');
         if (!readGlobalIds.includes(n.id)) {
           readGlobalIds.push(n.id);
         }
         if (n.docId && !readGlobalIds.includes(n.docId)) {
           readGlobalIds.push(n.docId);
         }
-        localStorage.setItem('read_global_notifications', JSON.stringify(readGlobalIds));
+        localStorage.setItem(readGlobalStorageKey, JSON.stringify(readGlobalIds));
         return;
       }
 
@@ -943,7 +977,7 @@ const getTxt = (key: string, fallback: string) => {
       setUserNotifications(prev => prev.map(x => ({ ...x, read: true })));
 
       const unreadList = userNotifications.filter(n => !isNotificationRead(n));
-      const readGlobalIds = JSON.parse(localStorage.getItem('read_global_notifications') || '[]');
+      const readGlobalIds = JSON.parse(localStorage.getItem(readGlobalStorageKey) || '[]');
       let updatedGlobal = false;
 
       for (const item of unreadList) {
@@ -971,7 +1005,7 @@ const getTxt = (key: string, fallback: string) => {
       }
 
       if (updatedGlobal) {
-        localStorage.setItem('read_global_notifications', JSON.stringify(readGlobalIds));
+        localStorage.setItem(readGlobalStorageKey, JSON.stringify(readGlobalIds));
       }
     } catch (err) {
       console.error("Error marking all notifications as read:", err);
@@ -984,14 +1018,19 @@ const getTxt = (key: string, fallback: string) => {
 
       const n = userNotifications.find(x => x.id === id || x.docId === id);
       if (n && n.userId === 'all') {
-        const deletedGlobalIds = JSON.parse(localStorage.getItem('deleted_global_notifications') || '[]');
+        const deletedGlobalIds = JSON.parse(localStorage.getItem(deletedGlobalStorageKey) || '[]');
         if (!deletedGlobalIds.includes(n.id)) {
           deletedGlobalIds.push(n.id);
         }
         if (n.docId && !deletedGlobalIds.includes(n.docId)) {
           deletedGlobalIds.push(n.docId);
         }
-        localStorage.setItem('deleted_global_notifications', JSON.stringify(deletedGlobalIds));
+        localStorage.setItem(deletedGlobalStorageKey, JSON.stringify(deletedGlobalIds));
+        return;
+      }
+
+      // Only delete personal notification documents that strictly belong to this user
+      if (n && n.userId && n.userId !== user.uid && n.userId !== (user as any).docId) {
         return;
       }
 
@@ -1001,7 +1040,7 @@ const getTxt = (key: string, fallback: string) => {
       } catch (e) {
         const q = query(collection(db, 'user_notifications'), where('id', '==', id));
         const snap = await getDocs(q);
-        if (!snap.empty) {
+        if (!snap.empty && snap.docs[0].data()?.userId === user.uid) {
           await deleteDoc(doc(db, 'user_notifications', snap.docs[0].id));
         }
       }
@@ -1012,13 +1051,13 @@ const getTxt = (key: string, fallback: string) => {
 
   const handleClearAllNotifications = async () => {
     try {
-      const deletedGlobalIds = JSON.parse(localStorage.getItem('deleted_global_notifications') || '[]');
+      const deletedGlobalIds = JSON.parse(localStorage.getItem(deletedGlobalStorageKey) || '[]');
       
       for (const n of userNotifications) {
         if (n.userId === 'all') {
           if (n.id && !deletedGlobalIds.includes(n.id)) deletedGlobalIds.push(n.id);
           if (n.docId && !deletedGlobalIds.includes(n.docId)) deletedGlobalIds.push(n.docId);
-        } else {
+        } else if (!n.userId || n.userId === user.uid || n.userId === (user as any).docId) {
           const docIdToDelete = n.docId || n.id;
           if (docIdToDelete) {
             try {
@@ -1026,7 +1065,7 @@ const getTxt = (key: string, fallback: string) => {
             } catch (e) {
               const q = query(collection(db, 'user_notifications'), where('id', '==', n.id));
               const snap = await getDocs(q);
-              if (!snap.empty) {
+              if (!snap.empty && snap.docs[0].data()?.userId === user.uid) {
                 await deleteDoc(doc(db, 'user_notifications', snap.docs[0].id));
               }
             }
@@ -1034,7 +1073,7 @@ const getTxt = (key: string, fallback: string) => {
         }
       }
       
-      localStorage.setItem('deleted_global_notifications', JSON.stringify(deletedGlobalIds));
+      localStorage.setItem(deletedGlobalStorageKey, JSON.stringify(deletedGlobalIds));
       setUserNotifications([]);
     } catch (err) {
       console.error("Error clearing all notifications:", err);
@@ -1333,99 +1372,87 @@ const getTxt = (key: string, fallback: string) => {
       console.warn("Dashboard User subscription warning:", err);
     });
 
-    // 2. Live Transactions real-time listener (Permanent, Immutable Lifetime Records - Bounded & Debounced for 0ms UI)
+    // 2. Live Transactions real-time listener — STRICTLY isolated per user.uid (never leaks via duplicate memberId)
     const rawPhoneDigits = user.phone ? String(user.phone).replace(/[০-৯]/g, (d) => String('০১২৩৪৫৬৭৮৯'.indexOf(d))).replace(/\D/g, '') : '';
-    const phoneVariants = Array.from(new Set([
-      user.phone,
-      user.normalizedPhone,
-      rawPhoneDigits,
-      rawPhoneDigits.length >= 11 ? rawPhoneDigits.slice(-11) : '',
-      rawPhoneDigits.length >= 10 ? '0' + rawPhoneDigits.slice(-10) : '',
-      rawPhoneDigits.length >= 10 ? '+880' + rawPhoneDigits.slice(-10) : ''
-    ].filter((x): x is string => typeof x === 'string' && Boolean(x.trim()))));
+    const phoneLast10 = rawPhoneDigits.length >= 10 ? rawPhoneDigits.slice(-10) : '';
+    const phoneVariants = phoneLast10
+      ? Array.from(new Set([
+          user.phone,
+          user.normalizedPhone,
+          '0' + phoneLast10,
+          '+880' + phoneLast10,
+          '880' + phoneLast10
+        ].filter((x): x is string => typeof x === 'string' && Boolean(x.trim()))))
+      : [];
 
-    const txTargetIds = Array.from(new Set([
+    const strictOwnUids = Array.from(new Set([
       user.uid,
-      (user as any).id,
-      (user as any).docId,
-      user.memberId,
-      ...phoneVariants.map(p => `user_${p}`),
-      ...phoneVariants
+      (user as any).docId
     ].filter((x): x is string => typeof x === 'string' && Boolean(x.trim()))));
 
     let txListByUid: Transaction[] = [];
-    let txListByMember: Transaction[] = [];
-    let txListByUserPhone: Transaction[] = [];
-    let txListByPhone: Transaction[] = [];
-    let txListByReceiverPhone: Transaction[] = [];
     let txListByReceiverUid: Transaction[] = [];
-    let txListByReceiverId: Transaction[] = [];
+    let txListByReceiverPhone: Transaction[] = [];
     let txDebounceTimer: any = null;
 
     const updateAllTransactionsState = () => {
       if (txDebounceTimer) clearTimeout(txDebounceTimer);
       txDebounceTimer = setTimeout(() => {
         const mergedMap = new Map<string, Transaction>();
-        const userTargetUids = new Set([
-          user.uid,
-          (user as any).id,
-          (user as any).docId
-        ].filter(Boolean));
+        const ownUidSet = new Set(strictOwnUids);
 
-        const allDocs = [
-          ...txListByUid,
-          ...txListByMember,
-          ...txListByUserPhone,
-          ...txListByPhone,
-          ...txListByReceiverPhone,
-          ...txListByReceiverUid,
-          ...txListByReceiverId
-        ];
-
-        // Track TrxIDs for documents created directly for this logged-in user (where userId matches user.uid or memberId)
+        // Track TrxIDs for documents where this user is the direct primary owner (userId === user.uid)
         const myTrxIds = new Set<string>();
-        allDocs.forEach((tx) => {
-          const txUserId = String((tx as any).userId || '');
-          const txMemberId = String((tx as any).memberId || '');
-          const isOwn = userTargetUids.has(txUserId) || (Boolean(user.memberId) && txMemberId === user.memberId);
-          if (isOwn) {
+        txListByUid.forEach((tx) => {
+          const txUserId = String((tx as any).userId || '').trim();
+          if (ownUidSet.has(txUserId)) {
             const tId = tx.trxId || (tx as any).transactionId || tx.description?.match(/TrxID:\s*([A-Z0-9]+)/i)?.[1];
             if (tId) myTrxIds.add(String(tId).trim());
           }
         });
 
-        allDocs.forEach((tx) => {
-          const txUserId = String((tx as any).userId || '');
-          const txMemberId = String((tx as any).memberId || '');
-          const isUserOwnDoc = userTargetUids.has(txUserId) || (Boolean(user.memberId) && txMemberId === user.memberId);
+        const addIfOwned = (tx: Transaction, source: 'owner' | 'receiverUid' | 'receiverPhone') => {
+          const txUserId = String((tx as any).userId || '').trim();
+          const txReceiverUid = String((tx as any).receiverUid || '').trim();
 
-          // If this doc was created with another user's userId as primary owner:
-          if (!isUserOwnDoc) {
+          if (source === 'owner') {
+            if (!ownUidSet.has(txUserId)) return;
+          } else if (source === 'receiverUid') {
+            if (!ownUidSet.has(txReceiverUid)) return;
             const tId = tx.trxId || (tx as any).transactionId || tx.description?.match(/TrxID:\s*([A-Z0-9]+)/i)?.[1];
-            // If the current user ALREADY has their own primary transaction document for this TrxID, skip the other user's doc!
-            if (tId && myTrxIds.has(String(tId).trim())) {
-              return;
-            }
+            if (tId && myTrxIds.has(String(tId).trim())) return;
+          } else {
+            // receiverPhone fallback ONLY for legacy P2P transfer docs where receiverUid was not recorded
+            if (txReceiverUid && !ownUidSet.has(txReceiverUid)) return;
+            const txType = String(tx.type || '').toLowerCase();
+            const isP2P = ['send_money', 'transfer', 'money_sent', 'money_received', 'received_transfer', 'p2p'].includes(txType);
+            if (!isP2P) return;
+            const tId = tx.trxId || (tx as any).transactionId || tx.description?.match(/TrxID:\s*([A-Z0-9]+)/i)?.[1];
+            if (tId && myTrxIds.has(String(tId).trim())) return;
           }
 
           const idKey = tx.id || (tx as any).docId || (tx as any).transactionId || Math.random().toString();
           if (!mergedMap.has(idKey)) {
             mergedMap.set(idKey, tx);
           }
-        });
+        };
+
+        txListByUid.forEach((tx) => addIfOwned(tx, 'owner'));
+        txListByReceiverUid.forEach((tx) => addIfOwned(tx, 'receiverUid'));
+        txListByReceiverPhone.forEach((tx) => addIfOwned(tx, 'receiverPhone'));
 
         const combined = sortTransactionsNewestFirst(Array.from(mergedMap.values()));
         setAllTransactions(combined);
         try {
-          const cacheKey = `amb_tx_cache_${user.memberId || user.phone || user.uid}`;
+          const cacheKey = `amb_tx_cache_v2_${user.uid}`;
           localStorage.setItem(cacheKey, JSON.stringify(combined.slice(0, 150)));
         } catch (e) {}
       }, 25);
     };
 
-    const tQ = txTargetIds.length > 0
-      ? query(collection(db, 'transactions'), where('userId', 'in', txTargetIds.slice(0, 10)), limit(60))
-      : query(collection(db, 'transactions'), where('userId', '==', user.uid), limit(60));
+    const tQ = strictOwnUids.length > 1
+      ? query(collection(db, 'transactions'), where('userId', 'in', strictOwnUids.slice(0, 10)), limit(80))
+      : query(collection(db, 'transactions'), where('userId', '==', user.uid), limit(80));
 
     const unsubTx = onSnapshot(tQ, (snap) => {
       const list: Transaction[] = [];
@@ -1438,57 +1465,27 @@ const getTxt = (key: string, fallback: string) => {
       console.warn("Dashboard Transactions subscription warning:", err);
     });
 
-    const unsubTxMember = user.memberId ? onSnapshot(query(collection(db, 'transactions'), where('memberId', '==', user.memberId), limit(60)), (snap) => {
-      const list: Transaction[] = [];
-      snap.forEach((d) => {
-        list.push({ id: d.id, ...d.data() } as Transaction);
-      });
-      txListByMember = list;
-      updateAllTransactionsState();
-    }, () => {}) : () => {};
+    const unsubTxReceiverUid = onSnapshot(
+      strictOwnUids.length > 1
+        ? query(collection(db, 'transactions'), where('receiverUid', 'in', strictOwnUids.slice(0, 10)), limit(60))
+        : query(collection(db, 'transactions'), where('receiverUid', '==', user.uid), limit(60)),
+      (snap) => {
+        const list: Transaction[] = [];
+        snap.forEach((d) => {
+          list.push({ id: d.id, ...d.data() } as Transaction);
+        });
+        txListByReceiverUid = list;
+        updateAllTransactionsState();
+      },
+      () => {}
+    );
 
-    const unsubTxUserPhone = phoneVariants.length > 0 ? onSnapshot(query(collection(db, 'transactions'), where('userPhone', 'in', phoneVariants.slice(0, 10)), limit(60)), (snap) => {
-      const list: Transaction[] = [];
-      snap.forEach((d) => {
-        list.push({ id: d.id, ...d.data() } as Transaction);
-      });
-      txListByUserPhone = list;
-      updateAllTransactionsState();
-    }, () => {}) : () => {};
-
-    const unsubTxPhone = phoneVariants.length > 0 ? onSnapshot(query(collection(db, 'transactions'), where('phone', 'in', phoneVariants.slice(0, 10)), limit(60)), (snap) => {
-      const list: Transaction[] = [];
-      snap.forEach((d) => {
-        list.push({ id: d.id, ...d.data() } as Transaction);
-      });
-      txListByPhone = list;
-      updateAllTransactionsState();
-    }, () => {}) : () => {};
-
-    const unsubTxReceiverPhone = phoneVariants.length > 0 ? onSnapshot(query(collection(db, 'transactions'), where('receiverPhone', 'in', phoneVariants.slice(0, 10)), limit(60)), (snap) => {
+    const unsubTxReceiverPhone = phoneVariants.length > 0 ? onSnapshot(query(collection(db, 'transactions'), where('receiverPhone', 'in', phoneVariants.slice(0, 10)), limit(40)), (snap) => {
       const list: Transaction[] = [];
       snap.forEach((d) => {
         list.push({ id: d.id, ...d.data() } as Transaction);
       });
       txListByReceiverPhone = list;
-      updateAllTransactionsState();
-    }, () => {}) : () => {};
-
-    const unsubTxReceiverUid = txTargetIds.length > 0 ? onSnapshot(query(collection(db, 'transactions'), where('receiverUid', 'in', txTargetIds.slice(0, 10)), limit(60)), (snap) => {
-      const list: Transaction[] = [];
-      snap.forEach((d) => {
-        list.push({ id: d.id, ...d.data() } as Transaction);
-      });
-      txListByReceiverUid = list;
-      updateAllTransactionsState();
-    }, () => {}) : () => {};
-
-    const unsubTxReceiverId = user.memberId ? onSnapshot(query(collection(db, 'transactions'), where('receiverId', '==', user.memberId), limit(60)), (snap) => {
-      const list: Transaction[] = [];
-      snap.forEach((d) => {
-        list.push({ id: d.id, ...d.data() } as Transaction);
-      });
-      txListByReceiverId = list;
       updateAllTransactionsState();
     }, () => {}) : () => {};
 
@@ -1521,29 +1518,19 @@ const getTxt = (key: string, fallback: string) => {
       console.warn("Dashboard Ration Cards subscription warning:", err);
     });
 
-    // 9. Live Personal & Global System Notifications real-time listeners (multi-ID matching guarantees 100% receipt)
-    const userTargetIds = Array.from(new Set([
-      user.uid,
-      (user as any).id,
-      (user as any).docId,
-      user.phone,
-      user.memberId
-    ].filter((x): x is string => typeof x === 'string' && Boolean(x.trim()))));
+    // 9. Live Personal & Global System Notifications — STRICTLY isolated by user.uid (like bKash/Nagad/Rocket)
+    // NEVER query by memberId or phone, so duplicate memberIds can NEVER leak private notifications across accounts!
+    const ownNotifUidSet = new Set(strictOwnUids);
 
-    const notifyPersonalQ = userTargetIds.length > 0
-      ? query(collection(db, 'user_notifications'), where('userId', 'in', userTargetIds.slice(0, 10)), limit(40))
-      : query(collection(db, 'user_notifications'), where('userId', '==', user.uid), limit(40));
-
-    const notifyMemberQ = user.memberId
-      ? query(collection(db, 'user_notifications'), where('memberId', '==', user.memberId), limit(40))
-      : null;
+    const notifyPersonalQ = strictOwnUids.length > 1
+      ? query(collection(db, 'user_notifications'), where('userId', 'in', strictOwnUids.slice(0, 10)), limit(60))
+      : query(collection(db, 'user_notifications'), where('userId', '==', user.uid), limit(60));
 
     const notifyGlobalQ = query(collection(db, 'user_notifications'), where('userId', '==', 'all'), limit(30));
 
     let personalList: UserNotification[] = [];
-    let memberList: UserNotification[] = [];
     let globalList: UserNotification[] = [];
-    let initialLoadsRemaining = (notifyMemberQ ? 3 : 2);
+    let initialLoadsRemaining = 2;
     const mountTime = Date.now();
     const knownNotifIds = new Set<string>();
 
@@ -1552,9 +1539,20 @@ const getTxt = (key: string, fallback: string) => {
         initialLoadsRemaining--;
       }
 
-      const deletedGlobalIds = JSON.parse(localStorage.getItem('deleted_global_notifications') || '[]');
-      const filteredGlobal = globalList.filter(n => !deletedGlobalIds.includes(n.id) && !deletedGlobalIds.includes(n.docId));
-      const merged = [...personalList, ...memberList, ...filteredGlobal];
+      const deletedGlobalIds = JSON.parse(localStorage.getItem(deletedGlobalStorageKey) || '[]');
+      const filteredPersonal = personalList.filter((n) => {
+        const targetUid = String(n.userId || '').trim();
+        return Boolean(targetUid) && ownNotifUidSet.has(targetUid);
+      });
+      const filteredGlobal = globalList.filter((n) => {
+        if (deletedGlobalIds.includes(n.id) || (n.docId && deletedGlobalIds.includes(n.docId))) return false;
+        // Strictly allow ONLY true all-member announcements (reject any mistakenly tagged single/group doc)
+        const targetType = String((n as any).targetType || '').toLowerCase();
+        if (targetType && targetType !== 'all') return false;
+        if ((n as any).targetUserId && !ownNotifUidSet.has(String((n as any).targetUserId))) return false;
+        return String(n.userId || '').trim() === 'all';
+      });
+      const merged = [...filteredPersonal, ...filteredGlobal];
       
       // Preserve all admin messages, direct credit/debit alerts & broadcasts (never include OTP records)
       const isPersonalMessage = (n: UserNotification) => {
@@ -1573,7 +1571,6 @@ const getTxt = (key: string, fallback: string) => {
         const idKey = n.id || n.docId;
         const titleNorm = (n.title || '').trim().toLowerCase();
         const bodyNorm = (n.body || (n as any).content || (n as any).message || '').trim().toLowerCase();
-        // Minute-level time signature (e.g. "2026-07-28t12:33")
         let rawDateStr = '';
         if (typeof n.createdAt === 'string') {
           rawDateStr = n.createdAt;
@@ -1609,7 +1606,8 @@ const getTxt = (key: string, fallback: string) => {
       });
 
       // Sound chime and trigger live toast popup ONLY for brand-new incoming notifications after initial load
-      if (initialLoadsRemaining <= 0) {
+      const pushAlertsEnabled = typeof window === 'undefined' || localStorage.getItem('amb_notify_enabled') !== 'false';
+      if (initialLoadsRemaining <= 0 && pushAlertsEnabled) {
         for (const n of deduplicated) {
           const idKey = n.id || n.docId;
           const createdAtMs = n.createdAt ? new Date(n.createdAt).getTime() : 0;
@@ -1617,7 +1615,7 @@ const getTxt = (key: string, fallback: string) => {
             playNotificationChime();
             setLivePushToast({
               id: idKey,
-              title: n.title || '🔔 নতুন অ্যাডমিন নোটিফিকেশন',
+              title: n.title || (appLanguage === 'en' ? 'New Notification' : 'নতুন নোটিফিকেশন'),
               body: n.body || ''
             });
             break;
@@ -1657,16 +1655,6 @@ const getTxt = (key: string, fallback: string) => {
       console.warn("Personal Notifications query warning:", err);
     });
 
-    const unsubNotifyMember = notifyMemberQ ? onSnapshot(notifyMemberQ, (snap) => {
-      memberList = [];
-      snap.forEach((d) => {
-        memberList.push(parseNotifDoc(d));
-      });
-      updateNotificationsState(true);
-    }, (err) => {
-      console.warn("Member Notifications query warning:", err);
-    }) : () => {};
-
     const unsubNotifyGlobal = onSnapshot(notifyGlobalQ, (snap) => {
       globalList = [];
       snap.forEach((d) => {
@@ -1681,16 +1669,11 @@ const getTxt = (key: string, fallback: string) => {
       if (txDebounceTimer) clearTimeout(txDebounceTimer);
       unsubUser();
       unsubTx();
-      unsubTxMember();
-      unsubTxUserPhone();
-      unsubTxPhone();
-      unsubTxReceiverPhone();
       unsubTxReceiverUid();
-      unsubTxReceiverId();
+      unsubTxReceiverPhone();
       unsubNotices();
       unsubRation();
       unsubNotifyPersonal();
-      unsubNotifyMember();
       unsubNotifyGlobal();
     };
   }, [user.uid]);
@@ -2066,26 +2049,17 @@ const getTxt = (key: string, fallback: string) => {
         }
       }
 
-      // 2. Sync User's own transactions (lightweight, permanent, index-safe)
+      // 2. Sync User's own transactions strictly by user.uid (never merge other accounts sharing memberId)
       const tQ = query(collection(db, 'transactions'), where('userId', '==', user.uid));
       const tSnap = await getDocs(tQ).catch(() => null);
       if (tSnap) {
         const list: Transaction[] = [];
         tSnap.forEach((d) => {
-          list.push({ id: d.id, ...d.data() } as Transaction);
-        });
-        if (user.memberId) {
-          try {
-            const mSnap = await getDocs(query(collection(db, 'transactions'), where('memberId', '==', user.memberId))).catch(() => null);
-            if (mSnap) {
-              mSnap.forEach((d) => {
-                if (!list.some(x => x.id === d.id)) list.push({ id: d.id, ...d.data() } as Transaction);
-              });
-            }
-          } catch (eMem) {
-            console.warn("Member transaction sync fallback:", eMem);
+          const tData = d.data();
+          if (String(tData?.userId || '').trim() === user.uid) {
+            list.push({ id: d.id, ...tData } as Transaction);
           }
-        }
+        });
         setAllTransactions(sortTransactionsNewestFirst(list));
       }
 
@@ -2897,7 +2871,7 @@ const getTxt = (key: string, fallback: string) => {
               const currentTelecomReceiver = rData.telecomBalance || 0;
 
               if (currentTelecomSender < amt) {
-                throw new Error(`পর্যাপ্ত টেলিকম ব্যালেন্স নেই! আপনার বর্তমান টেলিকম ব্যালেন্স ৳ ${currentTelecomSender.toLocaleString('en-US')} BDT।`);
+                throw new Error(`পর্যাপ্ত রিচার্জ ব্যালেন্স নেই! আপনার বর্তমান রিচার্জ ব্যালেন্স ৳ ${currentTelecomSender.toLocaleString('en-US')} BDT।`);
               }
 
               senderNewBal = currentTelecomSender - amt;
@@ -2926,12 +2900,12 @@ const getTxt = (key: string, fallback: string) => {
                 receiverPhone: searchedMember.phone || (searchedMember as any).phoneNumber || "",
                 senderNumber: liveUser.phone || (liveUser as any).phoneNumber || "",
                 type: 'balance_transfer',
-                typeLabel: 'টেলিকম ব্যালেন্স পাঠানো',
+                typeLabel: 'রিচার্জ ব্যালেন্স পাঠানো',
                 amount: amt,
                 status: 'success',
-                description: `সদস্য ${searchedMember.name} (আইডি: ${searchedMember.memberId}) কে টেলিকম ব্যালেন্স পাঠানো সফল। TrxID: ${cleanTrxId}`,
+                description: `সদস্য ${searchedMember.name} (আইডি: ${searchedMember.memberId}) কে রিচার্জ ব্যালেন্স পাঠানো সফল। TrxID: ${cleanTrxId}`,
                 createdAt: now.toISOString(),
-                paymentMethod: 'BNB Telecom Wallet',
+                paymentMethod: 'BNB Recharge Wallet',
                 receiptNo: cleanTrxId,
                 transactionId: cleanTrxId,
                 transferSector: 'telecom'
@@ -2950,12 +2924,12 @@ const getTxt = (key: string, fallback: string) => {
                 senderPhone: liveUser.phone || (liveUser as any).phoneNumber || "",
                 senderNumber: liveUser.phone || (liveUser as any).phoneNumber || "",
                 type: 'deposit',
-                typeLabel: 'টেলিকম ব্যালেন্স লাভ',
+                typeLabel: 'রিচার্জ ব্যালেন্স লাভ',
                 amount: amt,
                 status: 'success',
-                description: `সদস্য ${liveUser.name} (আইডি: ${liveUser.memberId}) হতে টেলিকম ব্যালেন্স প্রাপ্তি। TrxID: ${cleanTrxId}`,
+                description: `সদস্য ${liveUser.name} (আইডি: ${liveUser.memberId}) হতে রিচার্জ ব্যালেন্স প্রাপ্তি। TrxID: ${cleanTrxId}`,
                 createdAt: now.toISOString(),
-                paymentMethod: 'BNB Telecom Wallet',
+                paymentMethod: 'BNB Recharge Wallet',
                 receiptNo: cleanTrxId,
                 transactionId: cleanTrxId,
                 transferSector: 'telecom'
@@ -2965,8 +2939,8 @@ const getTxt = (key: string, fallback: string) => {
                 id: `notif-sender-${Date.now()}`,
                 userId: liveUser.uid,
                 memberId: liveUser.memberId || '',
-                title: '💸 টাকা পাঠানো সফল (Money Sent)',
-                body: `You have sent Tk ${amt.toFixed(2)} to ${searchedMember.phone || ''}. Fee Tk 0.00. Balance Tk ${senderNewBal.toFixed(2)}. TrxID ${cleanTrxId} at ${formattedTime}`,
+                title: '💸 রিচার্জ ব্যালেন্স পাঠানো সফল',
+                body: `You have sent Tk ${amt.toFixed(2)} (Recharge Balance) to ${searchedMember.phone || ''}. Fee Tk 0.00. Balance Tk ${senderNewBal.toFixed(2)}. TrxID ${cleanTrxId} at ${formattedTime}`,
                 read: false,
                 isPersonal: true,
                 isTransactionHistory: true,
@@ -2978,8 +2952,8 @@ const getTxt = (key: string, fallback: string) => {
                 id: `notif-receiver-${Date.now()}`,
                 userId: searchedMember.uid,
                 memberId: searchedMember.memberId || '',
-                title: '📥 টাকা গ্রহণ সফল (Money Received)',
-                body: `You have received Tk ${amt.toFixed(2)} from ${liveUser.phone || ''}. Ref 0. Fee Tk 0.00. Balance Tk ${receiverNewBal.toFixed(2)}. TrxID ${cleanTrxId} at ${formattedTime}`,
+                title: '📥 রিচার্জ ব্যালেন্স গ্রহণ সফল',
+                body: `You have received Tk ${amt.toFixed(2)} (Recharge Balance) from ${liveUser.phone || ''}. Ref 0. Fee Tk 0.00. Balance Tk ${receiverNewBal.toFixed(2)}. TrxID ${cleanTrxId} at ${formattedTime}`,
                 read: false,
                 isPersonal: true,
                 isTransactionHistory: true,
@@ -2988,7 +2962,7 @@ const getTxt = (key: string, fallback: string) => {
               });
             });
 
-            setFormSuccess(`অভিনন্দন! সফলভাবে সদস্য ${searchedMember.name} কে ৳ ${amt.toLocaleString('en-US')} টেলিকম ব্যালেন্স স্থানান্তর করা হয়েছে।`);
+            setFormSuccess(`অভিনন্দন! সফলভাবে সদস্য ${searchedMember.name} কে ৳ ${amt.toLocaleString('en-US')} রিচার্জ ব্যালেন্স স্থানান্তর করা হয়েছে।`);
 
           } else if (transferSector === 'shop') {
             const cleanTrxId = generateBNBTrxId('BN');
@@ -3157,7 +3131,7 @@ const getTxt = (key: string, fallback: string) => {
 
               let extraItemsDesc = '';
               if (sendMoneySelectedQuarterly.length > 0) {
-                extraItemsDesc += `${sendMoneySelectedQuarterly.length}টি ত্রৈমাসিক কিস্তি`;
+                extraItemsDesc += `${sendMoneySelectedQuarterly.length}টি ঐচ্ছিক প্রজেক্ট ইনভেস্ট`;
               }
               if (sendMoneySelectedMonths.length > 0) {
                 if (extraItemsDesc) extraItemsDesc += ' ও ';
@@ -4096,20 +4070,20 @@ const getTxt = (key: string, fallback: string) => {
             <button
               type="button"
               onClick={() => handleTapBalance(5000)}
-              title="ব্যালেন্স দেখতে ট্যাপ করুন"
+              title={i18nT('tapToViewBalance', activeLang)}
               className="bg-amber-400 hover:bg-amber-500 active:scale-95 px-4 xs:px-5 sm:px-6 py-2.5 flex items-center justify-center text-slate-950 font-black text-[15px] xs:text-[17px] sm:text-[19px] transition-all cursor-pointer min-w-[95px] xs:min-w-[120px] sm:min-w-[140px] h-10.5 xs:h-12 rounded-l-full shadow-sm border-0 select-none"
             >
               <span className="whitespace-nowrap tracking-tight font-black font-sans">
                 {showBalance 
-                  ? '৳' + Number(liveUser?.balance ?? user?.balance ?? 0).toLocaleString('bn-BD', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) 
-                  : (appLanguage === 'en' ? 'Balance' : 'ব্যালেন্স')}
+                  ? '৳' + Number(liveUser?.balance ?? user?.balance ?? 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) 
+                  : i18nT('balance', activeLang)}
               </span>
             </button>
 
             {/* Red Due Loan Pill (Always Visible - Prominent Outstanding Amount) */}
             <div className="bg-[#e60049] px-4 xs:px-5 sm:px-6 py-2.5 flex items-center justify-center text-white font-black text-[15px] xs:text-[17px] sm:text-[19px] transition-all min-w-[95px] xs:min-w-[120px] sm:min-w-[140px] h-10.5 xs:h-12 rounded-r-full shadow-sm border-0">
               <span className="whitespace-nowrap tracking-tight font-black font-sans">
-                ৳{(liveUser?.dueLoan || 0).toLocaleString('bn-BD', { minimumFractionDigits: 2 })}
+                ৳{(liveUser?.dueLoan || 0).toLocaleString('en-US', { minimumFractionDigits: 2 })}
               </span>
             </div>
           </div>
@@ -4128,7 +4102,7 @@ const getTxt = (key: string, fallback: string) => {
                     handleMarkAllAsRead();
                   }}
                   className="w-9 h-9 rounded-full bg-emerald-800/80 hover:bg-emerald-700 transition relative cursor-pointer active:scale-95 flex items-center justify-center border border-white/20"
-                  title="নোটিফিকেশন সেন্টার"
+                  title={i18nT('notificationCenter', activeLang)}
                 >
                   <Bell className="w-5 h-5 text-white" />
                   {hasUnread && (
@@ -4144,10 +4118,12 @@ const getTxt = (key: string, fallback: string) => {
 
         {/* Bottom Row: Seamless Announcement Ticker (ঘোষণা) - Integrated directly in the exact same green container with no gap or line */}
         <div className="bg-[#0b6623] px-3.5 pb-2 pt-0.5 flex items-center gap-2 text-white">
-          <span className="text-[12.5px] font-bold text-white shrink-0 tracking-wide">ঘোষণা</span>
+          <span className="text-[12.5px] font-bold text-white shrink-0 tracking-wide">{i18nT('announcement', activeLang)}</span>
           <div className="flex-grow overflow-hidden relative flex items-center">
             <marquee className="text-[11.5px] font-normal text-emerald-100 leading-none py-0.5" behavior="scroll" direction="left" scrollamount="4">
-              {appConfig?.tickerText || "ব্যবসা নেটওয়ার্ক বাংলাদেশ সমবায় ও রিচার্জ পোর্টাল-এ আপনাকে স্বাগতম। আমাদের সাথে আপনার ব্যবসায়িক লেনদেন নিরাপদ ও 100% বিশ্বস্ত।"}
+              {appConfig?.tickerText
+                ? translateBnbText(appConfig.tickerText, activeLang)
+                : i18nT('defaultTickerText', activeLang)}
             </marquee>
           </div>
         </div>
@@ -4671,54 +4647,50 @@ const getTxt = (key: string, fallback: string) => {
 
                           </div>
 
-                          {/* 📅 ১২ মাসের কিস্তির নিচে: ৩ মাস পর পর অতিরিক্ত ৪ কিস্তি (শেয়ার হোল্ডার ও ওনার সদস্যদের কিস্তি অন্যজনের একাউন্ট থেকে দেওয়ার সিস্টেম) */}
+                          {/* 🚀 ১২ মাসের কিস্তির নিচে: বছরে ৪ বার ঐচ্ছিক প্রজেক্ট ইনভেস্টমেন্ট (যেকোনো ক্যাটাগরি — যত ইচ্ছা পরিমাণ) */}
                           <div className="bg-gradient-to-r from-amber-50/95 via-rose-50/70 to-amber-50/95 border border-amber-300 rounded-2xl p-3 shadow-2xs space-y-2">
                             <div className="flex items-center justify-between border-b border-amber-200/80 pb-1.5 flex-wrap gap-1">
                               <div className="flex items-center gap-1.5">
-                                <span className="text-sm">📅</span>
+                                <span className="text-sm">🚀</span>
                                 <div>
                                   <div className="flex items-center gap-1 flex-wrap">
                                     <h4 className="text-[11px] font-black text-amber-950 uppercase tracking-tight">
-                                      ৩ মাস পর পর কিস্তি — বছরে ৪ বার (১ লাইনে)
+                                      ঐচ্ছিক প্রজেক্ট ইনভেস্টমেন্ট — বছরে ৪ বার (যত ইচ্ছা)
                                     </h4>
-                                    <span className="text-[7.5px] bg-rose-600 text-white px-1.5 py-0.2 rounded-full font-bold">
-                                      অন্যের কিস্তি পরিশোধ
+                                    <span className="text-[7.5px] bg-emerald-600 text-white px-1.5 py-0.2 rounded-full font-bold">
+                                      সব ক্যাটাগরির জন্য ঐচ্ছিক
                                     </span>
                                   </div>
                                   <p className="text-[8.5px] text-amber-800 font-bold">
-                                    জানুয়ারি • এপ্রিল • জুলাই • অক্টোবর ({sendMoneySelectedYear})
+                                    যেকোনো পরিমাণ টাকা নিচে লিখে স্লট সিলেক্ট করে জমা দিন ({sendMoneySelectedYear})
                                   </p>
                                 </div>
                               </div>
 
                               <div className="text-right shrink-0">
                                 <span className="text-[8.5px] font-black px-2 py-0.5 rounded-full font-mono shadow-3xs inline-block bg-amber-500 text-slate-950">
-                                  {searchedMember.memberCategory === 'owner' 
-                                    ? '🔴 ওনার: ৳১০,০০০/কিস্তি'
+                                  {searchedMember.memberCategory === 'owner'
+                                    ? '🔴 ওনার (মাসিক ৳৫,০০০)'
                                     : searchedMember.memberCategory === 'shareholder'
-                                    ? '🔵 শেয়ার হোল্ডার: ৳৫,০০০/কিস্তি'
+                                    ? '🔵 শেয়ার হোল্ডার (মাসিক ৳৩,০০০)'
                                     : searchedMember.memberCategory === 'investor'
-                                    ? '🟢 ইনভেস্টার: প্রযোজ্য নয়'
-                                    : '⚪ সাধারণ সদস্য: অতিরিক্ত নেই'}
+                                    ? '🟢 ইনভেস্টার (মাসিক ৳২,০০০)'
+                                    : '🟡 সাপোর্টার (মাসিক ৳১,০০০)'}
                                 </span>
                               </div>
                             </div>
 
                             <div className="space-y-1.5">
-                              {/* ৪টি কিস্তি এক লাইনে এক সিরিয়ালে (grid-cols-4) */}
+                              {/* ৪টি ঐচ্ছিক স্লট এক লাইনে এক সিরিয়ালে (grid-cols-4) */}
                               <div className="grid grid-cols-4 gap-1 w-full">
                                 {SAMITY_QUARTERLY_MONTHS.map((q) => {
-                                  const isEligible = 
-                                    searchedMember.memberCategory === 'owner' || 
-                                    searchedMember.memberCategory === 'shareholder';
-                                    
-                                  const qAmount = 
-                                    searchedMember.memberCategory === 'owner'
-                                    ? 10000 
-                                    : 5000;
-                                  const isQuarterPaid = isEligible && isUserQuarterlyPaid(searchedMember, sendMoneySelectedYear, q.id);
+                                  const isQuarterPaid = isUserQuarterlyPaid(searchedMember, sendMoneySelectedYear, q.id);
                                   const uniqueQKey = `${sendMoneySelectedYear}-${q.id}`;
                                   const isSelected = sendMoneySelectedQuarterly.includes(uniqueQKey);
+                                  const adminEntry = Array.isArray(searchedMember?.samityExtraInvestments)
+                                    ? searchedMember.samityExtraInvestments.find((item: any) => item && item.quarterKey === uniqueQKey)
+                                    : undefined;
+                                  const customMo = (adminEntry?.customMonth || '').trim();
 
                                   return (
                                     <button
@@ -4726,11 +4698,6 @@ const getTxt = (key: string, fallback: string) => {
                                       type="button"
                                       disabled={isQuarterPaid}
                                       onClick={() => {
-                                        if (!isEligible) {
-                                          alert(`প্রাপক সদস্য (${searchedMember.name}) ${searchedMember.memberCategory === 'investor' ? 'ইনভেস্টার' : 'সাধারণ'} ক্যাটাগরির। ৩ মাস পর পর অতিরিক্ত কিস্তি শুধুমাত্র ওনার (৳১০,০০০) ও শেয়ার হোল্ডার (৳৫,০০০) সদস্যদের জন্য প্রযোজ্য।`);
-                                          return;
-                                        }
-
                                         let updatedQ: string[];
                                         if (isSelected) {
                                           updatedQ = sendMoneySelectedQuarterly.filter(id => id !== uniqueQKey);
@@ -4738,31 +4705,30 @@ const getTxt = (key: string, fallback: string) => {
                                           updatedQ = [...sendMoneySelectedQuarterly, uniqueQKey];
                                         }
                                         setSendMoneySelectedQuarterly(updatedQ);
-
-                                        // Re-calculate transfer amount (monthly + quarterly)
-                                        const targetMonthly = searchedMember.monthlySavingsTarget || 1000;
-                                        const monthlyTotal = sendMoneySelectedMonths.length * targetMonthly;
-                                        const quarterlyTotal = updatedQ.length * qAmount;
-                                        const grandTotal = monthlyTotal + quarterlyTotal;
-                                        setTransferAmountInput(grandTotal > 0 ? String(grandTotal) : '');
                                       }}
                                       className={`p-1 rounded-xl border text-center transition flex flex-col items-center justify-between min-h-[50px] relative ${
                                         isQuarterPaid
                                           ? 'bg-emerald-500/10 border-emerald-300 text-emerald-950 font-black shadow-3xs cursor-not-allowed opacity-90'
                                           : isSelected
                                           ? 'bg-emerald-700 text-white border-emerald-800 ring-2 ring-emerald-500 shadow-sm font-black scale-102 cursor-pointer'
-                                          : isEligible
-                                          ? 'bg-white border-amber-200/90 hover:border-amber-400 text-slate-800 font-bold hover:shadow-2xs cursor-pointer'
-                                          : 'bg-slate-50 border-slate-200 text-slate-500 opacity-80 cursor-pointer'
+                                          : 'bg-white border-amber-200/90 hover:border-amber-400 text-slate-800 font-bold hover:shadow-2xs cursor-pointer'
                                       }`}
                                     >
                                       <div className="flex items-center justify-between w-full px-0.5">
-                                        <span className={`text-[7px] font-black px-1 py-0.2 rounded font-mono ${
-                                          isSelected ? 'bg-white/20 text-white' : 'text-amber-800 bg-amber-100/90'
-                                        }`}>
-                                          {q.quarter}
-                                        </span>
-                                        {isEligible && !isQuarterPaid && (
+                                        {customMo ? (
+                                          <span className={`text-[7px] font-black px-1 py-0.2 rounded truncate max-w-[46px] ${
+                                            isSelected ? 'bg-white/20 text-white' : 'text-emerald-800 bg-emerald-100'
+                                          }`}>
+                                            {customMo}
+                                          </span>
+                                        ) : (
+                                          <span className={`text-[7px] font-black px-1 py-0.2 rounded font-mono ${
+                                            isSelected ? 'bg-white/20 text-white' : 'text-amber-800 bg-amber-100/90'
+                                          }`}>
+                                            {q.quarter}
+                                          </span>
+                                        )}
+                                        {!isQuarterPaid && (
                                           <span className={`text-[7.5px] font-bold ${isSelected ? 'text-white font-black' : 'text-amber-700'}`}>
                                             {isSelected ? '✓' : '○'}
                                           </span>
@@ -4773,25 +4739,21 @@ const getTxt = (key: string, fallback: string) => {
                                         {q.name}
                                       </span>
 
-                                      <span className={`text-[8px] font-mono font-black my-0.5 ${isSelected ? 'text-amber-200' : 'text-amber-950'}`}>
-                                        ৳{qAmount.toLocaleString('en-US')}
+                                      <span className={`text-[7.5px] font-bold my-0.5 truncate max-w-full ${isSelected ? 'text-amber-200' : 'text-amber-800'}`}>
+                                        {adminEntry?.sector ? adminEntry.sector : 'যত ইচ্ছা'}
                                       </span>
 
                                       {isQuarterPaid ? (
                                         <span className="inline-flex items-center gap-0.5 text-[7px] bg-emerald-600 text-white px-1 py-0.2 rounded font-mono font-bold w-full justify-center shadow-3xs">
-                                          <CheckCircle2 className="w-2 h-2" /> পরিশোধিত
+                                          <CheckCircle2 className="w-2 h-2" /> জমা হয়েছে
                                         </span>
                                       ) : isSelected ? (
                                         <span className="inline-flex items-center gap-0.5 text-[7px] bg-white text-emerald-900 px-1 py-0.2 rounded font-mono font-black w-full justify-center shadow-3xs">
                                           ✓ নির্বাচিত
                                         </span>
-                                      ) : isEligible ? (
-                                        <span className="inline-flex items-center gap-0.5 text-[7px] bg-rose-600 text-white px-1 py-0.2 rounded font-mono font-bold w-full justify-center shadow-3xs">
-                                          <PlusCircle className="w-2 h-2" /> বকেয়া (জমা)
-                                        </span>
                                       ) : (
-                                        <span className="text-[6.5px] text-slate-400 font-bold">
-                                          প্রযোজ্য নয়
+                                        <span className="inline-flex items-center gap-0.5 text-[7px] bg-amber-600 text-white px-1 py-0.2 rounded font-mono font-bold w-full justify-center shadow-3xs">
+                                          <PlusCircle className="w-2 h-2" /> ঐচ্ছিক জমা
                                         </span>
                                       )}
                                     </button>
@@ -4799,21 +4761,16 @@ const getTxt = (key: string, fallback: string) => {
                                 })}
                               </div>
 
-                                {/* Quick multi-quarterly selection buttons */}
-
-                                {/* Selected Quarterly Summary */}
-                                {sendMoneySelectedQuarterly.length > 0 && (
-                                  <div className="bg-amber-100 border border-amber-300 p-2 rounded-xl flex items-center justify-between text-[10.5px] font-bold text-amber-950 animate-slide-down">
-                                    <span>
-                                      🎯 <strong>{sendMoneySelectedQuarterly.length}টি ত্রৈমাসিক কিস্তি</strong> নির্বাচন করা হয়েছে
-                                    </span>
-                                    <span className="font-mono text-amber-950 font-black text-xs bg-amber-200/80 px-2 py-0.5 rounded-lg border border-amber-400/60">
-                                      মোট: ৳ {(sendMoneySelectedQuarterly.length * (searchedMember.memberCategory === 'owner' ? 10000 : 5000)).toLocaleString('en-US')}
-                                    </span>
-                                  </div>
-                                )}
-                              </div>
+                              {/* Selected Optional Project Invest Summary */}
+                              {sendMoneySelectedQuarterly.length > 0 && (
+                                <div className="bg-amber-100 border border-amber-300 p-2 rounded-xl flex items-center justify-between text-[10.5px] font-bold text-amber-950 animate-slide-down">
+                                  <span>
+                                    🎯 <strong>{sendMoneySelectedQuarterly.length}টি ঐচ্ছিক প্রজেক্ট ইনভেস্ট</strong> নির্বাচন করা হয়েছে (নিচে টাকার পরিমাণ লিখুন)
+                                  </span>
+                                </div>
+                              )}
                             </div>
+                          </div>
 
                           {/* Combined Total Summary Banner */}
                           {(sendMoneySelectedMonths.length > 0 || sendMoneySelectedQuarterly.length > 0) && (
@@ -4823,7 +4780,7 @@ const getTxt = (key: string, fallback: string) => {
                                 <span className="text-[11px] text-slate-200">
                                   {[
                                     sendMoneySelectedMonths.length > 0 ? `${sendMoneySelectedMonths.length} মাস নিয়মিত` : null,
-                                    sendMoneySelectedQuarterly.length > 0 ? `${sendMoneySelectedQuarterly.length}টি ত্রৈমাসিক` : null
+                                    sendMoneySelectedQuarterly.length > 0 ? `${sendMoneySelectedQuarterly.length}টি ঐচ্ছিক ইনভেস্ট` : null
                                   ].filter(Boolean).join(' + ')}
                                 </span>
                               </div>
@@ -5020,13 +4977,25 @@ const getTxt = (key: string, fallback: string) => {
 
                     {/* Channel specific warning */}
                     <div className="p-3 bg-white/90 border border-slate-100 rounded-xl space-y-1">
-                      {repayPayMethod === 'DBBL_Bank' ? (
-                        <>
-                          <p className="text-[10px] text-slate-800"><span className="font-bold">ব্যাংক হিসাবের নামঃ</span> MD SUJON MIA</p>
-                          <p className="text-[10px] text-slate-800"><span className="font-bold">অ্যাকাউন্টঃ</span> <span className="font-bold font-mono">2441580395850</span> (DBBL)</p>
-                          <p className="text-[10px] text-slate-800"><span className="font-bold">কার্ড নম্বরঃ</span> <span className="font-mono text-slate-600">{appConfig.personalBankCard}</span></p>
-                        </>
-                      ) : (
+                      {repayPayMethod === 'DBBL_Bank' ? (() => {
+                        const primaryLocalBank = (appConfig.paymentBanks || []).find(
+                          (b) => !b.isInternational && !b.isMobileBank && b.active !== false
+                        );
+                        return primaryLocalBank ? (
+                          <>
+                            <p className="text-[10px] text-slate-800"><span className="font-bold">ব্যাংকের নামঃ</span> {primaryLocalBank.name}</p>
+                            <p className="text-[10px] text-slate-800"><span className="font-bold">ব্যাংক হিসাবের নামঃ</span> {primaryLocalBank.holder}</p>
+                            <p className="text-[10px] text-slate-800"><span className="font-bold">অ্যাকাউন্টঃ</span> <span className="font-bold font-mono">{primaryLocalBank.accNum}</span></p>
+                            {(primaryLocalBank.visaNum || appConfig.personalBankCard) && (
+                              <p className="text-[10px] text-slate-800"><span className="font-bold">কার্ড নম্বরঃ</span> <span className="font-mono text-slate-600">{primaryLocalBank.visaNum || appConfig.personalBankCard}</span></p>
+                            )}
+                          </>
+                        ) : (
+                          <p className="text-[10px] text-slate-700 font-bold">
+                            কোনো সক্রিয় বাংলাদেশি ব্যাংক অ্যাকাউন্ট সেট করা নেই।
+                          </p>
+                        );
+                      })() : (
                         <>
                           <p className="text-[10px] text-slate-800"><span className="font-bold">পার্সোনাল নম্বরঃ</span> <span className="font-bold font-mono text-emerald-900 text-xs">{appConfig.personalMfsNumber}</span></p>
                           <p className="text-[9px] text-rose-700 font-bold leading-none">*এই নম্বরে সেন্ডমানি (Send Money) সম্পন্ন করার পর নিচের ফরমটি পূরণ করুন।</p>
@@ -5370,12 +5339,11 @@ const getTxt = (key: string, fallback: string) => {
                   {transferType === 'member' && (
                     <div className="space-y-1.5 p-3.5 bg-indigo-50/70 border border-indigo-150/40 rounded-2xl">
                       <label className="block text-xs font-black text-indigo-950 uppercase tracking-wide">ফান্ড স্থানান্তরের উৎস সেকশন (Source Wallet)</label>
-                      <p className="text-[9px] text-emerald-700 font-bold">BNB সদস্য থেকে সদস্য (মেইন ব্যালেন্স ও সমিতি ভার্চুয়াল একাউন্ট) এবং টেলিকম/শপ ওয়ালেটে সরাসরি ইনস্ট্যান্ট স্থানান্তরিত হয় (100% অটোমেটিক)।</p>
-                      <div className="grid grid-cols-3 gap-2 mt-2">
+                      <p className="text-[9px] text-emerald-700 font-bold">BNB সদস্য থেকে সদস্য (মেইন ওয়ালেট এবং ২% বোনাস রিচার্জ ব্যালেন্স) সরাসরি ইনস্ট্যান্ট স্থানান্তরিত হয় (100% অটোমেটিক)।</p>
+                      <div className="grid grid-cols-2 gap-2 mt-2">
                         {[
-                          { id: 'samity', label: 'সমিতি', desc: `৳ ${(liveUser.balance || 0).toLocaleString('en-US')}` },
-                          { id: 'telecom', label: 'টেলিকম', desc: `৳ ${(liveUser.telecomBalance || 0).toLocaleString('en-US')}` },
-                          { id: 'shop', label: 'সুপার শপ', desc: `৳ ${(liveUser.superShopBalance || 0).toLocaleString('en-US')}` }
+                          { id: 'samity', label: 'মেইন ওয়ালেট', desc: `৳ ${(liveUser.balance || 0).toLocaleString('en-US')}` },
+                          { id: 'telecom', label: 'রিচার্জ ব্যালেন্স (২%)', desc: `৳ ${(liveUser.telecomBalance || 0).toLocaleString('en-US')}` }
                         ].map((sect, idx) => (
                           <button
                             key={`${sect.id}-${idx}`}
@@ -5427,10 +5395,9 @@ const getTxt = (key: string, fallback: string) => {
                           <label className="block text-xs font-black text-indigo-950 uppercase tracking-wide">গন্তব্য ওয়ালেট নির্বাচন করুন (Destination Wallet)</label>
                           <p className="text-[9px] text-slate-500 font-medium font-sans">আপনার মেইন ব্যালেন্স থেকে অন্য ওয়ালেটে স্থানান্তরের জন্য গন্তব্য ওয়ালেট সিলেক্ট করুন।</p>
                           {transferSector === 'samity' ? (
-                            <div className="grid grid-cols-3 gap-2 mt-2">
+                            <div className="grid grid-cols-2 gap-2 mt-2">
                               {[
-                                { id: 'telecom', label: 'টেলিকম ওয়ালেট' },
-                                { id: 'shop', label: 'সুপার শপ' },
+                                { id: 'telecom', label: 'রিচার্জ ব্যালেন্স' },
                                 { id: 'savings', label: 'সমিতি সঞ্চয়' }
                               ]
                               .map((tgt, idx) => (
@@ -5891,8 +5858,12 @@ const getTxt = (key: string, fallback: string) => {
             </div>
             <div className="flex-1 min-w-0">
               <div className="flex items-center justify-between gap-1">
-                <span className="text-[10px] font-black uppercase text-amber-400 tracking-wider">🔔 নতুন নোটিফিকেশন</span>
-                <span className="text-[9px] text-slate-400 font-mono">এখনই</span>
+                <span className="text-[10px] font-black uppercase text-amber-400 tracking-wider">
+                  {appLanguage === 'en' ? 'New Notification' : 'নতুন নোটিফিকেশন'}
+                </span>
+                <span className="text-[9px] text-slate-400 font-mono">
+                  {appLanguage === 'en' ? 'Just now' : 'এখনই'}
+                </span>
               </div>
               <h4 className="text-xs sm:text-sm font-black text-white leading-snug font-sans mt-0.5">
                 {livePushToast.title}

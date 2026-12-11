@@ -1,6 +1,7 @@
 import { doc, getDoc, updateDoc, setDoc, runTransaction, collection, addDoc, getDocs, query, where } from 'firebase/firestore';
 import { db } from './firebase';
-import { User, Transaction, SAMITY_MONTHS, getEffectiveBalance, normalizePaidMonthsArray, getUniquePaidMonthsCount, getEffectivePaidMonthsList } from '../types';
+import { User, Transaction, SamityFrozenFineRecord, SAMITY_MONTHS, SAMITY_QUARTERLY_MONTHS, getEffectiveBalance, normalizePaidMonthsArray, getUniquePaidMonthsCount, getEffectivePaidMonthsList } from '../types';
+import { isOfficialAdminEmail } from './adminAccessControl';
 
 /**
  * Check if a specific month is marked as paid for a user.
@@ -64,8 +65,8 @@ export function getUnpaidSamityMonths(
       return;
     }
     // If enforceGracePeriod is requested and targetYear is currentYear and this is the current month:
-    // If today is <= 9th (1st to 9th of the month), member has time to pay manually, NOT overdue!
-    if (enforceGracePeriod && targetYear === currentYear && idx === currentMonthIdx && currentDay <= 9) {
+    // If today is <= 15th (1st to 15th of the month), member has time to pay, NOT overdue!
+    if (enforceGracePeriod && targetYear === currentYear && idx === currentMonthIdx && currentDay <= 15) {
       return;
     }
     const isPaid = isUserMonthPaid(user, targetYear, m.id, idx);
@@ -86,40 +87,39 @@ export function getUnpaidSamityMonths(
 
 /**
  * Fine calculation based on updated user rules:
- * - 1st to 15th: 0 fine (নিয়মিত কিস্তির সময়, শেষ তারিখ ১৫ই অক্টোবর/চলতি মাস)
- * - 16th onwards: 16 তারিখ থেকে প্রতিদিন ১ টাকা জরিমানা শুরু (বকেয়ার ১ম দিন = ৳১)
- * - 16th to 45th day (প্রথম ৩০ বকেয়া দিন): প্রতিদিন ৳১ জরিমানা
- * - 46th day onwards (৩০ দিন পার হওয়ার পর): প্রতিদিন ৳১০ জরিমানা
+ * - 1st to 15th: 0 fine (প্রতি মাসের ১৫ তারিখের ভিতরে কিস্তি পরিশোধ বাধ্যতামূলক)
+ * - 16th onwards: প্রতিদিনের জন্য হাজারে ১ টাকা করে জরিমানা (প্রত্যেক কিস্তির জন্য: ৳১,০০০ = ৳১/দিন, ৳২,০০০ = ৳২/দিন, ৳৩,০০০ = ৳৩/দিন, ৳৫,০০০ = ৳৫/দিন)
  */
-export function calculateSamityFine(dayOfMonth: number, totalDaysElapsed?: number): { fineAmount: number; statusText: string; isPenalty: boolean; daysLate: number } {
+export function calculateSamityFine(
+  dayOfMonth: number,
+  totalDaysElapsed?: number,
+  monthlyInstallmentAmount: number = 1000,
+  ratePerThousand: number = 1
+): { fineAmount: number; statusText: string; isPenalty: boolean; daysLate: number; dailyRate: number } {
   const elapsed = typeof totalDaysElapsed === 'number' ? totalDaysElapsed : dayOfMonth;
+  const safeRatePerThousand = Math.max(0, Number(ratePerThousand) || 1);
+  const safeInstallment = Math.max(1000, Number(monthlyInstallmentAmount) || 1000);
+  const dailyRate = Math.max(1, Math.round((safeInstallment / 1000) * safeRatePerThousand));
 
   if (elapsed <= 15) {
-    return { fineAmount: 0, statusText: '১-১৫ তারিখ: নিয়মিত কিস্তির সময় (কোনো জরিমানা নেই)', isPenalty: false, daysLate: 0 };
+    return {
+      fineAmount: 0,
+      statusText: '১-১৫ তারিখ: নিয়মিত কিস্তির সময় (কোনো জরিমানা নেই)',
+      isPenalty: false,
+      daysLate: 0,
+      dailyRate
+    };
   }
 
   // ১৬ তারিখ থেকে বকেয়া দিন গণনা (১৬ তারিখ = বকেয়ার ১ম দিন)
   const daysLate = elapsed - 15;
-
-  // ১৬ তারিখ থেকে ৩০ দিন (অর্থাৎ ১৬ থেকে ৪৫তম দিন পর্যন্ত): প্রতিদিন ৳১ জরিমানা
-  if (daysLate <= 30) {
-    const fine = daysLate * 1;
-    return { 
-      fineAmount: fine, 
-      statusText: `১৬ তারিখ থেকে ৩০ দিন: প্রতিদিন ৳১ জরিমানা (বকেয়া: ${daysLate} দিন = ৳${fine})`, 
-      isPenalty: true, 
-      daysLate 
-    };
-  }
-
-  // ৩০ দিন অতিক্রান্ত হলে (অর্থাৎ ৪৬তম দিন থেকে / বকেয়ার ৩১তম দিন থেকে): প্রতিদিন ৳১০ জরিমানা
-  const daysAt10Rate = daysLate - 30;
-  const fine = (30 * 1) + (daysAt10Rate * 10);
-  return { 
-    fineAmount: fine, 
-    statusText: `৩০ দিন অতিক্রান্ত (৪৬তম দিন থেকে): প্রতিদিন ৳১০ জরিমানা (বকেয়া: ${daysLate} দিন = ৳${fine})`, 
-    isPenalty: true, 
-    daysLate 
+  const fine = daysLate * dailyRate;
+  return {
+    fineAmount: fine,
+    statusText: `১৬ তারিখ থেকে বিলম্ব: প্রতিদিন হাজারে ৳${safeRatePerThousand} হারে ৳${dailyRate}/দিন (বকেয়া: ${daysLate} দিন = ৳${fine})`,
+    isPenalty: true,
+    daysLate,
+    dailyRate
   };
 }
 
@@ -128,22 +128,26 @@ export function calculateSamityFine(dayOfMonth: number, totalDaysElapsed?: numbe
  * Enforces:
  * 1) Global Fine Switch (appConfig.autoFineEnabled !== false && appConfig.lateFineEnabled !== false)
  * 2) Individual Member Fine Switch (user.fineEnabled !== false)
- * 3) Running Current Month Rule (only calculates fine for current running month)
+ * 3) Running Current Month Rule or past unpaid overdue months
  */
 export function calculateOverdueDaysAndFine(
-  targetYear: number, 
-  targetMonthIdx: number, 
-  appConfigObj?: any, 
+  targetYear: number,
+  targetMonthIdx: number,
+  appConfigObj?: any,
   userObj?: User
-): { daysLate: number; fineAmount: number; statusText: string } {
+): { daysLate: number; fineAmount: number; statusText: string; dailyRate: number } {
+  const monthlyRate = userObj ? getUserMonthlyInstallmentRate(userObj) : 1000;
+  const ratePerThousand = Math.max(1, Number(appConfigObj?.lateFineAmount) || 1);
+  const dailyRate = Math.max(1, Math.round((monthlyRate / 1000) * ratePerThousand));
+
   // 1. Check Global Fine Switch
   if (appConfigObj && (appConfigObj.autoFineEnabled === false || appConfigObj.lateFineEnabled === false)) {
-    return { daysLate: 0, fineAmount: 0, statusText: 'গ্লোবাল জরিমানা সিস্টেম বন্ধ (OFF)' };
+    return { daysLate: 0, fineAmount: 0, statusText: 'গ্লোবাল জরিমানা সিস্টেম বন্ধ (OFF)', dailyRate };
   }
 
   // 2. Check Individual Member Fine Switch
   if (userObj && userObj.fineEnabled === false) {
-    return { daysLate: 0, fineAmount: 0, statusText: 'সদস্যের জরিমানা মওকুফ সক্রিয় (OFF)' };
+    return { daysLate: 0, fineAmount: 0, statusText: 'সদস্যের জরিমানা মওকুফ সক্রিয় (OFF)', dailyRate };
   }
 
   const now = new Date();
@@ -151,13 +155,26 @@ export function calculateOverdueDaysAndFine(
   const currentMonthIdx = now.getMonth();
   const currentDay = now.getDate();
 
-  // Rule: Fine applies ONLY to current running month (রানিং মাস)!
-  if (targetYear !== currentYear || targetMonthIdx !== currentMonthIdx) {
-    return { daysLate: 0, fineAmount: 0, statusText: 'শুধুমাত্র রানিং বর্তমান মাসে জরিমানা গণনা করা হয় (অন্য মাসের জরিমানা নেই)' };
+  if (targetYear > currentYear || (targetYear === currentYear && targetMonthIdx > currentMonthIdx)) {
+    return { daysLate: 0, fineAmount: 0, statusText: 'ভবিষ্যৎ মাসের কিস্তি (কোনো জরিমানা নেই)', dailyRate };
   }
 
-  const res = calculateSamityFine(currentDay);
-  return { daysLate: res.daysLate, fineAmount: res.fineAmount, statusText: res.statusText };
+  if (targetYear === currentYear && targetMonthIdx === currentMonthIdx) {
+    const res = calculateSamityFine(currentDay, undefined, monthlyRate, ratePerThousand);
+    return { daysLate: res.daysLate, fineAmount: res.fineAmount, statusText: res.statusText, dailyRate: res.dailyRate };
+  }
+
+  // Past month in current year or earlier year: count days elapsed since the 15th of that month
+  const dueDate = new Date(targetYear, targetMonthIdx, 15, 23, 59, 59);
+  const todayEnd = new Date(currentYear, currentMonthIdx, currentDay, 23, 59, 59);
+  const daysLate = Math.max(1, Math.floor((todayEnd.getTime() - dueDate.getTime()) / (1000 * 60 * 60 * 24)));
+  const fineAmount = daysLate * dailyRate;
+  return {
+    daysLate,
+    fineAmount,
+    statusText: `১৫ তারিখের পর ${daysLate} দিন বিলম্ব (৳${dailyRate}/দিন = ৳${fineAmount})`,
+    dailyRate
+  };
 }
 
 /**
@@ -180,16 +197,11 @@ export function getUserMonthlyInstallmentRate(user: User): number {
 }
 
 /**
- * Returns member category quarterly rate (জানুয়ারি, এপ্রিল, জুলাই, অক্টোবর):
- * 🔴 ওনার: ৳১০,০০০
- * 🟡 শেয়ার হোল্ডার: ৳৫,০০০
- * ⚪ ইনভেস্টার: ৳০ (নেই)
+ * Mandatory quarterly installments are removed.
+ * All 4 Samity categories may voluntarily invest any desired amount up to 4 times per year.
  */
-export function getUserQuarterlyInstallmentRate(user: User): number {
-  if (!user) return 0;
-  if (user.memberCategory === 'owner') return 10000;
-  if (user.memberCategory === 'shareholder') return 5000;
-  return 0; // Invester has NO quarterly installment!
+export function getUserQuarterlyInstallmentRate(_user: User): number {
+  return 0;
 }
 
 /**
@@ -198,6 +210,12 @@ export function getUserQuarterlyInstallmentRate(user: User): number {
 export function isUserQuarterlyPaid(user: User, year: number, qId: string): boolean {
   if (!user) return false;
   const qKey = `${year}-${qId.toLowerCase().trim()}`;
+  const extraList = Array.isArray(user.samityExtraInvestments) ? user.samityExtraInvestments : [];
+  const matchingEntry = extraList.find((item) => item && item.quarterKey === qKey);
+  if (matchingEntry) {
+    if (matchingEntry.status === 'unpaid') return false;
+    if (matchingEntry.status === 'paid' && (Number(matchingEntry.amount) || 0) > 0) return true;
+  }
   const qList = Array.isArray(user.samityQuarterlyPaidMonths) ? user.samityQuarterlyPaidMonths : [];
   return qList.includes(qKey);
 }
@@ -941,13 +959,18 @@ export async function processQuarterlyInstallmentPayment(
   deductFromMainBalance: boolean = true,
   payerUser?: User,
   paymentSource: 'payer' | 'target' = 'payer',
-  customAmount?: number
+  customAmount?: number,
+  sector?: string,
+  investDate?: string
 ): Promise<{ success: boolean; message: string; newBalance?: number; newSavings?: number }> {
   if (!targetUser || !targetUser.uid) {
     return { success: false, message: 'অবৈধ ব্যবহারকারী প্রোফাইল।' };
   }
 
-  const qKey = `${year}-${quarterId.toLowerCase().trim()}`;
+  const normalizedQId = quarterId.toLowerCase().trim();
+  const qKey = `${year}-${normalizedQId}`;
+  const cleanSector = (sector || '').trim() || 'সাধারণ প্রজেক্ট ইনভেস্ট';
+  const cleanDate = (investDate || '').trim() || new Date().toISOString().split('T')[0];
   const targetUserRef = doc(db, 'users', targetUser.uid);
   const isPayerDifferent = Boolean(payerUser && payerUser.uid && payerUser.uid !== targetUser.uid && paymentSource === 'payer');
   const payerRef = isPayerDifferent ? doc(db, 'users', payerUser!.uid) : null;
@@ -960,16 +983,24 @@ export async function processQuarterlyInstallmentPayment(
       }
 
       const freshTarget = uSnap.data() as User;
-      const isOwner = freshTarget.memberCategory === 'owner';
-      const isShareholder = freshTarget.memberCategory === 'shareholder';
-
-      const qRate = (typeof customAmount === 'number' && customAmount > 0) 
-        ? customAmount 
-        : (isOwner ? 10000 : isShareholder ? 5000 : 10000);
+      const existingExtraList = Array.isArray(freshTarget.samityExtraInvestments) ? [...freshTarget.samityExtraInvestments] : [];
+      const existingEntry = existingExtraList.find((item) => item && item.quarterKey === qKey);
       const qExisting: string[] = Array.isArray(freshTarget.samityQuarterlyPaidMonths) ? freshTarget.samityQuarterlyPaidMonths : [];
 
-      if (qExisting.includes(qKey)) {
-        throw new Error(`এই ত্রৈমাসিক কিস্তি (${qKey}) ইতিমধ্যে পরিশোধ করা হয়েছে।`);
+      const isAlreadyPaid = existingEntry
+        ? existingEntry.status !== 'unpaid' && (Number(existingEntry.amount) || 0) > 0
+        : qExisting.includes(qKey);
+
+      if (isAlreadyPaid) {
+        throw new Error(`এই এক্সট্রা ইনভেস্টমেন্ট (${qKey}) ইতিমধ্যে পরিশোধ করা হয়েছে।`);
+      }
+
+      const adminAssignedAmt = Number(existingEntry?.assignedAmount) || 0;
+      const qRate = adminAssignedAmt > 0
+        ? adminAssignedAmt
+        : ((typeof customAmount === 'number' && customAmount > 0) ? customAmount : 0);
+      if (qRate <= 0) {
+        throw new Error('অনুগ্রহ করে প্রজেক্ট ইনভেস্টমেন্টের সঠিক পরিমাণ (টাকা) লিখুন।');
       }
 
       let payerLiveBal = 0;
@@ -984,7 +1015,7 @@ export async function processQuarterlyInstallmentPayment(
         payerLiveBal = getEffectiveBalance(freshPayer);
 
         if (deductFromMainBalance && payerLiveBal < qRate) {
-          throw new Error(`আপনার মেইন ব্যালেন্সে পর্যাপ্ত টাকা নেই। আপনার ব্যালেন্স ৳${payerLiveBal.toLocaleString('bn-BD')}, কিন্তু কিস্তির পরিমাণ ৳${qRate.toLocaleString('bn-BD')} টাকা।`);
+          throw new Error(`আপনার মেইন ব্যালেন্সে পর্যাপ্ত টাকা নেই। আপনার ব্যালেন্স ৳${payerLiveBal.toLocaleString('bn-BD')}, কিন্তু ইনভেস্ট পরিমাণ ৳${qRate.toLocaleString('bn-BD')} টাকা।`);
         }
 
         const newPayerBal = deductFromMainBalance ? Math.max(0, payerLiveBal - qRate) : payerLiveBal;
@@ -996,7 +1027,7 @@ export async function processQuarterlyInstallmentPayment(
       } else {
         const targetLiveBal = getEffectiveBalance(freshTarget);
         if (deductFromMainBalance && targetLiveBal < qRate) {
-          throw new Error(`সদস্যের মেইন ব্যালেন্সে পর্যাপ্ত টাকা নেই। বর্তমান ব্যালেন্স ৳${targetLiveBal.toLocaleString('bn-BD')}, কিন্তু কিস্তির পরিমাণ ৳${qRate.toLocaleString('bn-BD')} টাকা।`);
+          throw new Error(`সদস্যের মেইন ব্যালেন্সে পর্যাপ্ত টাকা নেই। বর্তমান ব্যালেন্স ৳${targetLiveBal.toLocaleString('bn-BD')}, কিন্তু ইনভেস্ট পরিমাণ ৳${qRate.toLocaleString('bn-BD')} টাকা।`);
         }
         const newTargetBal = deductFromMainBalance ? Math.max(0, targetLiveBal - qRate) : targetLiveBal;
         transaction.update(targetUserRef, {
@@ -1005,6 +1036,15 @@ export async function processQuarterlyInstallmentPayment(
           updatedAt: new Date().toISOString()
         });
       }
+
+      const slotObj = SAMITY_QUARTERLY_MONTHS.find((q) => q.id === normalizedQId);
+      const slotName = slotObj?.name || 'এক্সট্রা ইনভেস্ট';
+      const resolvedCustomMonth = (existingEntry?.customMonth || '').trim();
+      const resolvedSector = (existingEntry?.sector || '').trim() || cleanSector;
+      const resolvedDetails = (existingEntry?.details || existingEntry?.note || '').trim();
+      const resolvedDate = (existingEntry?.date || '').trim() || cleanDate;
+      const qMonthName = resolvedCustomMonth ? `${resolvedCustomMonth} (${slotName})` : slotName;
+      const nowIso = new Date().toISOString();
 
       const currentSavings = Number(freshTarget.savings) || 0;
       const newSavings = currentSavings + qRate;
@@ -1015,6 +1055,30 @@ export async function processQuarterlyInstallmentPayment(
         ...qAmountsExisting,
         [qKey]: qRate
       };
+      const qSectorsExisting = freshTarget.samityQuarterlyPaidSectors || {};
+      const updatedQSectors = {
+        ...qSectorsExisting,
+        [qKey]: resolvedSector
+      };
+      const newExtraEntry = {
+        id: existingEntry?.id || `extra_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        quarterKey: qKey,
+        year,
+        quarterId: normalizedQId,
+        quarterLabel: qMonthName,
+        ...(resolvedCustomMonth ? { customMonth: resolvedCustomMonth } : {}),
+        amount: qRate,
+        ...(adminAssignedAmt > 0 ? { assignedAmount: adminAssignedAmt } : {}),
+        sector: resolvedSector,
+        ...(resolvedDetails ? { details: resolvedDetails, note: resolvedDetails } : {}),
+        date: resolvedDate,
+        status: 'paid' as const,
+        addedBy: existingEntry?.addedBy === 'admin' ? ('admin' as const) : ('member' as const),
+        createdAt: existingEntry?.createdAt || nowIso,
+        updatedAt: nowIso
+      };
+      const filteredExtra = existingExtraList.filter(item => item.quarterKey !== qKey);
+      filteredExtra.push(newExtraEntry);
 
       transaction.update(targetUserRef, {
         savings: newSavings,
@@ -1022,11 +1086,11 @@ export async function processQuarterlyInstallmentPayment(
         shares: newShares,
         samityQuarterlyPaidMonths: updatedQMonths,
         samityQuarterlyPaidAmounts: updatedQAmounts,
-        updatedAt: new Date().toISOString()
+        samityQuarterlyPaidSectors: updatedQSectors,
+        samityExtraInvestments: filteredExtra,
+        updatedAt: nowIso
       });
 
-      const qMonthName = quarterId === 'jan' ? 'জানুয়ারি' : quarterId === 'apr' ? 'এপ্রিল' : quarterId === 'jul' ? 'জুলাই' : 'অক্টোবর';
-      const nowIso = new Date().toISOString();
       const receiptCode = `Q-SAV-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
 
       if (isPayerDifferent && freshPayer) {
@@ -1039,12 +1103,13 @@ export async function processQuarterlyInstallmentPayment(
           userPhone: freshPayer.phone || '',
           memberId: freshPayer.memberId || '',
           type: 'samity_deposit',
-          typeLabel: `অন্যের ত্রৈমাসিক কিস্তি (${qMonthName} ${year})`,
+          category: 'samity_extra_invest',
+          typeLabel: `অন্যের এক্সট্রা ইনভেস্ট (${qMonthName} ${year})`,
           amount: qRate,
           status: 'approved',
           isApproved: true,
           paymentMethod: 'BNB Wallet',
-          description: `সদস্য ${freshTarget.name || ''} (${freshTarget.memberId || ''})-এর ${qMonthName} ${year} ত্রৈমাসিক কিস্তি ৳${qRate.toLocaleString('bn-BD')} টাকা আপনার ওয়ালেট থেকে পরিশোধ করা হয়েছে।`,
+          description: `সদস্য ${freshTarget.name || ''} (${freshTarget.memberId || ''})-এর ${qMonthName} ${year} এক্সট্রা ইনভেস্ট ৳${qRate.toLocaleString('bn-BD')} (খাত: ${resolvedSector}) আপনার ওয়ালেট থেকে পরিশোধ করা হয়েছে।`,
           createdAt: nowIso,
           receiptNo: receiptCode
         });
@@ -1054,8 +1119,8 @@ export async function processQuarterlyInstallmentPayment(
           id: payerNotifRef.id,
           userId: freshPayer.uid,
           memberId: freshPayer.memberId || '',
-          title: `✅ সদস্যের ত্রৈমাসিক কিস্তি পরিশোধ সফল (${qMonthName} ${year})`,
-          body: `আপনার ব্যালেন্স থেকে সদস্য ${freshTarget.name} (${freshTarget.memberId})-এর ${qMonthName} ${year} কিস্তি ৳${qRate.toLocaleString('bn-BD')} টাকা সফলভাবে জমা হয়েছে।`,
+          title: `✅ সদস্যের এক্সট্রা ইনভেস্ট সফল (${qMonthName} ${year})`,
+          body: `আপনার ব্যালেন্স থেকে সদস্য ${freshTarget.name} (${freshTarget.memberId})-এর ${qMonthName} ${year} এক্সট্রা ইনভেস্ট ৳${qRate.toLocaleString('bn-BD')} (খাত: ${resolvedSector}) সফলভাবে জমা হয়েছে।`,
           read: false,
           isPersonal: true,
           isTransactionHistory: true,
@@ -1072,12 +1137,13 @@ export async function processQuarterlyInstallmentPayment(
           userPhone: freshTarget.phone || '',
           memberId: freshTarget.memberId || '',
           type: 'samity_deposit',
-          typeLabel: `ত্রৈমাসিক কিস্তি জমা (${freshPayer.name} কর্তৃক)`,
+          category: 'samity_extra_invest',
+          typeLabel: `এক্সট্রা ইনভেস্ট জমা (${freshPayer.name} কর্তৃক)`,
           amount: qRate,
           status: 'approved',
           isApproved: true,
           paymentMethod: 'Member Sponsor Deposit',
-          description: `সদস্য ${freshPayer.name || ''} (${freshPayer.memberId || ''})-এর ওয়ালেট থেকে আপনার ${qMonthName} ${year} ত্রৈমাসিক কিস্তি ৳${qRate.toLocaleString('bn-BD')} জমা সম্পন্ন।`,
+          description: `সদস্য ${freshPayer.name || ''} (${freshPayer.memberId || ''})-এর ওয়ালেট থেকে আপনার ${qMonthName} ${year} এক্সট্রা ইনভেস্ট ৳${qRate.toLocaleString('bn-BD')} (খাত: ${resolvedSector}) জমা সম্পন্ন।`,
           createdAt: nowIso,
           receiptNo: receiptCode
         });
@@ -1087,8 +1153,8 @@ export async function processQuarterlyInstallmentPayment(
           id: targetNotifRef.id,
           userId: freshTarget.uid,
           memberId: freshTarget.memberId || '',
-          title: `🎉 ত্রৈমাসিক কিস্তি জমা সম্পন্ন (${qMonthName} ${year})`,
-          body: `সদস্য ${freshPayer.name} (${freshPayer.memberId}) কর্তৃক আপনার ${qMonthName} ${year} সালের ত্রৈমাসিক কিস্তি ৳${qRate.toLocaleString('bn-BD')} টাকা সঞ্চয় ফান্ডে জমা করা হয়েছে। নতুন সঞ্চয়: ৳${newSavings.toLocaleString('bn-BD')}।`,
+          title: `🎉 এক্সট্রা ইনভেস্ট জমা সম্পন্ন (${qMonthName} ${year})`,
+          body: `সদস্য ${freshPayer.name} (${freshPayer.memberId}) কর্তৃক আপনার ${qMonthName} ${year} সালের এক্সট্রা ইনভেস্ট ৳${qRate.toLocaleString('bn-BD')} (খাত: ${resolvedSector}) সঞ্চয় ফান্ডে জমা করা হয়েছে। নতুন সঞ্চয়: ৳${newSavings.toLocaleString('bn-BD')}।`,
           read: false,
           isPersonal: true,
           isTransactionHistory: true,
@@ -1107,12 +1173,13 @@ export async function processQuarterlyInstallmentPayment(
           userPhone: freshTarget.phone || targetUser.phone || '',
           memberId: freshTarget.memberId || targetUser.memberId || '',
           type: 'samity_deposit',
-          typeLabel: `ত্রৈমাসিক কিস্তি (${qMonthName} ${year})`,
+          category: 'samity_extra_invest',
+          typeLabel: `এক্সট্রা ইনভেস্ট (${qMonthName} ${year})`,
           amount: qRate,
           status: 'approved',
           isApproved: true,
           paymentMethod: deductFromMainBalance ? 'BNB Wallet' : 'Direct Deposit',
-          description: `মেইন ব্যালেন্স থেকে ${qMonthName} ${year} ত্রৈমাসিক অতিরিক্ত কিস্তি ৳${qRate.toLocaleString('bn-BD')} টাকা জমা দেওয়া হয়েছে।`,
+          description: `মেইন ব্যালেন্স থেকে ${qMonthName} ${year} এক্সট্রা ইনভেস্ট ৳${qRate.toLocaleString('bn-BD')} টাকা (খাত: ${resolvedSector}) জমা দেওয়া হয়েছে।`,
           createdAt: nowIso,
           receiptNo: receiptCode
         });
@@ -1121,8 +1188,8 @@ export async function processQuarterlyInstallmentPayment(
           id: notifRef.id,
           userId: targetUser.uid,
           memberId: freshTarget.memberId || targetUser.memberId || '',
-          title: `🎉 ত্রৈমাসিক অতিরিক্ত কিস্তি জমা সম্পন্ন (${qMonthName} ${year})`,
-          body: `আপনার মেইন ব্যালেন্স থেকে ${qMonthName} ${year} সালের ত্রৈমাসিক কিস্তি ৳${qRate.toLocaleString('bn-BD')} টাকা সফলভাবে কেটে সঞ্চয় তহবিলে জমা করা হয়েছে। নতুন সঞ্চয় ব্যালেন্স: ৳${newSavings.toLocaleString('bn-BD')}।`,
+          title: `🎉 এক্সট্রা ইনভেস্ট জমা সম্পন্ন (${qMonthName} ${year})`,
+          body: `আপনার মেইন ব্যালেন্স থেকে ${qMonthName} ${year} সালের এক্সট্রা ইনভেস্ট ৳${qRate.toLocaleString('bn-BD')} টাকা (খাত: ${resolvedSector}) সফলভাবে সঞ্চয় তহবিলে জমা করা হয়েছে। নতুন মোট সঞ্চয়: ৳${newSavings.toLocaleString('bn-BD')}।`,
           read: false,
           isPersonal: true,
           isTransactionHistory: true,
@@ -1134,8 +1201,8 @@ export async function processQuarterlyInstallmentPayment(
       return {
         success: true,
         message: isPayerDifferent
-          ? `অভিনন্দন! সদস্য ${freshTarget.name}-এর ${qMonthName} ${year} সালের ত্রৈমাসিক কিস্তি ৳${qRate.toLocaleString('bn-BD')} টাকা সফলভাবে জমা হয়েছে।`
-          : `অভিনন্দন! ${qMonthName} ${year} সালের ত্রৈমাসিক কিস্তি ৳${qRate.toLocaleString('bn-BD')} টাকা সফলভাবে জমা হয়েছে।`,
+          ? `অভিনন্দন! সদস্য ${freshTarget.name}-এর ${qMonthName} ${year} সালের এক্সট্রা ইনভেস্ট ৳${qRate.toLocaleString('bn-BD')} (খাত: ${resolvedSector}) সফলভাবে জমা হয়েছে।`
+          : `অভিনন্দন! ${qMonthName} ${year} সালের এক্সট্রা ইনভেস্ট ৳${qRate.toLocaleString('bn-BD')} টাকা (খাত: ${resolvedSector}) সফলভাবে জমা হয়েছে।`,
         newBalance: isPayerDifferent ? (freshPayer ? Math.max(0, payerLiveBal - qRate) : 0) : Math.max(0, getEffectiveBalance(freshTarget) - qRate),
         newSavings: newSavings
       };
@@ -1146,15 +1213,14 @@ export async function processQuarterlyInstallmentPayment(
     console.error('Error in processQuarterlyInstallmentPayment:', error);
     return {
       success: false,
-      message: error?.message || 'ত্রৈমাসিক কিস্তি পরিশোধে সমস্যা হয়েছে।'
+      message: error?.message || 'এক্সট্রা ইনভেস্ট পরিশোধে সমস্যা হয়েছে।'
     };
   }
 }
 
 /**
- * Process multiple quarterly installment payments at once (e.g. 2, 3, or all 4 quarters together).
- * Can be paid in advance or anytime by Owner (৳10,000/q) or Shareholder (৳5,000/q).
- * Supports paying for own account or for another user.
+ * Process multiple optional yearly project investments at once (up to 4 times/year, any voluntary amount).
+ * Open to all Samity member categories (Owner, Shareholder, Investor, Supporter).
  */
 export async function processMultipleQuarterlyInstallmentsPayment(
   targetUser: User,
@@ -1162,13 +1228,14 @@ export async function processMultipleQuarterlyInstallmentsPayment(
   quarterIds: string[],
   deductFromMainBalance: boolean = true,
   payerUser?: User,
-  paymentSource: 'payer' | 'target' = 'payer'
+  paymentSource: 'payer' | 'target' = 'payer',
+  customAmountPerSlot?: number
 ): Promise<{ success: boolean; message: string; paidCount?: number; newBalance?: number; newSavings?: number }> {
   if (!targetUser || !targetUser.uid) {
     return { success: false, message: 'অবৈধ ব্যবহারকারী প্রোফাইল।' };
   }
   if (!quarterIds || quarterIds.length === 0) {
-    return { success: false, message: 'কোনো ত্রৈমাসিক কিস্তি নির্বাচন করা হয়নি।' };
+    return { success: false, message: 'কোনো ঐচ্ছিক প্রজেক্ট ইনভেস্ট স্লট নির্বাচন করা হয়নি।' };
   }
 
   const targetUserRef = doc(db, 'users', targetUser.uid);
@@ -1183,28 +1250,32 @@ export async function processMultipleQuarterlyInstallmentsPayment(
       }
 
       const freshTarget = uSnap.data() as User;
-      const isOwner = freshTarget.memberCategory === 'owner';
-      const isShareholder = freshTarget.memberCategory === 'shareholder';
-
-      if (!isOwner && !isShareholder) {
-        throw new Error('ত্রৈমাসিক অতিরিক্ত কিস্তি শুধুমাত্র ওনার (৳১০,০০০) এবং শেয়ার হোল্ডার (৳৫,০০০) সদস্যদের জন্য প্রযোজ্য।');
+      const qRatePerMonth = (typeof customAmountPerSlot === 'number' && customAmountPerSlot > 0) ? customAmountPerSlot : 0;
+      if (qRatePerMonth <= 0) {
+        throw new Error('অনুগ্রহ করে ঐচ্ছিক প্রজেক্ট ইনভেস্টমেন্টের পরিমাণ (টাকা) নির্ধারণ করুন।');
       }
-
-      const qRatePerMonth = isOwner ? 10000 : 5000;
+      const existingExtraList = Array.isArray(freshTarget.samityExtraInvestments) ? [...freshTarget.samityExtraInvestments] : [];
       const qExisting: string[] = Array.isArray(freshTarget.samityQuarterlyPaidMonths) ? freshTarget.samityQuarterlyPaidMonths : [];
 
-      // Filter only unpaid quarters among requested
+      // Filter only unpaid slots among requested
       const targetKeysToPay: Array<{ id: string; key: string; name: string }> = [];
       quarterIds.forEach(qId => {
-        const key = `${year}-${qId.toLowerCase().trim()}`;
-        if (!qExisting.includes(key)) {
-          const name = qId === 'jan' ? 'জানুয়ারি' : qId === 'apr' ? 'এপ্রিল' : qId === 'jul' ? 'জুলাই' : 'অক্টোবর';
-          targetKeysToPay.push({ id: qId, key, name });
+        const cleanId = qId.toLowerCase().trim();
+        const key = `${year}-${cleanId}`;
+        const existingEntry = existingExtraList.find((item) => item && item.quarterKey === key);
+        const alreadyPaid = existingEntry
+          ? existingEntry.status !== 'unpaid' && (Number(existingEntry.amount) || 0) > 0
+          : qExisting.includes(key);
+        if (!alreadyPaid) {
+          const slotDef = SAMITY_QUARTERLY_MONTHS.find((q) => q.id === cleanId);
+          const customMo = (existingEntry?.customMonth || '').trim();
+          const name = customMo || slotDef?.name || cleanId;
+          targetKeysToPay.push({ id: cleanId, key, name });
         }
       });
 
       if (targetKeysToPay.length === 0) {
-        throw new Error('নির্বাচিত কিস্তিগুলো ইতিমধ্যে পরিশোধিত রয়েছে।');
+        throw new Error('নির্বাচিত ইনভেস্টমেন্ট স্লটগুলো ইতিমধ্যে জমা হয়েছে।');
       }
 
       const totalRequired = targetKeysToPay.length * qRatePerMonth;
@@ -1242,14 +1313,44 @@ export async function processMultipleQuarterlyInstallmentsPayment(
         });
       }
 
+      const nowIsoMulti = new Date().toISOString();
+      const todayDateMulti = nowIsoMulti.split('T')[0];
       const currentSavings = Number(freshTarget.savings) || 0;
       const newSavings = currentSavings + totalRequired;
       const newShares = Math.floor(newSavings / 1000);
       const updatedQMonths = [...new Set([...qExisting, ...targetKeysToPay.map(t => t.key)])];
       const qAmountsExisting = freshTarget.samityQuarterlyPaidAmounts || {};
       const updatedQAmounts = { ...qAmountsExisting };
+      const qSectorsExisting = freshTarget.samityQuarterlyPaidSectors || {};
+      const updatedQSectors = { ...qSectorsExisting };
+      const nextExtraList = [...existingExtraList];
+
       targetKeysToPay.forEach(t => {
         updatedQAmounts[t.key] = qRatePerMonth;
+        const idx = nextExtraList.findIndex((item) => item && item.quarterKey === t.key);
+        const existingItem = idx >= 0 ? nextExtraList[idx] : undefined;
+        const resolvedSector = existingItem?.sector?.trim() || updatedQSectors[t.key] || 'সাধারণ প্রজেক্ট ইনভেস্ট';
+        updatedQSectors[t.key] = resolvedSector;
+        const newItem = {
+          id: existingItem?.id || `extra_${Date.now()}_${t.id}`,
+          quarterKey: t.key,
+          year,
+          quarterId: t.id,
+          quarterLabel: t.name,
+          ...(existingItem?.customMonth ? { customMonth: existingItem.customMonth } : {}),
+          amount: qRatePerMonth,
+          ...(existingItem?.assignedAmount ? { assignedAmount: existingItem.assignedAmount } : {}),
+          sector: resolvedSector,
+          ...(existingItem?.details ? { details: existingItem.details } : {}),
+          date: existingItem?.date || todayDateMulti,
+          status: 'paid' as const,
+          addedBy: existingItem?.addedBy === 'admin' ? ('admin' as const) : ('member' as const),
+          ...(existingItem?.note ? { note: existingItem.note } : {}),
+          createdAt: existingItem?.createdAt || nowIsoMulti,
+          updatedAt: nowIsoMulti
+        };
+        if (idx >= 0) nextExtraList[idx] = newItem;
+        else nextExtraList.push(newItem);
       });
 
       transaction.update(targetUserRef, {
@@ -1258,7 +1359,9 @@ export async function processMultipleQuarterlyInstallmentsPayment(
         shares: newShares,
         samityQuarterlyPaidMonths: updatedQMonths,
         samityQuarterlyPaidAmounts: updatedQAmounts,
-        updatedAt: new Date().toISOString()
+        samityQuarterlyPaidSectors: updatedQSectors,
+        samityExtraInvestments: nextExtraList,
+        updatedAt: nowIsoMulti
       });
 
       const qNamesStr = targetKeysToPay.map(t => t.name).join(', ');
@@ -1275,12 +1378,12 @@ export async function processMultipleQuarterlyInstallmentsPayment(
           userPhone: freshPayer.phone || '',
           memberId: freshPayer.memberId || '',
           type: 'samity_deposit',
-          typeLabel: `অন্যের ত্রৈমাসিক কিস্তি (${targetKeysToPay.length}টি)`,
+          typeLabel: `অন্যের ঐচ্ছিক প্রজেক্ট ইনভেস্ট (${targetKeysToPay.length}টি)`,
           amount: totalRequired,
           status: 'approved',
           isApproved: true,
           paymentMethod: 'BNB Wallet',
-          description: `সদস্য ${freshTarget.name || ''} (${freshTarget.memberId || ''})-এর ${targetKeysToPay.length}টি ত্রৈমাসিক কিস্তি (${qNamesStr} ${year}) মোট ৳${totalRequired.toLocaleString('bn-BD')} আপনার ওয়ালেট থেকে পরিশোধ করা হয়েছে।`,
+          description: `সদস্য ${freshTarget.name || ''} (${freshTarget.memberId || ''})-এর ${targetKeysToPay.length}টি ঐচ্ছিক প্রজেক্ট ইনভেস্ট (${qNamesStr} ${year}) মোট ৳${totalRequired.toLocaleString('bn-BD')} আপনার ওয়ালেট থেকে পরিশোধ করা হয়েছে।`,
           createdAt: nowIso,
           receiptNo: receiptCode
         });
@@ -1290,8 +1393,8 @@ export async function processMultipleQuarterlyInstallmentsPayment(
           id: payerNotifRef.id,
           userId: freshPayer.uid,
           memberId: freshPayer.memberId || '',
-          title: `🎉 ${targetKeysToPay.length}টি ত্রৈমাসিক কিস্তি পরিশোধ সম্পন্ন (${year})`,
-          body: `আপনার ব্যালেন্স থেকে সদস্য ${freshTarget.name} (${freshTarget.memberId})-এর ${qNamesStr} ${year} কিস্তি বাবদ মোট ৳${totalRequired.toLocaleString('bn-BD')} টাকা সফলভাবে কেটে নেওয়া হয়েছে।`,
+          title: `🎉 ${targetKeysToPay.length}টি ঐচ্ছিক প্রজেক্ট ইনভেস্ট সম্পন্ন (${year})`,
+          body: `আপনার ব্যালেন্স থেকে সদস্য ${freshTarget.name} (${freshTarget.memberId})-এর ${qNamesStr} ${year} ঐচ্ছিক প্রজেক্ট ইনভেস্ট বাবদ মোট ৳${totalRequired.toLocaleString('bn-BD')} টাকা সফলভাবে জমা হয়েছে।`,
           read: false,
           isPersonal: true,
           isTransactionHistory: true,
@@ -1308,12 +1411,12 @@ export async function processMultipleQuarterlyInstallmentsPayment(
           userPhone: freshTarget.phone || '',
           memberId: freshTarget.memberId || '',
           type: 'samity_deposit',
-          typeLabel: `ত্রৈমাসিক কিস্তি জমা (${freshPayer.name} কর্তৃক)`,
+          typeLabel: `ঐচ্ছিক প্রজেক্ট ইনভেস্ট জমা (${freshPayer.name} কর্তৃক)`,
           amount: totalRequired,
           status: 'approved',
           isApproved: true,
           paymentMethod: 'Member Sponsor Deposit',
-          description: `সদস্য ${freshPayer.name || ''} (${freshPayer.memberId || ''})-এর ওয়ালেট থেকে আপনার ${targetKeysToPay.length}টি ত্রৈমাসিক কিস্তি (${qNamesStr} ${year}) মোট ৳${totalRequired.toLocaleString('bn-BD')} জমা সম্পন্ন হয়েছে।`,
+          description: `সদস্য ${freshPayer.name || ''} (${freshPayer.memberId || ''})-এর ওয়ালেট থেকে আপনার ${targetKeysToPay.length}টি ঐচ্ছিক প্রজেক্ট ইনভেস্ট (${qNamesStr} ${year}) মোট ৳${totalRequired.toLocaleString('bn-BD')} জমা সম্পন্ন হয়েছে।`,
           createdAt: nowIso,
           receiptNo: receiptCode
         });
@@ -1323,8 +1426,8 @@ export async function processMultipleQuarterlyInstallmentsPayment(
           id: targetNotifRef.id,
           userId: freshTarget.uid,
           memberId: freshTarget.memberId || '',
-          title: `🎉 ${targetKeysToPay.length}টি ত্রৈমাসিক কিস্তি জমা সম্পন্ন (${year})`,
-          body: `সদস্য ${freshPayer.name} (${freshPayer.memberId}) কর্তৃক আপনার ${qNamesStr} ${year} সালের ${targetKeysToPay.length}টি কিস্তি বাবদ মোট ৳${totalRequired.toLocaleString('bn-BD')} টাকা জমা হয়েছে। নতুন সঞ্চয়: ৳${newSavings.toLocaleString('bn-BD')}।`,
+          title: `🎉 ${targetKeysToPay.length}টি ঐচ্ছিক প্রজেক্ট ইনভেস্ট জমা সম্পন্ন (${year})`,
+          body: `সদস্য ${freshPayer.name} (${freshPayer.memberId}) কর্তৃক আপনার ${qNamesStr} ${year} সালের ${targetKeysToPay.length}টি ঐচ্ছিক প্রজেক্ট ইনভেস্ট বাবদ মোট ৳${totalRequired.toLocaleString('bn-BD')} টাকা জমা হয়েছে। নতুন সঞ্চয়: ৳${newSavings.toLocaleString('bn-BD')}।`,
           read: false,
           isPersonal: true,
           isTransactionHistory: true,
@@ -1343,12 +1446,12 @@ export async function processMultipleQuarterlyInstallmentsPayment(
           userPhone: freshTarget.phone || targetUser.phone || '',
           memberId: freshTarget.memberId || targetUser.memberId || '',
           type: 'samity_deposit',
-          typeLabel: `ত্রৈমাসিক কিস্তি (${targetKeysToPay.length}টি: ${qNamesStr})`,
+          typeLabel: `ঐচ্ছিক প্রজেক্ট ইনভেস্ট (${targetKeysToPay.length}টি: ${qNamesStr})`,
           amount: totalRequired,
           status: 'approved',
           isApproved: true,
           paymentMethod: deductFromMainBalance ? 'BNB Wallet' : 'Direct Deposit',
-          description: `মেইন ব্যালেন্স থেকে ${targetKeysToPay.length}টি ত্রৈমাসিক অতিরিক্ত কিস্তি (${qNamesStr} ${year}) বাবদ মোট ৳${totalRequired.toLocaleString('bn-BD')} টাকা জমা নেওয়া হয়েছে।`,
+          description: `মেইন ব্যালেন্স থেকে ${targetKeysToPay.length}টি ঐচ্ছিক প্রজেক্ট ইনভেস্ট (${qNamesStr} ${year}) বাবদ মোট ৳${totalRequired.toLocaleString('bn-BD')} টাকা জমা নেওয়া হয়েছে।`,
           createdAt: nowIso,
           receiptNo: receiptCode
         });
@@ -1357,8 +1460,8 @@ export async function processMultipleQuarterlyInstallmentsPayment(
           id: notifRef.id,
           userId: targetUser.uid,
           memberId: freshTarget.memberId || targetUser.memberId || '',
-          title: `🎉 ${targetKeysToPay.length}টি ত্রৈমাসিক কিস্তি জমা সম্পন্ন (${year})`,
-          body: `আপনার মেইন ব্যালেন্স থেকে ${qNamesStr} ${year} সালের ত্রৈমাসিক কিস্তি বাবদ মোট ৳${totalRequired.toLocaleString('bn-BD')} টাকা সফলভাবে কেটে সঞ্চয় তহবিলে জমা করা হয়েছে। নতুন সঞ্চয় ব্যালেন্স: ৳${newSavings.toLocaleString('bn-BD')}।`,
+          title: `🎉 ${targetKeysToPay.length}টি ঐচ্ছিক প্রজেক্ট ইনভেস্ট জমা সম্পন্ন (${year})`,
+          body: `আপনার মেইন ব্যালেন্স থেকে ${qNamesStr} ${year} সালের ঐচ্ছিক প্রজেক্ট ইনভেস্ট বাবদ মোট ৳${totalRequired.toLocaleString('bn-BD')} টাকা সফলভাবে কেটে সঞ্চয় তহবিলে জমা করা হয়েছে। নতুন সঞ্চয় ব্যালেন্স: ৳${newSavings.toLocaleString('bn-BD')}।`,
           read: false,
           isPersonal: true,
           isTransactionHistory: true,
@@ -1371,8 +1474,8 @@ export async function processMultipleQuarterlyInstallmentsPayment(
         success: true,
         paidCount: targetKeysToPay.length,
         message: isPayerDifferent
-          ? `অভিনন্দন! সদস্য ${freshTarget.name}-এর ${targetKeysToPay.length}টি ত্রৈমাসিক কিস্তি (${qNamesStr}) বাবদ মোট ৳${totalRequired.toLocaleString('bn-BD')} টাকা সফলভাবে জমা হয়েছে।`
-          : `অভিনন্দন! ${targetKeysToPay.length}টি ত্রৈমাসিক কিস্তি (${qNamesStr}) বাবদ মোট ৳${totalRequired.toLocaleString('bn-BD')} টাকা সফলভাবে জমা হয়েছে।`,
+          ? `অভিনন্দন! সদস্য ${freshTarget.name}-এর ${targetKeysToPay.length}টি ঐচ্ছিক প্রজেক্ট ইনভেস্ট (${qNamesStr}) বাবদ মোট ৳${totalRequired.toLocaleString('bn-BD')} টাকা সফলভাবে জমা হয়েছে।`
+          : `অভিনন্দন! ${targetKeysToPay.length}টি ঐচ্ছিক প্রজেক্ট ইনভেস্ট (${qNamesStr}) বাবদ মোট ৳${totalRequired.toLocaleString('bn-BD')} টাকা সফলভাবে জমা হয়েছে।`,
         newBalance: isPayerDifferent ? (freshPayer ? Math.max(0, payerLiveBal - totalRequired) : 0) : Math.max(0, getEffectiveBalance(freshTarget) - totalRequired),
         newSavings: newSavings
       };
@@ -1383,7 +1486,808 @@ export async function processMultipleQuarterlyInstallmentsPayment(
     console.error('Error in processMultipleQuarterlyInstallmentsPayment:', error);
     return {
       success: false,
-      message: error?.message || 'ত্রৈমাসিক কিস্তি পরিশোধে সমস্যা হয়েছে।'
+      message: error?.message || 'ঐচ্ছিক প্রজেক্ট ইনভেস্ট পরিশোধে সমস্যা হয়েছে।'
     };
   }
 }
+
+/**
+ * Sums all extra/project investments across all years for a member.
+ */
+export function getMemberTotalExtraInvestments(user?: User | null): number {
+  if (!user) return 0;
+  const seen = new Set<string>();
+  const unpaidKeys = new Set<string>();
+  let total = 0;
+
+  if (Array.isArray(user.samityExtraInvestments)) {
+    user.samityExtraInvestments.forEach((item) => {
+      if (!item) return;
+      const key = item.quarterKey || `${item.year}-${item.quarterId}`;
+      if (item.status === 'unpaid') {
+        unpaidKeys.add(key);
+        return;
+      }
+      if (Number(item.amount) > 0 && !seen.has(key)) {
+        seen.add(key);
+        total += Number(item.amount) || 0;
+      }
+    });
+  }
+
+  const qMonths = Array.isArray(user.samityQuarterlyPaidMonths) ? user.samityQuarterlyPaidMonths : [];
+  const qAmounts = user.samityQuarterlyPaidAmounts || {};
+  qMonths.forEach((qKey) => {
+    if (!seen.has(qKey) && !unpaidKeys.has(qKey)) {
+      seen.add(qKey);
+      const amt = qAmounts[qKey];
+      total += (typeof amt === 'number' && amt > 0) ? amt : 10000;
+    }
+  });
+
+  return total;
+}
+
+export interface MemberSamityOverdueMonth {
+  year: number;
+  id: string;
+  name: string;
+  monthNum: number;
+  monthKey: string;
+  daysLate: number;
+  fineAmount: number;
+  installmentAmount: number;
+}
+
+export interface MemberSamitySummary {
+  isSamityMember: boolean;
+  isSwitchOff: boolean;
+  totalDepositWithInvest: number;
+  regularSavingsOnly: number;
+  totalExtraInvest: number;
+  monthlyRate: number;
+  ratePerThousand: number;
+  dailyFineRate: number; // Per single overdue installment (e.g. ৳2/day for ৳2,000)
+  activeOverdueInstallmentTotal: number; // Sum of overdue installments currently past the 15th
+  activeDailyFineRate: number; // Combined daily accrual across ALL overdue months (e.g. 2 months of ৳2,000 = ৳4/day)
+  unpaidMonthsCount: number;
+  unpaidInstallmentTotal: number;
+  unpaidMonthNames: string[];
+  overdueMonthsForFine: MemberSamityOverdueMonth[];
+  frozenFinesDue: SamityFrozenFineRecord[];
+  frozenFineAmount: number;
+  totalOverdueDays: number;
+  autoFineAmount: number;
+  manualDueFine: number;
+  totalDueFine: number;
+  totalPaidFine: number;
+  fineEnabledForMember: boolean;
+  globalFineEnabled: boolean;
+  currentMonthUnpaidBeforeDeadline: boolean;
+  daysUntilCurrentDeadline: number;
+}
+
+/**
+ * Single source of truth for a member's Samity total deposits (including extra investments)
+ * and overdue installments + late fine (৳1 per ৳1,000 per day after the 15th of each month).
+ *
+ * Rules enforced:
+ * 1. Every month's installment must be paid by the 15th of that month.
+ * 2. Paid months accrue ZERO further daily fine.
+ * 3. Unpaid months past the 15th accrue ৳1 per ৳1,000 per day (e.g. ৳2,000 -> ৳2/day;
+ *    if 2 months are overdue = ৳4,000 -> ৳4/day combined) until cleared.
+ * 4. If an overdue month is cleared later without paying the fine simultaneously,
+ *    its accrued fine is frozen in `samityFrozenFines` (never increases again) until paid or waived.
+ */
+export function getMemberSamitySummary(user?: User | null, appConfigObj?: any): MemberSamitySummary {
+  const empty: MemberSamitySummary = {
+    isSamityMember: false,
+    isSwitchOff: false,
+    totalDepositWithInvest: 0,
+    regularSavingsOnly: 0,
+    totalExtraInvest: 0,
+    monthlyRate: 1000,
+    ratePerThousand: 1,
+    dailyFineRate: 1,
+    activeOverdueInstallmentTotal: 0,
+    activeDailyFineRate: 0,
+    unpaidMonthsCount: 0,
+    unpaidInstallmentTotal: 0,
+    unpaidMonthNames: [],
+    overdueMonthsForFine: [],
+    frozenFinesDue: [],
+    frozenFineAmount: 0,
+    totalOverdueDays: 0,
+    autoFineAmount: 0,
+    manualDueFine: 0,
+    totalDueFine: 0,
+    totalPaidFine: 0,
+    fineEnabledForMember: true,
+    globalFineEnabled: true,
+    currentMonthUnpaidBeforeDeadline: false,
+    daysUntilCurrentDeadline: 0
+  };
+  if (!user) return empty;
+
+  const hasPaidSamityInstallment = Boolean(
+    Number(user.savings || user.dpsBalance || 0) > 0 ||
+    (Array.isArray(user.samityPaidMonths) && user.samityPaidMonths.length > 0)
+  );
+  const isPaidTierCat = ['owner', 'shareholder', 'investor', 'supporter'].includes(
+    String(user.memberCategory || '').toLowerCase().trim()
+  );
+  const isOfficialMainAdminNotEnrolled = isOfficialAdminEmail(user.email) && !hasPaidSamityInstallment && !isPaidTierCat;
+
+  const isSamityMember = isOfficialMainAdminNotEnrolled
+    ? false
+    : Boolean(
+        user.samityStatus === 'approved' ||
+        user.samityApproved === true ||
+        user.isSamityMember === true ||
+        (user.memberCategory && user.memberCategory !== 'regular') ||
+        Number(user.monthlySavingsTarget || 0) > 0 ||
+        Number(user.savings || user.dpsBalance || 0) > 0
+      );
+
+  const isSwitchOff = Boolean(
+    user.samityAutoSavingsActive === false ||
+    user.samitySwitchStatus === 'OFF' ||
+    user.samityDeactivateStatus === 'self_opted_out'
+  );
+
+  const totalExtraInvest = getMemberTotalExtraInvestments(user);
+  const rawSavings = Math.max(0, Number(user.savings !== undefined ? user.savings : user.dpsBalance) || 0);
+  const totalDepositWithInvest = Math.max(rawSavings, totalExtraInvest);
+  const regularSavingsOnly = Math.max(0, totalDepositWithInvest - totalExtraInvest);
+
+  const monthlyRate = getUserMonthlyInstallmentRate(user);
+  const ratePerThousand = Math.max(1, Number(appConfigObj?.lateFineAmount) || 1);
+  const dailyFineRate = Math.max(1, Math.round((monthlyRate / 1000) * ratePerThousand));
+
+  const globalFineEnabled = appConfigObj?.autoFineEnabled !== false && appConfigObj?.lateFineEnabled !== false;
+  const fineEnabledForMember = user.fineEnabled !== false;
+
+  const now = new Date();
+  const currentYear = now.getFullYear();
+  const currentMonthIdx = now.getMonth();
+  const currentDay = now.getDate();
+
+  // Determine start month for current year so newly joined members aren't fined for months before joining
+  let startMonthIdx = 0;
+  const paidCount = getUniquePaidMonthsCount(user.samityPaidMonths || [], rawSavings, monthlyRate);
+  if (paidCount === 0) {
+    const rawJoin = user.samityAppliedAt || user.createdAt;
+    if (rawJoin) {
+      const joinDate = new Date(rawJoin);
+      if (!isNaN(joinDate.getTime()) && joinDate.getFullYear() === currentYear) {
+        startMonthIdx = Math.max(0, Math.min(currentMonthIdx, joinDate.getMonth()));
+      }
+    }
+  }
+
+  const paidFineMonthKeys = new Set<string>();
+  let totalPaidFineFromRecords = 0;
+  if (Array.isArray(user.samityPaidFines)) {
+    user.samityPaidFines.forEach((f) => {
+      if (f?.monthKey) paidFineMonthKeys.add(String(f.monthKey).toLowerCase());
+      totalPaidFineFromRecords += Math.max(0, Number(f?.amount) || 0);
+    });
+  }
+  const totalPaidFine = Math.max(totalPaidFineFromRecords, Number(user.totalSamityFinePaid) || 0);
+
+  const unpaidMonthNames: string[] = [];
+  let unpaidMonthsCount = 0;
+  let unpaidInstallmentTotal = 0;
+  let currentMonthUnpaidBeforeDeadline = false;
+  const daysUntilCurrentDeadline = currentDay <= 15 ? Math.max(0, 15 - currentDay) : 0;
+  const overdueMonthsForFine: MemberSamityOverdueMonth[] = [];
+  const policy = appConfigObj?.samityPolicyConfig;
+
+  if (isSamityMember && !isSwitchOff) {
+    for (let idx = startMonthIdx; idx <= currentMonthIdx; idx++) {
+      const m = SAMITY_MONTHS[idx];
+      if (!m) continue;
+      const isPaid = isUserMonthPaid(user, currentYear, m.id, idx);
+      if (isPaid) continue;
+
+      unpaidMonthsCount += 1;
+      unpaidInstallmentTotal += monthlyRate;
+      unpaidMonthNames.push(m.name);
+
+      if (idx === currentMonthIdx && currentDay <= 15) {
+        currentMonthUnpaidBeforeDeadline = true;
+      }
+
+      const monthKey = `${currentYear}-${m.id}`.toLowerCase();
+      const mNumKey = `${currentYear}-${String(idx + 1).padStart(2, '0')}`;
+      const monthCfg = policy?.exemptedMonthsConfig?.[mNumKey];
+      const isExemptedMonth = monthCfg !== undefined
+        ? Boolean(monthCfg.isExempted)
+        : Boolean(policy?.exemptedMonths?.[mNumKey]);
+      const exemptUntilDay = monthCfg?.exemptUntilDay || policy?.penaltyExemptionUntilDay || 31;
+      const isExemptToday = idx === currentMonthIdx
+        ? (isExemptedMonth && currentDay <= exemptUntilDay)
+        : isExemptedMonth;
+
+      let daysLate = 0;
+      if (idx < currentMonthIdx) {
+        const dueDate = new Date(currentYear, idx, 15, 23, 59, 59);
+        const todayEnd = new Date(currentYear, currentMonthIdx, currentDay, 23, 59, 59);
+        daysLate = Math.max(1, Math.floor((todayEnd.getTime() - dueDate.getTime()) / (1000 * 60 * 60 * 24)));
+      } else if (currentDay >= 16) {
+        daysLate = currentDay - 15;
+      }
+
+      if (
+        globalFineEnabled &&
+        fineEnabledForMember &&
+        !isExemptToday &&
+        !paidFineMonthKeys.has(monthKey) &&
+        daysLate > 0
+      ) {
+        const fineAmount = daysLate * dailyFineRate;
+        overdueMonthsForFine.push({
+          year: currentYear,
+          id: m.id,
+          name: m.name,
+          monthNum: m.monthNum,
+          monthKey,
+          daysLate,
+          fineAmount,
+          installmentAmount: monthlyRate
+        });
+      }
+    }
+  }
+
+  // Collect frozen fines (months paid late without paying fine yet — locked amount, never grows!)
+  const liveOverdueKeys = new Set(overdueMonthsForFine.map((om) => om.monthKey.toLowerCase()));
+  const frozenFinesDue: SamityFrozenFineRecord[] = [];
+  if (Array.isArray(user.samityFrozenFines)) {
+    user.samityFrozenFines.forEach((ff) => {
+      if (!ff || ff.status !== 'due') return;
+      const fKey = String(ff.monthKey || '').toLowerCase();
+      const amt = Math.max(0, Number(ff.amount) || 0);
+      if (amt <= 0) return;
+      if (paidFineMonthKeys.has(fKey) || liveOverdueKeys.has(fKey)) return;
+      frozenFinesDue.push(ff);
+    });
+  }
+
+  const frozenFineAmount = frozenFinesDue.reduce((s, item) => s + Math.max(0, Number(item.amount) || 0), 0);
+  const totalOverdueDays =
+    overdueMonthsForFine.reduce((s, item) => s + item.daysLate, 0) +
+    frozenFinesDue.reduce((s, item) => s + (Number(item.daysLate) || 0), 0);
+  const autoFineAmount = overdueMonthsForFine.reduce((s, item) => s + item.fineAmount, 0);
+  const activeOverdueInstallmentTotal = overdueMonthsForFine.reduce((s, item) => s + item.installmentAmount, 0);
+  const activeDailyFineRate = overdueMonthsForFine.length > 0
+    ? overdueMonthsForFine.length * dailyFineRate
+    : 0;
+  const manualDueFine = Math.max(0, Number(user.samityDueFine) || 0);
+  const totalDueFine = autoFineAmount + frozenFineAmount + manualDueFine;
+
+  return {
+    isSamityMember,
+    isSwitchOff,
+    totalDepositWithInvest,
+    regularSavingsOnly,
+    totalExtraInvest,
+    monthlyRate,
+    ratePerThousand,
+    dailyFineRate,
+    activeOverdueInstallmentTotal,
+    activeDailyFineRate,
+    unpaidMonthsCount,
+    unpaidInstallmentTotal,
+    unpaidMonthNames,
+    overdueMonthsForFine,
+    frozenFinesDue,
+    frozenFineAmount,
+    totalOverdueDays,
+    autoFineAmount,
+    manualDueFine,
+    totalDueFine,
+    totalPaidFine,
+    fineEnabledForMember,
+    globalFineEnabled,
+    currentMonthUnpaidBeforeDeadline,
+    daysUntilCurrentDeadline
+  };
+}
+
+/**
+ * Atomic Admin action: Deduct Samity overdue fine from member's Main Wallet (or record Cash collection),
+ * mark overdue months' fines settled, clear manual due fine, log transaction, and send instant inbox notice.
+ */
+export async function adminDeductSamityFineWithNotice({
+  member,
+  fineAmount,
+  method = 'wallet',
+  reason = '',
+  overdueMonths = [],
+  adminName = 'এডমিন'
+}: {
+  member: User;
+  fineAmount: number;
+  method?: 'wallet' | 'cash';
+  reason?: string;
+  overdueMonths?: MemberSamityOverdueMonth[];
+  adminName?: string;
+}): Promise<{ success: boolean; message: string; newMainBalance?: number }> {
+  const uid = member?.uid || (member as any)?.id;
+  const cleanAmount = Math.max(0, Math.round(Number(fineAmount) || 0));
+  if (!uid || cleanAmount <= 0) {
+    return { success: false, message: 'সঠিক জরিমানার পরিমাণ ও সদস্য নির্বাচন করুন।' };
+  }
+
+  const userRef = doc(db, 'users', uid);
+  const nowIso = new Date().toISOString();
+  const now = new Date();
+  const curMonthObj = SAMITY_MONTHS[now.getMonth()] || { id: 'december', name: 'ডিসেম্বর' };
+  const curMonthKey = `${now.getFullYear()}-${curMonthObj.id}`;
+  const monthsLabel = overdueMonths.length > 0
+    ? overdueMonths.map(m => `${m.name} ${m.year}`).join(', ')
+    : `${curMonthObj.name} ${now.getFullYear()}`;
+  const totalDaysLate = overdueMonths.reduce((s, m) => s + (m.daysLate || 0), 0);
+  const cleanReason = reason.trim() || `প্রতি মাসের ১৫ তারিখের ভিতরে কিস্তি পরিশোধ না করায় (${monthsLabel}) হাজারে ১ টাকা/দিন হারে বিলম্ব জরিমানা আদায়`;
+
+  try {
+    let finalMainBalance = getEffectiveBalance(member);
+
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(userRef);
+      if (!snap.exists()) {
+        throw new Error('সদস্যের প্রোফাইল ডেটাবেজে পাওয়া যায়নি।');
+      }
+      const uData = snap.data() as any;
+      const curBal = getEffectiveBalance(uData);
+      const updatePayload: Record<string, any> = {
+        samityDueFine: 0,
+        samityDueFineReason: '',
+        updatedAt: nowIso
+      };
+
+      if (method === 'wallet') {
+        if (curBal < cleanAmount) {
+          throw new Error(`সদস্যের মেইন ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই (বর্তমান ব্যালেন্স: ৳${curBal.toLocaleString('bn-BD')}, জরিমানা: ৳${cleanAmount.toLocaleString('bn-BD')})।`);
+        }
+        finalMainBalance = Math.max(0, curBal - cleanAmount);
+        updatePayload.balance = finalMainBalance;
+        updatePayload.mainBalance = finalMainBalance;
+      } else {
+        finalMainBalance = curBal;
+      }
+
+      const existingFines = Array.isArray(uData.samityPaidFines) ? [...uData.samityPaidFines] : [];
+      const existingFrozen: SamityFrozenFineRecord[] = Array.isArray(uData.samityFrozenFines) ? [...uData.samityFrozenFines] : [];
+      const dueFrozen = existingFrozen.filter((ff) => ff && ff.status === 'due');
+
+      if (dueFrozen.length > 0) {
+        updatePayload.samityFrozenFines = existingFrozen.map((ff) =>
+          ff && ff.status === 'due' ? { ...ff, status: 'paid' as const } : ff
+        );
+        dueFrozen.forEach((ff, i) => {
+          if (!existingFines.some((f: any) => String(f.monthKey || '').toLowerCase() === String(ff.monthKey || '').toLowerCase())) {
+            existingFines.push({
+              id: `fine_frz_adm_${Date.now()}_${i}`,
+              monthKey: ff.monthKey,
+              monthLabel: ff.monthLabel,
+              amount: ff.amount,
+              daysLate: ff.daysLate,
+              paidAt: nowIso,
+              method,
+              note: cleanReason
+            });
+          }
+        });
+      }
+
+      if (overdueMonths.length > 0) {
+        overdueMonths.forEach((om, i) => {
+          if (!existingFines.some((f: any) => String(f.monthKey || '').toLowerCase() === String(om.monthKey || '').toLowerCase())) {
+            existingFines.push({
+              id: `fine_adm_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 5)}`,
+              monthKey: om.monthKey,
+              monthLabel: `${om.name} ${om.year}`,
+              amount: i === 0 && overdueMonths.length === 1 && dueFrozen.length === 0 ? cleanAmount : om.fineAmount,
+              daysLate: om.daysLate,
+              paidAt: nowIso,
+              method,
+              note: cleanReason
+            });
+          }
+        });
+      } else if (dueFrozen.length === 0) {
+        existingFines.push({
+          id: `fine_adm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          monthKey: `${curMonthKey}-custom-${Date.now()}`,
+          monthLabel: monthsLabel,
+          amount: cleanAmount,
+          daysLate: totalDaysLate,
+          paidAt: nowIso,
+          method,
+          note: cleanReason
+        });
+      }
+
+      updatePayload.samityPaidFines = existingFines;
+      updatePayload.totalSamityFinePaid = (Number(uData.totalSamityFinePaid) || 0) + cleanAmount;
+      tx.update(userRef, updatePayload);
+
+      const txRef = doc(collection(db, 'transactions'));
+      tx.set(txRef, {
+        id: txRef.id,
+        userId: uid,
+        userName: uData.name || member.name || '',
+        userPhone: uData.phone || member.phone || '',
+        memberId: uData.memberId || member.memberId || '',
+        type: 'samity_late_fine',
+        category: 'fine',
+        typeLabel: `সমিতি বিলম্ব জরিমানা (${monthsLabel})`,
+        amount: cleanAmount,
+        status: 'approved',
+        isApproved: true,
+        paymentMethod: method === 'wallet' ? 'BNB Wallet (Admin Fine Deduct)' : 'Cash Collected (Admin)',
+        description: `${cleanReason}। (${method === 'wallet' ? `মেইন ওয়ালেট থেকে ৳${cleanAmount} কর্তন; নতুন ব্যালেন্স ৳${finalMainBalance}` : `নগদ ৳${cleanAmount} আদায়`})`,
+        adminNote: cleanReason,
+        processedBy: adminName,
+        createdAt: nowIso,
+        receiptNo: `FINE-ADM-${Date.now()}`
+      });
+
+      const notifRef = doc(collection(db, 'user_notifications'));
+      tx.set(notifRef, {
+        id: notifRef.id,
+        userId: uid,
+        memberId: uData.memberId || member.memberId || '',
+        phone: uData.phone || member.phone || '',
+        userPhone: uData.phone || member.phone || '',
+        title: `⏰ সমিতি বিলম্ব জরিমানা ${method === 'wallet' ? 'কর্তন' : 'আদায়'} (৳${cleanAmount.toLocaleString('bn-BD')})`,
+        body: method === 'wallet'
+          ? `আপনার মেইন ওয়ালেট থেকে সমিতির বকেয়া বিলম্ব জরিমানা বাবদ ৳${cleanAmount.toLocaleString('bn-BD')} টাকা কর্তন করা হয়েছে। পূর্বের ব্যালেন্স ছিল ৳${curBal.toLocaleString('bn-BD')}, বর্তমান ব্যালেন্স ৳${finalMainBalance.toLocaleString('bn-BD')}। কারণ: ${cleanReason}। (প্রতি মাসের ১৫ তারিখের ভিতরে কিস্তি পরিশোধ বাধ্যতামূলক)।`
+          : `সমিতির বকেয়া বিলম্ব জরিমানা বাবদ ৳${cleanAmount.toLocaleString('bn-BD')} টাকা নগদ আদায় হিসেবে সংরক্ষণ করা হয়েছে। কারণ: ${cleanReason}।`,
+        message: method === 'wallet'
+          ? `আপনার মেইন ওয়ালেট থেকে সমিতির বকেয়া বিলম্ব জরিমানা বাবদ ৳${cleanAmount.toLocaleString('bn-BD')} টাকা কর্তন করা হয়েছে। নতুন ব্যালেন্স: ৳${finalMainBalance.toLocaleString('bn-BD')}। কারণ: ${cleanReason}।`
+          : `সমিতির বিলম্ব জরিমানা বাবদ ৳${cleanAmount.toLocaleString('bn-BD')} টাকা নগদ আদায় হয়েছে। কারণ: ${cleanReason}।`,
+        read: false,
+        isPersonal: true,
+        isTransactionHistory: true,
+        type: 'fine',
+        category: 'fine',
+        notifyType: 'debit',
+        amount: cleanAmount,
+        createdAt: nowIso
+      });
+    });
+
+    return {
+      success: true,
+      newMainBalance: finalMainBalance,
+      message: `✅ ${member.name || 'সদস্য'}-এর ৳${cleanAmount.toLocaleString('bn-BD')} টাকা জরিমানা ${method === 'wallet' ? 'ওয়ালেট থেকে কর্তন' : 'নগদ আদায়'} ও ইনবক্স নোটিশ সফলভাবে পাঠানো হয়েছে!`
+    };
+  } catch (err: any) {
+    console.error('Error in adminDeductSamityFineWithNotice:', err);
+    return {
+      success: false,
+      message: err?.message || 'জরিমানা কর্তন করতে সমস্যা হয়েছে।'
+    };
+  }
+}
+
+/**
+ * Admin helper to set/update or waive a member's manual due fine & send notice.
+ */
+export async function adminSetMemberDueFineWithNotice({
+  member,
+  dueFineAmount,
+  reason = '',
+  sendNotice = true,
+  waiveAutoFines = false,
+  overdueMonths = []
+}: {
+  member: User;
+  dueFineAmount: number;
+  reason?: string;
+  sendNotice?: boolean;
+  waiveAutoFines?: boolean;
+  overdueMonths?: MemberSamityOverdueMonth[];
+}): Promise<{ success: boolean; message: string }> {
+  const uid = member?.uid || (member as any)?.id;
+  if (!uid) return { success: false, message: 'সদস্য আইডি পাওয়া যায়নি।' };
+
+  const cleanFine = Math.max(0, Math.round(Number(dueFineAmount) || 0));
+  const nowIso = new Date().toISOString();
+  const userRef = doc(db, 'users', uid);
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(userRef);
+      if (!snap.exists()) throw new Error('সদস্যের তথ্য পাওয়া যায়নি।');
+      const uData = snap.data() as any;
+
+      const updatePayload: Record<string, any> = {
+        samityDueFine: cleanFine,
+        samityDueFineReason: reason.trim(),
+        updatedAt: nowIso
+      };
+
+      if (waiveAutoFines) {
+        const existingFines = Array.isArray(uData.samityPaidFines) ? [...uData.samityPaidFines] : [];
+        if (overdueMonths.length > 0) {
+          overdueMonths.forEach((om, i) => {
+            if (!existingFines.some((f: any) => String(f.monthKey || '').toLowerCase() === String(om.monthKey || '').toLowerCase())) {
+              existingFines.push({
+                id: `fine_waive_${Date.now()}_${i}`,
+                monthKey: om.monthKey,
+                monthLabel: `${om.name} ${om.year}`,
+                amount: 0,
+                daysLate: om.daysLate,
+                paidAt: nowIso,
+                method: 'waived',
+                note: reason.trim() || 'এডমিন কর্তৃক জরিমানা মওকুফ'
+              });
+            }
+          });
+          updatePayload.samityPaidFines = existingFines;
+        }
+        if (Array.isArray(uData.samityFrozenFines) && uData.samityFrozenFines.some((ff: any) => ff?.status === 'due')) {
+          updatePayload.samityFrozenFines = uData.samityFrozenFines.map((ff: any) =>
+            ff && ff.status === 'due' ? { ...ff, status: 'waived' } : ff
+          );
+        }
+      }
+
+      tx.update(userRef, updatePayload);
+
+      if (sendNotice) {
+        const notifRef = doc(collection(db, 'user_notifications'));
+        const isWaive = cleanFine === 0 && waiveAutoFines;
+        const notifTitle = isWaive
+          ? '✅ সমিতি বিলম্ব জরিমানা মওকুফ করা হয়েছে'
+          : `⚠️ সমিতি বকেয়া জরিমানা নোটিশ (৳${cleanFine.toLocaleString('bn-BD')})`;
+        const notifBody = isWaive
+          ? `এডমিন কর্তৃক আপনার বকেয়া সমিতি বিলম্ব জরিমানা মওকুফ (৳০) করা হয়েছে। ${reason.trim() ? `মন্তব্য: ${reason.trim()}।` : ''} অনুগ্রহ করে প্রতি মাসের ১৫ তারিখের ভিতরে নিয়মিত কিস্তি পরিশোধ করুন।`
+          : `আপনার সমিতি একাউন্টে ৳${cleanFine.toLocaleString('bn-BD')} টাকা বকেয়া জরিমানা যুক্ত করা হয়েছে। কারণ: ${reason.trim() || '১৫ তারিখের ভিতরে কিস্তি পরিশোধ না করা (হাজারে ১ টাকা/দিন)'}। অনুগ্রহ করে দ্রুত পরিশোধ করুন।`;
+
+        tx.set(notifRef, {
+          id: notifRef.id,
+          userId: uid,
+          memberId: uData.memberId || member.memberId || '',
+          phone: uData.phone || member.phone || '',
+          userPhone: uData.phone || member.phone || '',
+          title: notifTitle,
+          body: notifBody,
+          message: notifBody,
+          read: false,
+          isPersonal: true,
+          type: isWaive ? 'notice' : 'fine',
+          category: isWaive ? 'notice' : 'fine',
+          amount: cleanFine,
+          createdAt: nowIso
+        });
+      }
+    });
+
+    return {
+      success: true,
+      message: cleanFine === 0 && waiveAutoFines
+        ? '✅ জরিমানা সফলভাবে মওকুফ (৳০) করা হয়েছে এবং সদস্যকে নোটিশ পাঠানো হয়েছে।'
+        : `✅ বকেয়া জরিমানা ৳${cleanFine.toLocaleString('bn-BD')} আপডেট ও সদস্যকে নোটিশ পাঠানো হয়েছে।`
+    };
+  } catch (err: any) {
+    console.error('Error in adminSetMemberDueFineWithNotice:', err);
+    return { success: false, message: err?.message || 'জরিমানা আপডেট করতে সমস্যা হয়েছে।' };
+  }
+}
+
+/**
+ * Admin action: Send a formal overdue installment & late fine warning notice
+ * directly to the member's top-right notification inbox before deducting.
+ */
+export async function adminSendSamityFineNotice({
+  member,
+  summary,
+  customNote = '',
+  adminName = 'এডমিন'
+}: {
+  member: User;
+  summary: MemberSamitySummary;
+  customNote?: string;
+  adminName?: string;
+}): Promise<{ success: boolean; message: string }> {
+  const uid = member?.uid || (member as any)?.id;
+  if (!uid) return { success: false, message: 'সদস্য আইডি পাওয়া যায়নি।' };
+
+  const nowIso = new Date().toISOString();
+  const overdueListText = summary.overdueMonthsForFine.length > 0
+    ? summary.overdueMonthsForFine.map((m) => `${m.name} ${m.year} (${m.daysLate} দিন = ৳${m.fineAmount})`).join(', ')
+    : '';
+  const frozenListText = summary.frozenFinesDue.length > 0
+    ? summary.frozenFinesDue.map((f) => `${f.monthLabel} (স্থির ৳${f.amount})`).join(', ')
+    : '';
+  const detailParts = [overdueListText, frozenListText].filter(Boolean).join(' • ');
+  const activeRateLine = summary.activeDailyFineRate > 0
+    ? `বর্তমানে ৳${summary.activeOverdueInstallmentTotal.toLocaleString('bn-BD')} বকেয়ার উপর প্রতিদিন ৳${summary.activeDailyFineRate} হারে জরিমানা বাড়ছে।`
+    : 'কিস্তি পরিশোধ করলে জরিমানা বৃদ্ধি বন্ধ হয়ে যাবে।';
+  const noteSuffix = customNote.trim() ? ` এডমিন বার্তা: ${customNote.trim()}।` : '';
+
+  const title = `⚠️ সমিতি বকেয়া ও বিলম্ব জরিমানা সতর্কতা (৳${summary.totalDueFine.toLocaleString('bn-BD')})`;
+  const body = `সম্মানিত ${member.name || 'সদস্য'}, আপনার সমিতির ${summary.unpaidMonthsCount > 0 ? `${summary.unpaidMonthsCount} মাসের কিস্তি (৳${summary.unpaidInstallmentTotal.toLocaleString('bn-BD')})` : 'বকেয়া'} ও মোট বিলম্ব জরিমানা ৳${summary.totalDueFine.toLocaleString('bn-BD')} টাকা অপরিশোধিত রয়েছে${detailParts ? ` [${detailParts}]` : ''}। ${activeRateLine} অনুগ্রহ করে দ্রুত কিস্তি ও জরিমানা পরিশোধ করুন; অন্যথায় এডমিন প্যানেল হতে ওয়ালেট থেকে জরিমানা কর্তন করা হতে পারে।${noteSuffix}`;
+
+  try {
+    const notifRef = doc(collection(db, 'user_notifications'));
+    await setDoc(notifRef, {
+      id: notifRef.id,
+      userId: uid,
+      memberId: member.memberId || '',
+      phone: member.phone || '',
+      userPhone: member.phone || '',
+      title,
+      body,
+      message: body,
+      read: false,
+      isPersonal: true,
+      type: 'fine',
+      category: 'fine',
+      amount: summary.totalDueFine,
+      sentBy: adminName,
+      createdAt: nowIso
+    });
+    return {
+      success: true,
+      message: `📩 ${member.name || 'সদস্য'}-এর ইনবক্সে বকেয়া জরিমানা সতর্কতা নোটিশ (৳${summary.totalDueFine.toLocaleString('bn-BD')}) পাঠানো হয়েছে!`
+    };
+  } catch (err: any) {
+    console.error('Error in adminSendSamityFineNotice:', err);
+    return { success: false, message: err?.message || 'নোটিশ পাঠাতে সমস্যা হয়েছে।' };
+  }
+}
+
+/**
+ * Member self-service: Pay accrued/frozen Samity due fines directly from Main Wallet.
+ */
+export async function memberPaySamityDueFine({
+  member,
+  summary
+}: {
+  member: User;
+  summary: MemberSamitySummary;
+}): Promise<{ success: boolean; message: string; newMainBalance?: number }> {
+  const uid = member?.uid || (member as any)?.id;
+  const fineAmt = Math.max(0, Math.round(Number(summary.totalDueFine) || 0));
+  if (!uid || fineAmt <= 0) {
+    return { success: false, message: 'পরিশোধ করার মতো কোনো বকেয়া জরিমানা নেই।' };
+  }
+
+  const userRef = doc(db, 'users', uid);
+  const nowIso = new Date().toISOString();
+  const monthsLabel = [
+    ...summary.overdueMonthsForFine.map((m) => `${m.name} ${m.year}`),
+    ...summary.frozenFinesDue.map((f) => f.monthLabel)
+  ].join(', ') || 'বিলম্ব জরিমানা';
+
+  try {
+    let finalMainBalance = getEffectiveBalance(member);
+
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(userRef);
+      if (!snap.exists()) throw new Error('ব্যবহারকারীর প্রোফাইল পাওয়া যায়নি।');
+      const uData = snap.data() as any;
+      const curBal = getEffectiveBalance(uData);
+      if (curBal < fineAmt) {
+        throw new Error(`আপনার মেইন ব্যালেন্স ৳${curBal.toLocaleString('bn-BD')}। জরিমানা ৳${fineAmt.toLocaleString('bn-BD')} পরিশোধ করতে পর্যাপ্ত ব্যালেন্স নেই।`);
+      }
+
+      finalMainBalance = Math.max(0, curBal - fineAmt);
+      const existingFines = Array.isArray(uData.samityPaidFines) ? [...uData.samityPaidFines] : [];
+      const existingFrozen: SamityFrozenFineRecord[] = Array.isArray(uData.samityFrozenFines) ? [...uData.samityFrozenFines] : [];
+
+      const updatedFrozen = existingFrozen.map((ff) =>
+        ff && ff.status === 'due' ? { ...ff, status: 'paid' as const } : ff
+      );
+
+      summary.frozenFinesDue.forEach((ff, i) => {
+        if (!existingFines.some((f: any) => String(f.monthKey || '').toLowerCase() === String(ff.monthKey || '').toLowerCase())) {
+          existingFines.push({
+            id: `fine_self_frz_${Date.now()}_${i}`,
+            monthKey: ff.monthKey,
+            monthLabel: ff.monthLabel,
+            amount: ff.amount,
+            daysLate: ff.daysLate,
+            paidAt: nowIso,
+            method: 'wallet',
+            note: 'সদস্য কর্তৃক স্থির বকেয়া জরিমানা পরিশোধ'
+          });
+        }
+      });
+
+      summary.overdueMonthsForFine.forEach((om, i) => {
+        if (!existingFines.some((f: any) => String(f.monthKey || '').toLowerCase() === String(om.monthKey || '').toLowerCase())) {
+          existingFines.push({
+            id: `fine_self_${Date.now()}_${i}`,
+            monthKey: om.monthKey,
+            monthLabel: `${om.name} ${om.year}`,
+            amount: om.fineAmount,
+            daysLate: om.daysLate,
+            paidAt: nowIso,
+            method: 'wallet',
+            note: `সদস্য কর্তৃক ${om.name} ${om.year} বিলম্ব জরিমানা পরিশোধ (${om.daysLate} দিন)`
+          });
+        }
+      });
+
+      if (summary.manualDueFine > 0 && summary.overdueMonthsForFine.length === 0 && summary.frozenFinesDue.length === 0) {
+        existingFines.push({
+          id: `fine_self_man_${Date.now()}`,
+          monthKey: `manual-${Date.now()}`,
+          monthLabel: 'বকেয়া জরিমানা',
+          amount: summary.manualDueFine,
+          daysLate: 0,
+          paidAt: nowIso,
+          method: 'wallet',
+          note: 'সদস্য কর্তৃক বকেয়া জরিমানা পরিশোধ'
+        });
+      }
+
+      tx.update(userRef, {
+        balance: finalMainBalance,
+        mainBalance: finalMainBalance,
+        samityDueFine: 0,
+        samityDueFineReason: '',
+        samityPaidFines: existingFines,
+        samityFrozenFines: updatedFrozen,
+        totalSamityFinePaid: (Number(uData.totalSamityFinePaid) || 0) + fineAmt,
+        updatedAt: nowIso
+      });
+
+      const txRef = doc(collection(db, 'transactions'));
+      tx.set(txRef, {
+        id: txRef.id,
+        userId: uid,
+        userName: uData.name || member.name || '',
+        userPhone: uData.phone || member.phone || '',
+        memberId: uData.memberId || member.memberId || '',
+        type: 'samity_late_fine',
+        category: 'fine',
+        typeLabel: `সমিতি বিলম্ব জরিমানা পরিশোধ (${monthsLabel})`,
+        amount: fineAmt,
+        status: 'approved',
+        isApproved: true,
+        paymentMethod: 'BNB Wallet',
+        description: `সদস্য কর্তৃক মেইন ওয়ালেট থেকে সমিতির বকেয়া বিলম্ব জরিমানা ৳${fineAmt.toLocaleString('bn-BD')} পরিশোধ করা হয়েছে।`,
+        createdAt: nowIso,
+        receiptNo: `FINE-SELF-${Date.now()}`
+      });
+
+      const notifRef = doc(collection(db, 'user_notifications'));
+      tx.set(notifRef, {
+        id: notifRef.id,
+        userId: uid,
+        memberId: uData.memberId || member.memberId || '',
+        phone: uData.phone || member.phone || '',
+        userPhone: uData.phone || member.phone || '',
+        title: `✅ বিলম্ব জরিমানা পরিশোধ সফল (৳${fineAmt.toLocaleString('bn-BD')})`,
+        body: `আপনার মেইন ওয়ালেট থেকে সমিতির বিলম্ব জরিমানা ৳${fineAmt.toLocaleString('bn-BD')} (${monthsLabel}) সফলভাবে পরিশোধ হয়েছে। নতুন ব্যালেন্স: ৳${finalMainBalance.toLocaleString('bn-BD')}।`,
+        message: `বিলম্ব জরিমানা ৳${fineAmt.toLocaleString('bn-BD')} পরিশোধ সফল হয়েছে।`,
+        read: false,
+        isPersonal: true,
+        isTransactionHistory: true,
+        type: 'fine',
+        category: 'fine',
+        notifyType: 'debit',
+        amount: fineAmt,
+        createdAt: nowIso
+      });
+    });
+
+    return {
+      success: true,
+      newMainBalance: finalMainBalance,
+      message: `✅ আপনার ৳${fineAmt.toLocaleString('bn-BD')} টাকা বিলম্ব জরিমানা সফলভাবে পরিশোধ হয়েছে!`
+    };
+  } catch (err: any) {
+    console.error('Error in memberPaySamityDueFine:', err);
+    return { success: false, message: err?.message || 'জরিমানা পরিশোধ করতে সমস্যা হয়েছে।' };
+  }
+}
+

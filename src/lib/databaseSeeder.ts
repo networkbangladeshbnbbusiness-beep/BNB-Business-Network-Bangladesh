@@ -1,72 +1,66 @@
 import { db } from './firebase';
-import { doc, getDoc, setDoc, getDocs, collection, deleteDoc } from 'firebase/firestore';
-import { User } from '../types';
-import { normalizePhoneNumber } from './memberUtils';
+import { doc, getDoc, setDoc, getDocs, collection, query, where, updateDoc } from 'firebase/firestore';
+import { OFFICIAL_ADMIN_EMAIL } from './adminAccessControl';
 
 export async function restoreAndSeedDatabase() {
   try {
     const lastCheck = localStorage.getItem('amb_db_last_seeded_ts');
     const now = Date.now();
     if (lastCheck && now - Number(lastCheck) < 6 * 60 * 60 * 1000) {
-      // Checked recently (within 6 hours) - skip heavy collection scan for sub-second startup
       return;
     }
     localStorage.setItem('amb_db_last_seeded_ts', String(now));
-    console.log("[DatabaseSeeder] Background check and database sync...");
 
-    // 1. Ensure primary admin_master exists and clean up old duplicate admin_user_01
+    // 1. Permanently neutralize legacy duplicate phone-based admin_master (+8801111222233 / PIN 0008).
+    // Only the single Official Gmail account (networkbangladeshbnbbusiness@gmail.com) with OTP + PIN is allowed.
     try {
-      // Remove old duplicate admin_user_01 if it exists
-      const oldAdminRef = doc(db, 'users', 'admin_user_01');
-      const oldSnap = await getDoc(oldAdminRef);
-      if (oldSnap.exists()) {
-        await deleteDoc(oldAdminRef);
-      }
-    } catch (e) {}
-
-    const defaultAdmin: User = {
-      uid: 'admin_master',
-      name: 'Bangladesh BNB Administrator',
-      phone: '+8801111222233',
-      normalizedPhone: '+8801111222233',
-      memberId: 'MAIN_ADMIN',
-      pin: '0008',
-      role: 'admin',
-      balance: 0,
-      savings: 0,
-      telecomBalance: 0,
-      superShopBalance: 0,
-      dueLoan: 0,
-      lockedBalance: 0,
-      pendingBalance: 0,
-      createdAt: new Date().toISOString(),
-      approved: true,
-      samityStatus: 'approved'
-    };
-
-    try {
-      const userRef = doc(db, 'users', 'admin_master');
-      const snap = await getDoc(userRef);
-      if (!snap.exists()) {
-        await setDoc(userRef, defaultAdmin);
-      } else {
-        const snapData = snap.data();
-        if (snapData?.phone !== '+8801111222233' || snapData?.pin !== '0008' || snapData?.memberId !== 'MAIN_ADMIN' || snapData?.role !== 'admin') {
-          await setDoc(userRef, {
-            phone: '+8801111222233',
-            normalizedPhone: '+8801111222233',
-            pin: '0008',
-            memberId: 'MAIN_ADMIN',
-            role: 'admin',
-            approved: true
-          }, { merge: true });
+      const legacyAdminRef = doc(db, 'users', 'admin_master');
+      const legacySnap = await getDoc(legacyAdminRef);
+      if (legacySnap.exists()) {
+        const legacyData = legacySnap.data() || {};
+        if (!legacyData.isArchivedDuplicate || legacyData.status !== 'archived_duplicate' || legacyData.role !== 'user') {
+          await updateDoc(legacyAdminRef, {
+            isArchivedDuplicate: true,
+            status: 'archived_duplicate',
+            archivedIntoUid: 'official_gmail_admin',
+            archivedReason: 'Consolidated into single Official Admin Gmail (networkbangladeshbnbbusiness@gmail.com)',
+            role: 'user',
+            isAdminBanned: true,
+            memberId: 'ARCHIVED_ADMIN_MASTER',
+            approved: false,
+            pin: '',
+            pinHash: '',
+            appLockCode: '',
+            updatedAt: new Date().toISOString()
+          }).catch(() => {});
         }
       }
-    } catch (err) {
-      // ignore write error
+    } catch {
+      // ignore if restricted by rules
     }
 
-    // 2. Skip client-side full users collection scan to guarantee instant startup for 500k+ users
+    // 2. Ensure the single Official Admin Gmail account (networkbangladeshbnbbusiness@gmail.com)
+    // has consistent role: 'admin' and memberId: 'MAIN_ADMIN' without altering its PIN or balances.
+    try {
+      const officialSnap = await getDocs(
+        query(collection(db, 'users'), where('email', '==', OFFICIAL_ADMIN_EMAIL))
+      );
+      if (!officialSnap.empty) {
+        const primaryDoc = officialSnap.docs[0];
+        const d = primaryDoc.data() || {};
+        if (d.role !== 'admin' || d.memberId !== 'MAIN_ADMIN' || d.approved !== true) {
+          await updateDoc(doc(db, 'users', primaryDoc.id), {
+            role: 'admin',
+            memberId: 'MAIN_ADMIN',
+            approved: true,
+            status: 'active',
+            updatedAt: new Date().toISOString()
+          }).catch(() => {});
+        }
+      }
+    } catch {
+      // ignore read/write error
+    }
 
     // 3. Ensure App Config settings are seeded
     const configRef = doc(db, 'system_settings', 'app_config');
@@ -93,11 +87,11 @@ export async function restoreAndSeedDatabase() {
       }
     }
 
-    // 4. Cache in localStorage for instant offline fallback
-    localStorage.setItem('amb_all_users_backup', JSON.stringify([defaultAdmin]));
-    console.log("[DatabaseSeeder] Database successfully restored and synchronized.");
+    // Remove legacy defaultAdmin backup cache if present
+    try {
+      localStorage.removeItem('amb_all_users_backup');
+    } catch {}
   } catch (e) {
-    console.warn("[DatabaseSeeder] Warning during restore/seed:", e);
+    console.warn('[DatabaseSeeder] Warning during sync:', e);
   }
 }
-

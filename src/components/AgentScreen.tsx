@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import UnifiedBackButton from './UnifiedBackButton';
-import { isStandaloneAdminRoute } from '../lib/adminRoute';
+import { isOfficialAdminUser } from '../lib/adminAccessControl';
 import { 
   ChevronLeft, 
   ChevronRight, 
@@ -1459,7 +1459,7 @@ const assignUniqueAgentCoordinates = (list: Agent[]): Agent[] => {
     setLoadingApps(true);
     try {
       const qApps =
-        isStandaloneAdminRoute() && (user.role === 'admin' || user.role === 'sub_admin')
+        isOfficialAdminUser(user)
           ? collection(db, 'agent_requests')
           : query(collection(db, 'agent_requests'), where('userId', '==', user.uid));
       const snap = await getDocs(qApps);
@@ -3792,8 +3792,8 @@ const assignUniqueAgentCoordinates = (list: Agent[]): Agent[] => {
                           </div>
                         </div>
 
-                        {/* Admin Action Bar (Strictly inside /admin) */}
-                        {isStandaloneAdminRoute() && (user.role === 'admin' || user.role === 'sub_admin') && (
+                        {/* Admin Action Bar (Strictly Official Admin Gmail only) */}
+                        {isOfficialAdminUser(user) && (
                           <div className="bg-amber-50 border border-amber-200/60 p-2.5 rounded-xl space-y-1.5">
                             <p className="text-[8.5px] font-black text-amber-900 uppercase">🛡️ প্রশাসনিক আবেদন নিয়ন্ত্রণ প্যানেল</p>
                             {isPending ? (
