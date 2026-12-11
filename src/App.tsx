@@ -2652,6 +2652,122 @@ export default function App() {
   const isDeviceLocked = false;
   const effectiveAdminBypass = isOfficialAdminSession && adminOpen;
 
+  // Standalone Admin Software: if running in admin variant or standalone mode, render EXCLUSIVELY the Admin Panel and Admin Login Gateway without any user software
+  if (isStandaloneAdminRoute()) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-100 antialiased selection:bg-emerald-100 selection:text-emerald-900 font-sans">
+        {!isLocked && currentUser && isAuthorizedAdminUser(currentUser) && Boolean(getStoredAdminToken()) ? (
+          <div key="standalone-admin-panel">
+            <Suspense
+              fallback={
+                <div className="min-h-screen bg-slate-950 text-white flex items-center justify-center">
+                  <RefreshCw className="w-7 h-7 text-emerald-400 animate-spin" />
+                </div>
+              }
+            >
+              <AdminPanel 
+                currentUser={currentUser} 
+                onBack={() => {
+                  markAdminSessionOffline(currentUser).catch(() => {});
+                  handleDirectLogout(false);
+                }} 
+                appConfig={appConfig}
+                onChangeConfig={(newConfig) => {
+                  setAppConfig(newConfig);
+                  try {
+                    localStorage.setItem('amb_app_config', JSON.stringify(newConfig));
+                  } catch (e) {}
+                }}
+                appLanguage={appLanguage}
+                darkMode={darkMode}
+              />
+            </Suspense>
+          </div>
+        ) : currentUser && (isLocked || (isAuthorizedAdminUser(currentUser) && !getStoredAdminToken())) ? (
+          <div key="standalone-admin-lock" className="min-h-screen bg-[#06822e] flex items-center justify-center">
+            <LockScreen 
+              user={currentUser} 
+              onUnlock={(verifiedPin?: string) => {
+                if (isAuthorizedAdminUser(currentUser)) {
+                  if (!getStoredAdminToken()) {
+                    if (verifiedPin) {
+                      registerServerAdminSession(currentUser, verifiedPin, auth.currentUser?.uid, '', false).then((res) => {
+                        if (res.success && res.adminToken) {
+                          sessionStorage.setItem('amb_session_unlocked', 'true');
+                          sessionStorage.setItem('amb_admin_active_view', 'true');
+                          setAdminOpen(true);
+                          setIsLocked(false);
+                          setIsLoggingOutLock(false);
+                          recordAdminLoginSession(currentUser).catch(() => {});
+                        }
+                      }).catch(() => {});
+                    }
+                    return;
+                  }
+                  sessionStorage.setItem('amb_session_unlocked', 'true');
+                  sessionStorage.setItem('amb_admin_active_view', 'true');
+                  setAdminOpen(true);
+                  setIsLocked(false);
+                  setIsLoggingOutLock(false);
+                  recordAdminLoginSession(currentUser).catch(() => {});
+                  return;
+                }
+              }} 
+              onLogout={() => {
+                setIsLoggingOutLock(false);
+                handleDirectLogout();
+              }} 
+              isLogoutMode={isLoggingOutLock}
+              onCancelLogout={() => {
+                setIsLocked(false);
+                setIsLoggingOutLock(false);
+              }}
+              appConfig={appConfig}
+              appLanguage={appLanguage}
+              onLanguageChange={handleLanguageChange}
+              darkMode={false}
+            />
+          </div>
+        ) : (
+          <div key="standalone-admin-login" className="min-h-screen bg-[#06822e] flex flex-col items-center justify-center p-6 text-center font-sans">
+            <div className="w-full max-w-md bg-white rounded-3xl p-8 shadow-2xl text-slate-800 space-y-6 border border-emerald-100">
+              <div className="w-20 h-20 mx-auto rounded-3xl bg-emerald-50 border border-emerald-100 flex items-center justify-center shadow-inner">
+                <ShieldAlert className="w-10 h-10 text-emerald-700" />
+              </div>
+              <div className="space-y-1.5">
+                <h1 className="text-xl font-black text-slate-900 tracking-tight">BNB Admin Control Panel</h1>
+                <p className="text-xs font-bold text-emerald-700">অফিসিয়াল এডমিন সফটওয়্যার গেটওয়ে (Standalone Admin Software)</p>
+              </div>
+              <p className="text-xs text-slate-600 font-semibold leading-relaxed">
+                এটি শুধুমাত্র এডমিন প্যানেল সফটওয়্যার। সাধারণ ব্যবহারকারী বা সদস্য সফটওয়্যার এখানে প্রবেশ করতে পারবে না। অনুগ্রহ করে অফিসিয়াল এডমিন জিমেইল ও পিন দিয়ে লগইন করুন।
+              </p>
+              <div className="pt-2 text-left">
+                <LoginScreen 
+                  authUid={authUid} 
+                  onLoginSuccess={(user) => {
+                    if (isAuthorizedAdminUser(user)) {
+                      handleLoginSuccess(user);
+                    } else {
+                      alert("শুধুমাত্র অফিসিয়াল এডমিন অ্যাকাউন্ট (networkbangladeshbnbbusiness@gmail.com) এই এডমিন সফটওয়্যারে প্রবেশ করতে পারে। সাধারণ ইউজার অ্যাকাউন্ট এখানে অনুমোদিত নয়।");
+                      signOut(auth).catch(() => {});
+                    }
+                  }} 
+                  initialRegistering={false}
+                  appConfig={appConfig}
+                  appLanguage={appLanguage}
+                  onLanguageChange={handleLanguageChange}
+                  darkMode={false}
+                  onThemeToggle={() => {}}
+                  sessionInvalidatedNotice={sessionKickedMessage}
+                />
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
   if (isAdminAccessBlockedUrl()) {
     return (
       <div className="min-h-screen bg-slate-950 text-white flex flex-col items-center justify-center p-6 text-center font-sans">
