@@ -1,4 +1,4 @@
-import { Language, toEnglishDigits } from './i18n';
+import { toEnglishDigits, type Language } from './digits';
 
 const HAS_BANGLA_RE = /[\u0980-\u09FF]/;
 

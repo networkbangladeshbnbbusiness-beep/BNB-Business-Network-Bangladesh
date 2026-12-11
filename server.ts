@@ -9783,9 +9783,15 @@ COMMON TROUBLESHOOTING & HOW-TO GUIDES:
   });
 
   // Vite integration as middleware in development, static distribution in production
-  const isDev = process.env.NODE_ENV === 'development' || process.env.npm_lifecycle_event === 'dev' || !process.env.NODE_ENV;
-  const hasDist = fs.existsSync(path.join(process.cwd(), 'dist', 'index.html')) || fs.existsSync(path.join(__dirname, 'dist', 'index.html'));
-  const isProduction = process.env.NODE_ENV === 'production' && !isDev;
+  const isExplicitDev = process.env.NODE_ENV === 'development' || process.env.npm_lifecycle_event === 'dev';
+  const distCandidates = [
+    path.join(process.cwd(), 'dist'),
+    path.join(__dirname, 'dist'),
+    __dirname,
+  ];
+  const resolvedDistPath = distCandidates.find((d) => fs.existsSync(path.join(d, 'index.html'))) || path.join(process.cwd(), 'dist');
+  const hasDist = fs.existsSync(path.join(resolvedDistPath, 'index.html'));
+  const isProduction = !isExplicitDev && (process.env.NODE_ENV === 'production' || hasDist);
 
   const gzipCache = new Map<string, Buffer>();
   const serveCompressedAssets = (distDir: string): express.RequestHandler => {
@@ -9844,6 +9850,7 @@ COMMON TROUBLESHOOTING & HOW-TO GUIDES:
       path.join(process.cwd(), 'dist', 'firebase-messaging-sw.js'),
       path.join(__dirname, 'public', 'firebase-messaging-sw.js'),
       path.join(__dirname, 'dist', 'firebase-messaging-sw.js'),
+      path.join(__dirname, 'firebase-messaging-sw.js'),
     ];
     for (const swPath of candidatePaths) {
       if (fs.existsSync(swPath)) {
@@ -9904,6 +9911,31 @@ COMMON TROUBLESHOOTING & HOW-TO GUIDES:
     return res.status(404).send('index.html not found');
   };
 
+  const mountProductionStatic = (distDir: string) => {
+    console.log(`[Server] Serving production static files from ${distDir}`);
+    app.use(serveCompressedAssets(distDir));
+    // Serve raw assets out of the client build folder, but NEVER let express.static serve index.html with 1980 ETag
+    app.use(express.static(distDir, { index: false, etag: false, lastModified: false }));
+
+    // Never return text/html for missing JS/CSS/static asset URLs (prevents module MIME mismatch errors)
+    app.use((req, res, next) => {
+      const p = (req.path || '').toLowerCase();
+      if (
+        p.startsWith('/assets/') ||
+        /\.(js|mjs|css|map|json|png|jpg|jpeg|webp|gif|svg|ico|woff|woff2|ttf)$/.test(p)
+      ) {
+        res.setHeader('Cache-Control', 'no-store');
+        return res.status(404).type('text/plain').send('Asset not found');
+      }
+      return next();
+    });
+
+    // Catch-all route: Always serve fresh index.html with no-store headers (prevents 304 stale cache)
+    app.get('*', (req, res) => {
+      sendFreshIndexHtml(distDir, req, res);
+    });
+  };
+
   if (!isProduction) {
     try {
       const { createServer: createViteServer } = await import('vite');
@@ -9917,28 +9949,10 @@ COMMON TROUBLESHOOTING & HOW-TO GUIDES:
       app.use(vite.middlewares);
     } catch (viteErr) {
       console.warn('[Server] Could not initialize Vite middleware, falling back to static dist:', viteErr);
-      const distPath = fs.existsSync(path.join(process.cwd(), 'dist', 'index.html'))
-        ? path.join(process.cwd(), 'dist')
-        : path.join(__dirname, 'dist');
-      app.use(serveCompressedAssets(distPath));
-      app.use(express.static(distPath, { index: false, etag: false, lastModified: false }));
-      app.get('*', (req, res) => {
-        sendFreshIndexHtml(distPath, req, res);
-      });
+      mountProductionStatic(resolvedDistPath);
     }
   } else {
-    const distPath = fs.existsSync(path.join(process.cwd(), 'dist', 'index.html'))
-      ? path.join(process.cwd(), 'dist')
-      : path.join(__dirname, 'dist');
-    console.log(`[Server] Serving production static files from ${distPath}`);
-    app.use(serveCompressedAssets(distPath));
-    // Serve raw assets out of the client build folder, but NEVER let express.static serve index.html with 1980 ETag
-    app.use(express.static(distPath, { index: false, etag: false, lastModified: false }));
-    
-    // Catch-all route: Always serve fresh index.html with no-store headers (prevents 304 stale cache)
-    app.get('*', (req, res) => {
-      sendFreshIndexHtml(distPath, req, res);
-    });
+    mountProductionStatic(resolvedDistPath);
   }
 
   app.listen(PORT, '0.0.0.0', () => {

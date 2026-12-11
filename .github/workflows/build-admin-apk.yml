@@ -45,7 +45,9 @@ jobs:
           rm -rf dist/assets/aistudio
 
       - name: Configure Isolated Admin Android Package (com.bnb.business.admin)
-        run: node scripts/prepare-admin-android.mjs
+        run: |
+          node scripts/prepare-admin-android.mjs
+          ls -la android/app/src/main/java/com/bnb/business/admin/
 
       - name: Sync Capacitor Android (Admin Variant)
         run: npx cap sync android
@@ -55,14 +57,18 @@ jobs:
           mkdir -p android/app
           if [ -n "${{ secrets.ADMIN_RELEASE_KEYSTORE_BASE64 }}" ]; then
             echo "Loading Admin keystore from ADMIN_RELEASE_KEYSTORE_BASE64..."
-            echo "${{ secrets.ADMIN_RELEASE_KEYSTORE_BASE64 }}" | base64 -d > android/app/release.keystore
+            echo "${{ secrets.ADMIN_RELEASE_KEYSTORE_BASE64 }}" | tr -d '[:space:]' | base64 -d > android/app/release.keystore
           elif [ -n "${{ secrets.RELEASE_KEYSTORE_BASE64 }}" ]; then
             echo "Loading keystore from RELEASE_KEYSTORE_BASE64..."
-            echo "${{ secrets.RELEASE_KEYSTORE_BASE64 }}" | base64 -d > android/app/release.keystore
-          elif [ ! -f android/app/release.keystore ] || [ ! -s android/app/release.keystore ]; then
+            echo "${{ secrets.RELEASE_KEYSTORE_BASE64 }}" | tr -d '[:space:]' | base64 -d > android/app/release.keystore
+          fi
+          if [ ! -f android/app/release.keystore ] || [ ! -s android/app/release.keystore ]; then
             echo "Generating fallback release.keystore for Admin APK..."
+            rm -f android/app/release.keystore
             keytool -genkeypair -v -keystore android/app/release.keystore -alias almayadin -keypass almayadin123 -storepass almayadin123 -validity 10000 -dname "CN=BNB Admin Panel, O=BNB, C=BD" -keyalg RSA -keysize 2048 -storetype PKCS12
           fi
+          echo "=== Keystore Verification ==="
+          keytool -list -v -keystore android/app/release.keystore -storepass "${KEYSTORE_PASSWORD:-almayadin123}" | head -n 15 || true
 
       - name: Grant Execute Permission to Gradle Wrapper
         run: chmod +x android/gradlew

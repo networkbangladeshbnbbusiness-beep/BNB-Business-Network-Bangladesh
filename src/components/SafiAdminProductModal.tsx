@@ -4,7 +4,7 @@ import {
   X, Upload, Image as ImageIcon, Check, RefreshCw, 
   Trash2, Plus, Star, Layers, Sparkles
 } from 'lucide-react';
-import { SafiProduct, SafiCategory } from './SafiPremiumShop';
+import type { SafiProduct, SafiCategory } from './SafiPremiumShop';
 
 interface SafiAdminProductModalProps {
   isOpen: boolean;

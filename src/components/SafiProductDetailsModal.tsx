@@ -5,7 +5,7 @@ import {
   Sparkles, ShieldCheck, CheckCircle, Truck, RotateCcw, 
   Star, Edit, ShoppingBag, ArrowLeft, PackageCheck, Award
 } from 'lucide-react';
-import { SafiProduct } from './SafiPremiumShop';
+import type { SafiProduct } from './SafiPremiumShop';
 
 interface SafiProductDetailsModalProps {
   product: SafiProduct | null;

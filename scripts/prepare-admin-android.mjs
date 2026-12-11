@@ -63,29 +63,82 @@ function updateAndroidManifest() {
   console.log('[AdminAPK] Updated AndroidManifest.xml with bnbadmin scheme & /admin App Links');
 }
 
-function migrateMainActivity() {
+function migrateJavaSources() {
   const srcJavaRoot = path.join(ROOT, 'android/app/src/main/java');
-  const oldActivityPath = path.join(srcJavaRoot, 'com/bnb/business/network/MainActivity.java');
-  const newActivityDir = path.join(srcJavaRoot, 'com/bnb/business/admin');
-  const newActivityPath = path.join(newActivityDir, 'MainActivity.java');
+  const oldPkgDir = path.join(srcJavaRoot, 'com/bnb/business/network');
+  const newPkgDir = path.join(srcJavaRoot, 'com/bnb/business/admin');
 
-  if (!fs.existsSync(oldActivityPath)) {
-    throw new Error(`Expected MainActivity.java not found at ${oldActivityPath}`);
+  if (!fs.existsSync(oldPkgDir)) {
+    if (fs.existsSync(path.join(newPkgDir, 'MainActivity.java'))) {
+      console.log(`[AdminAPK] Java sources already migrated to ${ADMIN_APP_ID}`);
+      return;
+    }
+    throw new Error(`Expected Java source directory not found at ${oldPkgDir}`);
   }
 
-  let javaCode = fs.readFileSync(oldActivityPath, 'utf8');
-  javaCode = javaCode
-    .replace(/^package\s+com\.bnb\.business\.network\s*;/m, `package ${ADMIN_APP_ID};`)
-    .replace(/bnb_native_prefs/g, 'bnb_admin_native_prefs');
+  fs.mkdirSync(newPkgDir, { recursive: true });
 
-  fs.mkdirSync(newActivityDir, { recursive: true });
-  fs.writeFileSync(newActivityPath, javaCode, 'utf8');
-  fs.rmSync(path.join(srcJavaRoot, 'com/bnb/business/network'), { recursive: true, force: true });
-  console.log(`[AdminAPK] Migrated MainActivity.java to ${ADMIN_APP_ID}`);
+  const migratedFiles = [];
+  const walkAndMigrate = (currentDir, relPrefix = '') => {
+    const entries = fs.readdirSync(currentDir, { withFileTypes: true });
+    for (const entry of entries) {
+      const srcPath = path.join(currentDir, entry.name);
+      const relPath = relPrefix ? path.join(relPrefix, entry.name) : entry.name;
+      const destPath = path.join(newPkgDir, relPath);
+
+      if (entry.isDirectory()) {
+        fs.mkdirSync(destPath, { recursive: true });
+        walkAndMigrate(srcPath, relPath);
+      } else if (entry.isFile()) {
+        if (entry.name.endsWith('.java') || entry.name.endsWith('.kt')) {
+          let code = fs.readFileSync(srcPath, 'utf8');
+          code = code
+            .replace(/^package\s+com\.bnb\.business\.network(\.[a-zA-Z0-9_.]+)?\s*;/m, `package ${ADMIN_APP_ID}$1;`)
+            .replace(/com\.bnb\.business\.network\./g, `${ADMIN_APP_ID}.`)
+            .replace(/bnb_native_prefs/g, 'bnb_admin_native_prefs');
+          fs.writeFileSync(destPath, code, 'utf8');
+        } else {
+          fs.copyFileSync(srcPath, destPath);
+        }
+        migratedFiles.push(relPath);
+      }
+    }
+  };
+
+  walkAndMigrate(oldPkgDir);
+
+  if (!fs.existsSync(path.join(newPkgDir, 'MainActivity.java'))) {
+    throw new Error(`MainActivity.java was not migrated to ${newPkgDir}`);
+  }
+
+  fs.rmSync(oldPkgDir, { recursive: true, force: true });
+  console.log(`[AdminAPK] Migrated ${migratedFiles.length} source file(s) to ${ADMIN_APP_ID}: ${migratedFiles.join(', ')}`);
+}
+
+function updateGoogleServicesIfPresent() {
+  const gsPath = path.join(ROOT, 'android/app/google-services.json');
+  if (!fs.existsSync(gsPath)) return;
+  try {
+    const raw = fs.readFileSync(gsPath, 'utf8');
+    const json = JSON.parse(raw);
+    if (Array.isArray(json.client)) {
+      json.client = json.client.map((client) => {
+        if (client?.client_info?.android_client_info?.package_name === 'com.bnb.business.network') {
+          client.client_info.android_client_info.package_name = ADMIN_APP_ID;
+        }
+        return client;
+      });
+    }
+    fs.writeFileSync(gsPath, JSON.stringify(json, null, 2) + '\n', 'utf8');
+    console.log(`[AdminAPK] Updated google-services.json -> ${ADMIN_APP_ID}`);
+  } catch (err) {
+    console.warn('[AdminAPK] Warning updating google-services.json:', err);
+  }
 }
 
 updateCapacitorConfig();
 updateBuildGradle();
 updateStringsXml();
 updateAndroidManifest();
-migrateMainActivity();
+migrateJavaSources();
+updateGoogleServicesIfPresent();

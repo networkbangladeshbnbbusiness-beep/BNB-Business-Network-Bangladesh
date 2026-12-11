@@ -7,7 +7,7 @@ import {
   Check, MessageSquare, Building2, Landmark, UserCheck
 } from 'lucide-react';
 import { User as UserType } from '../types';
-import { SafiProduct } from './SafiPremiumShop';
+import type { SafiProduct } from './SafiPremiumShop';
 import { LiveLocationData } from './SafiLiveLocationWidget';
 import { BANGLADESH_DISTRICTS, findDistrictByName } from '../data/bangladeshDistricts';
 import { verifyUserPin } from '../lib/memberUtils';
