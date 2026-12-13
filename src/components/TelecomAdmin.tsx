@@ -1,48 +1,53 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { User, Offer, AppConfig, Transaction, getEffectiveBalance } from '../types';
 import { db } from '../lib/firebase';
-import { 
-  collection, 
-  addDoc, 
-  doc, 
-  updateDoc, 
+import {
+  collection,
+  addDoc,
+  doc,
+  updateDoc,
   setDoc,
-  getDocs, 
-  deleteDoc, 
+  getDocs,
+  deleteDoc,
   onSnapshot,
-  runTransaction
+  runTransaction,
+  query,
+  limit,
+  writeBatch
 } from 'firebase/firestore';
-import { 
-  Sliders, 
-  Smartphone, 
-  CheckCircle2, 
-  Gift, 
-  Trash2, 
-  Pencil,
-  Plus, 
-  Sparkles, 
-  Megaphone,
-  Bell,
-  RefreshCw,
-  Clock,
-  UserCheck,
+import UnifiedBackButton from './UnifiedBackButton';
+import {
   Zap,
-  ArrowLeft,
   Search,
-  ListFilter,
-  Check,
+  ClipboardList,
+  Plus,
+  Pencil,
+  Trash2,
   X,
-  FileText,
-  AlertCircle,
-  Database,
-  TrendingUp,
-  UserPlus,
-  ArrowUpRight,
-  ShieldAlert,
+  Check,
+  Sliders,
+  Clock,
+  CheckCircle2,
+  XCircle,
+  RotateCcw,
   BarChart3,
   Calendar,
-  XCircle,
-  RotateCcw
+  Smartphone,
+  Headphones,
+  PhoneCall,
+  Copy,
+  Sparkles,
+  Megaphone,
+  Power,
+  Minus,
+  Flame,
+  RefreshCw,
+  Wallet,
+  Gift,
+  Globe,
+  ShieldCheck,
+  TrendingUp,
+  ChevronRight
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 
@@ -56,50 +61,139 @@ interface TelecomAdminProps {
   handleRejectTransaction?: (txId: string) => Promise<void>;
 }
 
-export default function TelecomAdmin({ 
-  appConfig: initialAppConfig, 
-  user, 
+const DEFAULT_SERVICES_CONFIG: Record<string, { title: string; icon: string; subtitle: string; isActive: boolean }> = {
+  mobile_recharge: { title: 'মোবাইল রিচার্জ', icon: '📱', subtitle: 'সব সিম রিচার্জ', isActive: true },
+  alaap_recharge: { title: 'আলাপ রিচার্জ', icon: '📞', subtitle: 'আলাপ বিটিসিএল', isActive: true },
+  brilliant_recharge: { title: 'ব্রিলিয়ান্ট রিচার্জ', icon: '🌐', subtitle: 'ব্রিলিয়ান্ট কানেক্ট', isActive: true },
+  money_exchange: { title: 'মানি এক্সচেঞ্জ', icon: '💸', subtitle: 'বৈদেশিক কারেন্সি', isActive: true },
+  data_pack: { title: 'ডাটা প্যাক', icon: '🌐', subtitle: 'ইন্টারনেট অফার', isActive: true },
+  minute_pack: { title: 'মিনিট প্যাক', icon: '📞', subtitle: 'টকটাইম অফার', isActive: true },
+  pack_builder: { title: 'প্যাক বিল্ডার', icon: '🎁', subtitle: 'বান্ডেল অফার', isActive: true },
+  balance_add: { title: 'হেল্পলাইন', icon: '🎧', subtitle: 'সরাসরি সাপোর্ট', isActive: true }
+};
+
+const DEFAULT_OPERATORS = [
+  { id: 'Grameenphone', label: 'GRAMEENPHONE' },
+  { id: 'Robi', label: 'ROBI' },
+  { id: 'Airtel', label: 'AIRTEL' },
+  { id: 'Banglalink', label: 'BANGLALINK' },
+  { id: 'Teletalk', label: 'TELETALK' },
+  { id: 'Skitto', label: 'SKITTO' },
+  { id: 'Brilliant', label: 'BRILLIANT' },
+  { id: 'Alaap', label: 'ALAAP' }
+];
+
+const DEFAULT_EXCHANGE_RATES = [
+  { countryCode: 'MYR', countryName: 'মালয়েশিয়া (MYR)', currencyCode: 'MYR', flagEmoji: '🇲🇾', bdtRate: 28.5, minAmount: 100, maxAmount: 50000, cashback: 5 },
+  { countryCode: 'SAR', countryName: 'সৌদি আরব (SAR)', currencyCode: 'SAR', flagEmoji: '🇸🇦', bdtRate: 32.2, minAmount: 100, maxAmount: 50000, cashback: 5 },
+  { countryCode: 'AED', countryName: 'ইউএই (AED)', currencyCode: 'AED', flagEmoji: '🇦🇪', bdtRate: 32.8, minAmount: 100, maxAmount: 50000, cashback: 5 },
+  { countryCode: 'QAR', countryName: 'কাতার (QAR)', currencyCode: 'QAR', flagEmoji: '🇶🇦', bdtRate: 33.1, minAmount: 100, maxAmount: 50000, cashback: 5 },
+  { countryCode: 'KWD', countryName: 'কুয়েত (KWD)', currencyCode: 'KWD', flagEmoji: '🇰🇼', bdtRate: 392.0, minAmount: 10, maxAmount: 5000, cashback: 10 },
+  { countryCode: 'OMR', countryName: 'ওমান (OMR)', currencyCode: 'OMR', flagEmoji: '🇴🇲', bdtRate: 312.0, minAmount: 10, maxAmount: 5000, cashback: 10 },
+  { countryCode: 'USD', countryName: 'ইউএস ডলার (USD)', currencyCode: 'USD', flagEmoji: '🇺🇸', bdtRate: 120.0, minAmount: 10, maxAmount: 10000, cashback: 5 },
+  { countryCode: 'GBP', countryName: 'ইউকে পাউন্ড (GBP)', currencyCode: 'GBP', flagEmoji: '🇬🇧', bdtRate: 152.0, minAmount: 10, maxAmount: 10000, cashback: 5 },
+  { countryCode: 'EUR', countryName: 'ইউরো (EUR)', currencyCode: 'EUR', flagEmoji: '🇪🇺', bdtRate: 130.0, minAmount: 10, maxAmount: 10000, cashback: 5 },
+  { countryCode: 'SGD', countryName: 'সিঙ্গাপুর (SGD)', currencyCode: 'SGD', flagEmoji: '🇸🇬', bdtRate: 90.0, minAmount: 100, maxAmount: 50000, cashback: 5 }
+];
+
+const OPERATOR_BADGE_CLASS = (opRaw: string) => {
+  const op = (opRaw || '').toLowerCase();
+  if (op === 'robi') return 'bg-red-500 text-white';
+  if (op === 'airtel') return 'bg-rose-500 text-white';
+  if (op === 'banglalink') return 'bg-orange-500 text-white';
+  if (op === 'teletalk') return 'bg-emerald-600 text-white';
+  if (op === 'skitto') return 'bg-yellow-400 text-slate-900';
+  if (op === 'alaap' || op === 'brilliant') return 'bg-purple-600 text-white';
+  return 'bg-blue-500 text-white';
+};
+
+export default function TelecomAdmin({
+  appConfig: initialAppConfig,
+  user,
   onClose,
   users: propUsers,
   transactions: propTransactions,
   handleApproveTransaction,
   handleRejectTransaction
 }: TelecomAdminProps) {
-  
   const [appConfig, setAppConfig] = useState<AppConfig>(initialAppConfig);
-  const [localUsers, setLocalUsers] = useState<User[]>([]);
   const [offers, setOffers] = useState<Offer[]>([]);
-  const [loading, setLoading] = useState(false);
   const [localNotices, setLocalNotices] = useState<any[]>([]);
+  const [localUsers, setLocalUsers] = useState<User[]>([]);
+  const [localTransactions, setLocalTransactions] = useState<Transaction[]>([]);
+  const [saving, setSaving] = useState(false);
 
-  // Selected sub-section tab state (null shows the main 5-box Telecom Dashboard home screen first!)
-  const [activeSection, setActiveSection] = useState<'pending' | 'offers' | 'slabs' | 'operators' | 'cashback_rules' | 'adjust_balance' | 'notices' | 'history' | 'banners' | 'ticker' | 'categories' | 'rates' | 'services' | 'money_exchange_admin' | null>(null);
-  const [pendingSubTab, setPendingSubTab] = useState<'all' | 'flexiload' | 'drive' | 'add_money' | 'bill'>('all');
+  // Toast & In-App Confirmation Dialog (Zero window.alert / window.confirm)
+  const [toast, setToast] = useState<{ text: string; type: 'success' | 'error' | 'info' } | null>(null);
+  const [confirmState, setConfirmState] = useState<{
+    title: string;
+    message: string;
+    confirmLabel?: string;
+    danger?: boolean;
+    onConfirm: () => Promise<void> | void;
+  } | null>(null);
 
-  // Ticker, Banners, Categories, Rates states
-  const [tickerText, setTickerText] = useState(initialAppConfig?.telecomTicker || '');
-  const [bannersList, setBannersList] = useState<any[]>(initialAppConfig?.telecomBanners || []);
-  const [categoriesList, setCategoriesList] = useState<any[]>(initialAppConfig?.telecomCategories || []);
-  const [mobRechargePct, setMobRechargePct] = useState(initialAppConfig?.mobileRechargePercent ?? 2.0);
-  const [alaapRechargePct, setAlaapRechargePct] = useState(initialAppConfig?.alaapRechargePercent ?? 1.0);
-  const [brilliantRechargePct, setBrilliantRechargePct] = useState(initialAppConfig?.brilliantRechargePercent ?? 1.0);
-
-  // Services Config & Money Exchange Admin states
-  const defaultServicesConfig = {
-    mobile_recharge: { title: 'মোবাইল রিচার্জ', icon: '📱', subtitle: 'সব সিম রিচার্জ', isActive: true },
-    alaap_recharge: { title: 'আলাপ রিচার্জ', icon: '📞', subtitle: 'আলাপ বিটিসিএল', isActive: true },
-    brilliant_recharge: { title: 'ব্রিলিয়ান্ট রিচার্জ', icon: '🌐', subtitle: 'ব্রিলিয়ান্ট কানেক্ট', isActive: true },
-    money_exchange: { title: 'মানি এক্সচেঞ্জ', icon: '💸', subtitle: 'বৈদেশিক কারেন্সি', isActive: true },
-    data_pack: { title: 'ডাটা প্যাক', icon: '🌐', subtitle: 'ইন্টারনেট অফার', isActive: true },
-    minute_pack: { title: 'মিনিট প্যাক', icon: '📞', subtitle: 'টকটাইম অফার', isActive: true },
-    pack_builder: { title: 'প্যাক বিল্ডার', icon: '🎁', subtitle: 'বান্ডেল বানাই', isActive: true },
-    balance_add: { title: 'হেল্পলাইন', icon: '🎧', subtitle: 'হেল্পলাইন সেকশন', isActive: true }
+  const showToast = (text: string, type: 'success' | 'error' | 'info' = 'success') => {
+    setToast({ text, type });
+    setTimeout(() => {
+      setToast((prev) => (prev?.text === text ? null : prev));
+    }, 3200);
   };
 
-  const [servicesConfig, setServicesConfig] = useState<Record<string, any>>(
-    initialAppConfig?.telecomServicesConfig || defaultServicesConfig
+  // User-Panel-Replica Filter States
+  const [selectedOperator, setSelectedOperator] = useState<string>('all');
+  const [selectedCategory, setSelectedCategory] = useState<'all' | 'internet' | 'minute' | 'bundle'>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
+
+  // Active Admin Drawer/Modal States
+  type ModalType =
+    | null
+    | 'offer_form'
+    | 'bulk_price'
+    | 'service_control'
+    | 'money_exchange'
+    | 'helpline'
+    | 'operators'
+    | 'notices_ticker'
+    | 'pending'
+    | 'history_balance';
+
+  const [activeModal, setActiveModal] = useState<ModalType>(null);
+  const [serviceControlTab, setServiceControlTab] = useState<'rates_rules' | 'cashback' | 'services_icons' | 'slabs'>('rates_rules');
+  const [historyModalTab, setHistoryModalTab] = useState<'logs' | 'balance'>('logs');
+  const [pendingSubTab, setPendingSubTab] = useState<'all' | 'flexiload' | 'drive' | 'add_money' | 'bill'>('all');
+  const [reportFilterMode, setReportFilterMode] = useState<'since_reset' | 'today' | 'all'>('since_reset');
+  const [customResetAt, setCustomResetAt] = useState<string>(() => {
+    try {
+      return localStorage.getItem('telecom_report_reset_at') || '';
+    } catch {
+      return '';
+    }
+  });
+
+  // Telecom Settings & Config States
+  const [telecomEnabled, setTelecomEnabled] = useState<boolean>(initialAppConfig?.telecomEnabled !== false);
+  const [tickerText, setTickerText] = useState<string>(
+    initialAppConfig?.telecomTicker ||
+      'BNB টেলিকমে স্বাগতম। ইনস্ট্যান্ট ২৫ পয়সা সাশ্রয়ে মিনিট ও ডাটা প্যাক কিনুন ২০০ টাকা পর্যন্ত ক্যাশব্যাক অফারে।'
+  );
+  const [telecomRules, setTelecomRules] = useState<string>(initialAppConfig?.telecomRules || '');
+  const [minRecharge, setMinRecharge] = useState<number>(initialAppConfig?.telecomMinRecharge ?? 10);
+  const [maxRecharge, setMaxRecharge] = useState<number>(initialAppConfig?.telecomMaxRecharge ?? 5000);
+  const [mobRechargePct, setMobRechargePct] = useState<number>(initialAppConfig?.mobileRechargePercent ?? 2.0);
+  const [alaapRechargePct, setAlaapRechargePct] = useState<number>(initialAppConfig?.alaapRechargePercent ?? 1.0);
+  const [brilliantRechargePct, setBrilliantRechargePct] = useState<number>(initialAppConfig?.brilliantRechargePercent ?? 1.0);
+
+  const [servicesConfig, setServicesConfig] = useState<Record<string, any>>({
+    ...DEFAULT_SERVICES_CONFIG,
+    ...(initialAppConfig?.telecomServicesConfig || {})
+  });
+  const [categoriesList, setCategoriesList] = useState<{ id: string; label: string }[]>(
+    initialAppConfig?.telecomCategories?.length ? initialAppConfig.telecomCategories : DEFAULT_OPERATORS
   );
 
+  // Helpline states
   const [helplinePhone, setHelplinePhone] = useState(
     initialAppConfig?.telecomHelplinePhone || initialAppConfig?.supportPhone || '01865911728'
   );
@@ -107,4041 +201,3312 @@ export default function TelecomAdmin({
     initialAppConfig?.telecomHelplineFacebook || 'https://facebook.com'
   );
   const [helplineNotice, setHelplineNotice] = useState(
-    initialAppConfig?.telecomHelplineNotice || 'যেকোনো বিষয় জানতে বা সমস্যার সমাধানের জন্য আমাদের হেল্পলাইন ওয়াটসঅ্যাপে মেসেজ অথবা সরাসরি কল করুন।'
+    initialAppConfig?.telecomHelplineNotice ||
+      'যেকোনো বিষয় জানতে বা সমস্যার সমাধানের জন্য আমাদের হেল্পলাইন ওয়াটসঅ্যাপে মেসেজ অথবা সরাসরি কল করুন।'
   );
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  const defaultMoneyExchangeRates = [
-    { countryCode: 'MYR', countryName: 'মালয়েশিয়া (MYR)', currencyCode: 'MYR', flagEmoji: '🇲🇾', bdtRate: 28.5, minAmount: 100, maxAmount: 50000, cashback: 5 },
-    { countryCode: 'SAR', countryName: 'সৌদি আরব (SAR)', currencyCode: 'SAR', flagEmoji: '🇸🇦', bdtRate: 32.2, minAmount: 100, maxAmount: 50000, cashback: 5 },
-    { countryCode: 'AED', countryName: 'ইউএই (AED)', currencyCode: 'AED', flagEmoji: '🇦🇪', bdtRate: 32.8, minAmount: 100, maxAmount: 50000, cashback: 5 },
-    { countryCode: 'QAR', countryName: 'কাতার (QAR)', currencyCode: 'QAR', flagEmoji: '🇶🇦', bdtRate: 33.1, minAmount: 100, maxAmount: 50000, cashback: 5 },
-    { countryCode: 'KWD', countryName: 'কুয়েত (KWD)', currencyCode: 'KWD', flagEmoji: '🇰🇼', bdtRate: 392.0, minAmount: 10, maxAmount: 5000, cashback: 10 },
-    { countryCode: 'OMR', countryName: 'ওমান (OMR)', currencyCode: 'OMR', flagEmoji: '🇴🇲', bdtRate: 312.0, minAmount: 10, maxAmount: 5000, cashback: 10 },
-    { countryCode: 'USD', countryName: 'ইউএস ডলার (USD)', currencyCode: 'USD', flagEmoji: '🇺🇸', bdtRate: 120.0, minAmount: 10, maxAmount: 10000, cashback: 5 },
-    { countryCode: 'GBP', countryName: 'ইউকে পাউন্ড (GBP)', currencyCode: 'GBP', flagEmoji: '🇬🇧', bdtRate: 152.0, minAmount: 10, maxAmount: 10000, cashback: 5 },
-    { countryCode: 'EUR', countryName: 'ইউরো (EUR)', currencyCode: 'EUR', flagEmoji: '🇪🇺', bdtRate: 130.0, minAmount: 10, maxAmount: 10000, cashback: 5 },
-    { countryCode: 'SGD', countryName: 'সিঙ্গাপুর (SGD)', currencyCode: 'SGD', flagEmoji: '🇸🇬', bdtRate: 90.0, minAmount: 100, maxAmount: 50000, cashback: 5 }
-  ];
-
-  const [exchangeEnabled, setExchangeEnabled] = useState(
-    initialAppConfig?.moneyExchangeRatesConfig?.enabled !== false
-  );
+  // Money exchange states
+  const [exchangeEnabled, setExchangeEnabled] = useState(initialAppConfig?.moneyExchangeRatesConfig?.enabled !== false);
   const [exchangeNotice, setExchangeNotice] = useState(
-    initialAppConfig?.moneyExchangeRatesConfig?.noticeText || 'লাইভ কারেন্সি এক্সচেঞ্জ রেট দিয়ে মুহূর্তেই নিরাপদে রিমিট্যান্স লেনদেন সম্পন্ন করুন।'
+    initialAppConfig?.moneyExchangeRatesConfig?.noticeText ||
+      'লাইভ কারেন্সি এক্সচেঞ্জ রেট দিয়ে মুহূর্তেই নিরাপদে রিমিট্যান্স লেনদেন সম্পন্ন করুন।'
   );
-  const [exchangeFlatFee, setExchangeFlatFee] = useState(
-    initialAppConfig?.moneyExchangeRatesConfig?.flatFee ?? 0
-  );
+  const [exchangeFlatFee, setExchangeFlatFee] = useState<number>(initialAppConfig?.moneyExchangeRatesConfig?.flatFee ?? 0);
   const [exchangeRatesList, setExchangeRatesList] = useState<any[]>(
-    initialAppConfig?.moneyExchangeRatesConfig?.rates || defaultMoneyExchangeRates
+    initialAppConfig?.moneyExchangeRatesConfig?.rates?.length
+      ? initialAppConfig.moneyExchangeRatesConfig.rates
+      : DEFAULT_EXCHANGE_RATES
   );
 
-  // New banner form states
-  const [newBannerTag, setNewBannerTag] = useState('');
-  const [newBannerTitle, setNewBannerTitle] = useState('');
-  const [newBannerDesc, setNewBannerDesc] = useState('');
-  const [newBannerImage, setNewBannerImage] = useState('');
-  const [newBannerGradient, setNewBannerGradient] = useState('from-slate-950 via-cyan-950 to-emerald-950');
+  // Slabs & Operator Cashback states
+  const [slabs, setSlabs] = useState<{ amount: number; cashback: number }[]>(
+    initialAppConfig?.telecomDefaultSlabs?.length
+      ? initialAppConfig.telecomDefaultSlabs
+      : [
+          { amount: 20, cashback: 0 },
+          { amount: 50, cashback: 5 },
+          { amount: 100, cashback: 0 },
+          { amount: 500, cashback: 0 }
+        ]
+  );
+  const [operatorCashbacks, setOperatorCashbacks] = useState<
+    Record<string, { slab1: number; slab2: number; slab3: number; slab4: number }>
+  >(initialAppConfig?.telecomOperatorCashbacks || {});
 
-  // New category form states
-  const [newCategoryId, setNewCategoryId] = useState('');
-  const [newCategoryLabel, setNewCategoryLabel] = useState('');
-
-  // Active section's secondary filters & states
-  const [searchTxQuery, setSearchTxQuery] = useState('');
-  const [filterTxStatus, setFilterTxStatus] = useState<'all' | 'pending' | 'success' | 'failed'>('all');
-  const [filterTxOperator, setFilterTxOperator] = useState<string>('all');
-
-  // Notice creation states
-  const [newNoticeTitle, setNewNoticeTitle] = useState('');
-  const [newNoticeBody, setNewNoticeBody] = useState('');
-  const [isSendingNotice, setIsSendingNotice] = useState(false);
-
-  // Copy state for quick number / full post copy in Telecom Admin Panel
-  const [copiedStateKey, setCopiedStateKey] = useState<string | null>(null);
-
-  const extractTargetPhone = (tx: any): string => {
-    if (tx.phone && String(tx.phone).trim() !== '') return String(tx.phone).trim();
-    if (tx.receiverPhone && String(tx.receiverPhone).trim() !== '') return String(tx.receiverPhone).trim();
-    if (tx.phoneNumber && String(tx.phoneNumber).trim() !== '') return String(tx.phoneNumber).trim();
-    if (tx.mobileNumber && String(tx.mobileNumber).trim() !== '') return String(tx.mobileNumber).trim();
-    if (tx.accountNumber && String(tx.accountNumber).trim() !== '') return String(tx.accountNumber).trim();
-    if (tx.description) {
-      const match = tx.description.match(/(?:01[3-9]\d{8})/);
-      if (match) return match[0];
-    }
-    return '';
-  };
-
-  const extractCleanOfferTitle = (tx: any): string => {
-    if (tx.packTitle && String(tx.packTitle).trim() !== '') return String(tx.packTitle).trim();
-    if (tx.offerTitle && String(tx.offerTitle).trim() !== '') return String(tx.offerTitle).trim();
-    if (tx.description) {
-      const matchQuote = tx.description.match(/প্যাকঃ\s*"([^"]+)"/);
-      if (matchQuote && matchQuote[1]) return matchQuote[1].trim();
-      return tx.description
-        .replace(/^[^\s]+\s*নম্বরে\s*\([^)]*\)\s*/i, '')
-        .replace(/ক্যাশ রিচার্জের আবেদন করা হয়েছে.*/gi, '')
-        .replace(/ক্রয়ের আবেদন করা হয়েছে.*/gi, '')
-        .replace(/অ্যাডমিন ভেরিফিকেশন পেন্ডিং.*/gi, '')
-        .trim();
-    }
-    return `৳${tx.amount} রিচার্জ`;
-  };
-
-  const getFormattedFullPostText = (tx: any, phoneNum: string): string => {
-    const operatorStr = tx.paymentMethod || tx.operator || 'অপারেটর';
-    const cleanTitle = extractCleanOfferTitle(tx);
-    const descLower = (tx.description || '').toLowerCase();
-    const isDrive = descLower.includes('gb') || 
-      descLower.includes('মিনিট') || 
-      descLower.includes('প্যাক') || 
-      descLower.includes('ড্রাইভ') ||
-      descLower.includes('অফার');
-
-    if (isDrive) {
-      return `${phoneNum || 'ফোন নম্বর নেই'} - ${cleanTitle} (৳${tx.amount}) [${operatorStr}]`;
-    } else {
-      return `${phoneNum || 'ফোন নম্বর নেই'} - ৳${tx.amount} রিচার্জ [${operatorStr}]`;
-    }
-  };
-
-  const handleCopyToClipboard = (text: string, key: string) => {
-    if (!text) return;
-    navigator.clipboard.writeText(text);
-    setCopiedStateKey(key);
-    setTimeout(() => {
-      setCopiedStateKey(null);
-    }, 2500);
-  };
-
-  // Telecom-specific Admin configuration states
-  const [cfgSlab1Amt, setCfgSlab1Amt] = useState(20);
-  const [cfgSlab1Cb, setCfgSlab1Cb] = useState(0);
-  const [cfgSlab2Amt, setCfgSlab2Amt] = useState(50);
-  const [cfgSlab2Cb, setCfgSlab2Cb] = useState(5);
-  const [cfgSlab3Amt, setCfgSlab3Amt] = useState(100);
-  const [cfgSlab3Cb, setCfgSlab3Cb] = useState(0);
-  const [cfgSlab4Amt, setCfgSlab4Amt] = useState(500);
-  const [cfgSlab4Cb, setCfgSlab4Cb] = useState(0);
-
-  const [cfgOperatorCashbacks, setCfgOperatorCashbacks] = useState<Record<string, { slab1: number; slab2: number; slab3: number; slab4: number }>>({});
-  
-  // Cashback rules states
+  // Cashback Rules Form States
   const [cbAmountRule, setCbAmountRule] = useState('');
   const [cbCashbackRule, setCbCashbackRule] = useState('');
   const [cbOperatorRule, setCbOperatorRule] = useState('all');
-  const [cbCustomOperator, setCbCustomOperator] = useState('');
   const [editingCbRuleId, setEditingCbRuleId] = useState<string | null>(null);
-  const [cbSaving, setCbSaving] = useState(false);
 
-  // New Custom Telecom Offer states
-  const [editingOfferId, setEditingOfferId] = useState<string | null>(null);
-  const [editingDocId, setEditingDocId] = useState<string | null>(null);
+  // Operator Form States
+  const [newOperatorId, setNewOperatorId] = useState('');
+  const [newOperatorLabel, setNewOperatorLabel] = useState('');
+
+  // Notice Form States
+  const [newNoticeTitle, setNewNoticeTitle] = useState('');
+  const [newNoticeBody, setNewNoticeBody] = useState('');
+
+  // Offer Add / Edit Modal States
+  const [editingOffer, setEditingOffer] = useState<Offer | null>(null);
   const [offerTitle, setOfferTitle] = useState('');
-  const [offerCommission, setOfferCommission] = useState('');
   const [offerOperator, setOfferOperator] = useState('Grameenphone');
   const [offerCategory, setOfferCategory] = useState<'internet' | 'minute' | 'bundle'>('internet');
-  const [offerValidity, setOfferValidity] = useState('');
+  const [offerValidity, setOfferValidity] = useState('30 দিন');
   const [offerPrice, setOfferPrice] = useState('');
-  const [offerIsHot, setOfferIsHot] = useState(false);
-  const [offerSuccess, setOfferSuccess] = useState(false);
+  const [offerRegularPrice, setOfferRegularPrice] = useState('');
+  const [offerIsHot, setOfferIsHot] = useState(true);
+  const [offerIsActive, setOfferIsActive] = useState(true);
+  const [offerNote, setOfferNote] = useState('');
 
-  // Admin offer list filter states
-  const [adminOfferOperatorFilter, setAdminOfferOperatorFilter] = useState<string>('all');
-  const [adminOfferCategoryFilter, setAdminOfferCategoryFilter] = useState<string>('all');
-  const [adminOfferSearchQuery, setAdminOfferSearchQuery] = useState<string>('');
+  // Bulk Price Change States
+  const [bulkMode, setBulkMode] = useState<'increase' | 'decrease'>('decrease');
+  const [bulkType, setBulkType] = useState<'fixed' | 'percent'>('fixed');
+  const [bulkValue, setBulkValue] = useState('');
+  const [bulkScope, setBulkScope] = useState<'filtered' | 'all'>('filtered');
 
-  // Balance adjust states
-  const [adjustTargetUid, setAdjustTargetUid] = useState('');
-  const [adjustWalletType, setAdjustWalletType] = useState('telecomBalance');
-  const [adjustActionType, setAdjustActionType] = useState('bonus');
-  const [adjustAmount, setAdjustAmount] = useState('');
-  const [adjustReason, setAdjustReason] = useState('');
-  const [isAdjusting, setIsAdjusting] = useState(false);
-
-  // Search filter for balance adjustments
-  const [searchMemberQuery, setSearchMemberQuery] = useState('');
-
-  // Transaction extra commission and cashback entry (pending request processing)
+  // Pending Override Maps
   const [txCommissionMap, setTxCommissionMap] = useState<Record<string, number>>({});
   const [txCashbackMap, setTxCashbackMap] = useState<Record<string, number>>({});
-  const [localTransactions, setLocalTransactions] = useState<Transaction[]>([]);
-  const [reportFilterMode, setReportFilterMode] = useState<'since_reset' | 'today' | 'all'>('since_reset');
-  const [customResetAt, setCustomResetAt] = useState<string>(() => {
-    return localStorage.getItem('telecom_report_reset_at') || '';
-  });
 
-  const handleResetReportToZero = async () => {
-    if (window.confirm("আপনি কি নিশ্চিতভাবে বর্তমান সেলস ও রিচার্জ রিপোর্ট জিরো ব্যালেন্স (০) করতে চান? এরপরের নতুন লেনদেনসমূহ থেকে জিরো পয়েন্ট থেকে নতুন হিসাব গণনা করা হবে।")) {
-      try {
-        const newResetAt = new Date().toISOString();
-        setCustomResetAt(newResetAt);
-        localStorage.setItem('telecom_report_reset_at', newResetAt);
-        setReportFilterMode('since_reset');
+  // History & Balance Adjust States
+  const [searchTxQuery, setSearchTxQuery] = useState('');
+  const [filterTxStatus, setFilterTxStatus] = useState<'all' | 'pending' | 'success' | 'failed'>('all');
+  const [searchMemberQuery, setSearchMemberQuery] = useState('');
+  const [adjustTargetUid, setAdjustTargetUid] = useState('');
+  const [adjustWalletType, setAdjustWalletType] = useState<'balance' | 'telecomBalance'>('balance');
+  const [adjustActionType, setAdjustActionType] = useState<'bonus' | 'deduct'>('bonus');
+  const [adjustAmount, setAdjustAmount] = useState('');
+  const [adjustReason, setAdjustReason] = useState('');
 
-        const configRef = doc(db, 'system_settings', 'app_config');
-        await setDoc(configRef, { telecomReportResetAt: newResetAt }, { merge: true });
-        setAppConfig(prev => ({ ...prev, telecomReportResetAt: newResetAt }));
-        alert("সামারি রিপোর্ট সফলভাবে জিরো (০) ব্যালেন্সে রিসেট করা হয়েছে!");
-      } catch (err: any) {
-        console.error("Reset report error:", err);
-        alert("সামারি রিপোর্ট জিরো (০) ব্যালেন্সে রিসেট করা হয়েছে!");
-      }
-    }
-  };
-
-  const handleRestoreFullReport = async () => {
-    if (window.confirm("আপনি কি রিসেট পয়েন্ট তুলে দিয়ে সম্পূর্ণ ইতিহাসের রিপোর্ট দেখতে চান?")) {
-      try {
-        setCustomResetAt('');
-        localStorage.removeItem('telecom_report_reset_at');
-        setReportFilterMode('all');
-
-        const configRef = doc(db, 'system_settings', 'app_config');
-        await setDoc(configRef, { telecomReportResetAt: '' }, { merge: true });
-        setAppConfig(prev => ({ ...prev, telecomReportResetAt: '' }));
-        alert("সম্পূর্ণ পূর্বের ইতিহাস রিস্টোর করা হয়েছে!");
-      } catch (err: any) {
-        console.error("Restore report error:", err);
-      }
-    }
-  };
-
-  // Real-time app config observer & load default data
+  // Real-time Firestore Listeners (bounded with limit() for efficiency)
   useEffect(() => {
     const configRef = doc(db, 'system_settings', 'app_config');
-    const unsubConfig = onSnapshot(configRef, (snap) => {
-      if (snap.exists()) {
+    const unsubConfig = onSnapshot(
+      configRef,
+      (snap) => {
+        if (!snap.exists()) return;
         const data = snap.data() as AppConfig;
         setAppConfig(data);
-        
-        // Initialize slab values from latest app config
-        if (data.telecomDefaultSlabs) {
-          setCfgSlab1Amt(data.telecomDefaultSlabs[0]?.amount ?? 20);
-          setCfgSlab1Cb(data.telecomDefaultSlabs[0]?.cashback ?? 0);
-          setCfgSlab2Amt(data.telecomDefaultSlabs[1]?.amount ?? 50);
-          setCfgSlab2Cb(data.telecomDefaultSlabs[1]?.cashback ?? 5);
-          setCfgSlab3Amt(data.telecomDefaultSlabs[2]?.amount ?? 100);
-          setCfgSlab3Cb(data.telecomDefaultSlabs[2]?.cashback ?? 0);
-          setCfgSlab4Amt(data.telecomDefaultSlabs[3]?.amount ?? 500);
-          setCfgSlab4Cb(data.telecomDefaultSlabs[3]?.cashback ?? 0);
-        }
-        
-        if (data.telecomOperatorCashbacks) {
-          setCfgOperatorCashbacks(data.telecomOperatorCashbacks);
-        }
-
+        setTelecomEnabled(data.telecomEnabled !== false);
         if (data.telecomTicker !== undefined) setTickerText(data.telecomTicker);
-        if (data.telecomBanners !== undefined) setBannersList(data.telecomBanners);
-        if (data.telecomCategories !== undefined) setCategoriesList(data.telecomCategories);
+        if (data.telecomRules !== undefined) setTelecomRules(data.telecomRules);
+        if (data.telecomMinRecharge !== undefined) setMinRecharge(data.telecomMinRecharge);
+        if (data.telecomMaxRecharge !== undefined) setMaxRecharge(data.telecomMaxRecharge);
         if (data.mobileRechargePercent !== undefined) setMobRechargePct(data.mobileRechargePercent);
         if (data.alaapRechargePercent !== undefined) setAlaapRechargePct(data.alaapRechargePercent);
         if (data.brilliantRechargePercent !== undefined) setBrilliantRechargePct(data.brilliantRechargePercent);
-      }
-    });
+        if (data.telecomServicesConfig) {
+          setServicesConfig({ ...DEFAULT_SERVICES_CONFIG, ...data.telecomServicesConfig });
+        }
+        if (data.telecomCategories?.length) {
+          setCategoriesList(data.telecomCategories);
+        }
+        if (data.telecomHelplinePhone !== undefined) setHelplinePhone(data.telecomHelplinePhone);
+        if (data.telecomHelplineFacebook !== undefined) setHelplineFacebook(data.telecomHelplineFacebook);
+        if (data.telecomHelplineNotice !== undefined) setHelplineNotice(data.telecomHelplineNotice);
+        if (data.moneyExchangeRatesConfig) {
+          setExchangeEnabled(data.moneyExchangeRatesConfig.enabled !== false);
+          if (data.moneyExchangeRatesConfig.noticeText !== undefined) {
+            setExchangeNotice(data.moneyExchangeRatesConfig.noticeText);
+          }
+          if (data.moneyExchangeRatesConfig.flatFee !== undefined) {
+            setExchangeFlatFee(data.moneyExchangeRatesConfig.flatFee);
+          }
+          if (data.moneyExchangeRatesConfig.rates?.length) {
+            setExchangeRatesList(data.moneyExchangeRatesConfig.rates);
+          }
+        }
+        if (data.telecomDefaultSlabs?.length) {
+          setSlabs(data.telecomDefaultSlabs);
+        }
+        if (data.telecomOperatorCashbacks) {
+          setOperatorCashbacks(data.telecomOperatorCashbacks);
+        }
+      },
+      (err) => console.error('Telecom config listener error:', err)
+    );
 
-    const unsubTx = onSnapshot(collection(db, 'transactions'), (snap) => {
-      const txList: Transaction[] = [];
-      snap.forEach((d) => {
-        txList.push({ id: d.id, docId: d.id, ...d.data() } as Transaction);
-      });
-      setLocalTransactions(txList);
-    });
+    const unsubOffers = onSnapshot(
+      query(collection(db, 'offers'), limit(300)),
+      (snap) => {
+        const list: Offer[] = [];
+        snap.forEach((d) => {
+          const data = d.data();
+          list.push({ ...data, id: data.id || d.id, docId: d.id } as Offer);
+        });
+        list.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+        setOffers(list);
+      },
+      (err) => console.error('Telecom offers listener error:', err)
+    );
 
-    fetchData();
+    const unsubNotices = onSnapshot(
+      query(collection(db, 'notices'), limit(100)),
+      (snap) => {
+        const list: any[] = [];
+        snap.forEach((d) => {
+          const data = d.data();
+          if (data.section === 'telecom') {
+            list.push({ ...data, docId: d.id, id: data.id || d.id });
+          }
+        });
+        list.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+        setLocalNotices(list);
+      },
+      (err) => console.error('Telecom notices listener error:', err)
+    );
+
+    const unsubTx = onSnapshot(
+      query(collection(db, 'transactions'), limit(400)),
+      (snap) => {
+        const txList: Transaction[] = [];
+        snap.forEach((d) => {
+          txList.push({ id: d.id, docId: d.id, ...d.data() } as Transaction);
+        });
+        txList.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+        setLocalTransactions(txList);
+      },
+      (err) => console.error('Telecom tx listener error:', err)
+    );
+
+    if (!propUsers) {
+      getDocs(query(collection(db, 'users'), limit(300)))
+        .then((snap) => {
+          const list: User[] = [];
+          snap.forEach((d) => list.push({ uid: d.id, ...d.data() } as User));
+          list.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+          setLocalUsers(list);
+        })
+        .catch((err) => console.error('Telecom users load error:', err));
+    }
 
     return () => {
       unsubConfig();
+      unsubOffers();
+      unsubNotices();
       unsubTx();
     };
-  }, []);
+  }, [propUsers]);
 
-  const fetchData = async () => {
-    setLoading(true);
-    try {
-      // Fetch users locally if not passed from prop
-      if (!propUsers) {
-        const usersSnap = await getDocs(collection(db, 'users'));
-        const usersList: User[] = [];
-        usersSnap.forEach((d) => {
-          usersList.push({ uid: d.id, ...d.data() } as User);
-        });
-        usersList.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
-        setLocalUsers(usersList);
+  // Derived Collections
+  const activeUsers = propUsers && propUsers.length > 0 ? propUsers : localUsers;
+  const activeTransactions = useMemo(() => {
+    if (propTransactions && propTransactions.length > localTransactions.length) {
+      return propTransactions;
+    }
+    return localTransactions.length > 0 ? localTransactions : propTransactions || [];
+  }, [propTransactions, localTransactions]);
+
+  const operatorList = useMemo(() => {
+    const source = categoriesList.length > 0 ? categoriesList : DEFAULT_OPERATORS;
+    return [
+      { id: 'all', label: 'সব অপারেটর' },
+      ...source.map((c) => ({ id: c.id, label: c.label }))
+    ];
+  }, [categoriesList]);
+
+  const categoryTabList = [
+    { id: 'all', name: 'সকল অফার' },
+    { id: 'internet', name: 'ডাটা প্যাক' },
+    { id: 'minute', name: 'মিনিট প্যাক' },
+    { id: 'bundle', name: 'বান্ডেল অফার' }
+  ] as const;
+
+  const filteredOffers = useMemo(() => {
+    const q = searchQuery.toLowerCase().trim();
+    return offers.filter((off) => {
+      const isActive = off.isActive !== false;
+      if (statusFilter === 'active' && !isActive) return false;
+      if (statusFilter === 'inactive' && isActive) return false;
+      const matchesOp = selectedOperator === 'all' || (off.operator || '').toLowerCase() === selectedOperator.toLowerCase();
+      const matchesCat = selectedCategory === 'all' || off.category === selectedCategory;
+      if (!matchesOp || !matchesCat) return false;
+      if (!q) return true;
+      return (
+        (off.title || '').toLowerCase().includes(q) ||
+        (off.operator || '').toLowerCase().includes(q) ||
+        (off.validity || '').toLowerCase().includes(q)
+      );
+    });
+  }, [offers, selectedOperator, selectedCategory, searchQuery, statusFilter]);
+
+  const activeOffersCount = useMemo(() => offers.filter((o) => o.isActive !== false).length, [offers]);
+  const inactiveOffersCount = offers.length - activeOffersCount;
+
+  // Pending & Report Analytics
+  const isDriveOfferTx = (t: Transaction) => {
+    const desc = (t.description || '').toLowerCase();
+    return (
+      desc.includes('প্যাক') ||
+      desc.includes('gb') ||
+      desc.includes('মিনিট') ||
+      desc.includes('অফার') ||
+      desc.includes('ড্রাইভ') ||
+      desc.includes('প্যাকেজ') ||
+      desc.includes('ইন্টারনেট') ||
+      desc.includes('mb') ||
+      desc.includes('min')
+    );
+  };
+
+  const allTelecomPending = useMemo(
+    () =>
+      activeTransactions.filter(
+        (t) =>
+          t.status === 'pending' &&
+          (t.type === 'telecom_recharge' ||
+            (t.type as string) === 'bill_pay' ||
+            (t.type === 'deposit' &&
+              ((t.description || '').includes('টেলিকম') || (t.typeLabel || '').includes('টেলিকম'))))
+      ),
+    [activeTransactions]
+  );
+
+  const pendingFlexiRequests = useMemo(
+    () => allTelecomPending.filter((t) => t.type === 'telecom_recharge' && !isDriveOfferTx(t)),
+    [allTelecomPending]
+  );
+  const pendingDriveRequests = useMemo(
+    () => allTelecomPending.filter((t) => t.type === 'telecom_recharge' && isDriveOfferTx(t)),
+    [allTelecomPending]
+  );
+  const pendingAddMoneyRequests = useMemo(
+    () =>
+      allTelecomPending.filter(
+        (t) => t.type === 'deposit' || (t.typeLabel || '').includes('টেলিকম') || (t.description || '').includes('টেলিকম')
+      ),
+    [allTelecomPending]
+  );
+  const pendingBillRequests = useMemo(
+    () => allTelecomPending.filter((t) => (t.type as string) === 'bill_pay' || t.type === 'utility'),
+    [allTelecomPending]
+  );
+
+  const pendingRequests =
+    pendingSubTab === 'flexiload'
+      ? pendingFlexiRequests
+      : pendingSubTab === 'drive'
+      ? pendingDriveRequests
+      : pendingSubTab === 'add_money'
+      ? pendingAddMoneyRequests
+      : pendingSubTab === 'bill'
+      ? pendingBillRequests
+      : allTelecomPending;
+
+  const resetTimeStr =
+    customResetAt ||
+    appConfig?.telecomReportResetAt ||
+    (typeof window !== 'undefined' ? localStorage.getItem('telecom_report_reset_at') || '' : '');
+
+  const telecomReportTxs = useMemo(() => {
+    const raw = activeTransactions.filter(
+      (t) =>
+        t.type === 'telecom_recharge' ||
+        (t.type as string) === 'bill_pay' ||
+        (t.description || '').includes('রিচার্জ') ||
+        (t.description || '').includes('ড্রাইভ') ||
+        (t.description || '').includes('অফার')
+    );
+    return raw.filter((t) => {
+      if (!t.createdAt) return false;
+      const txTime = new Date(t.createdAt).getTime();
+      if (reportFilterMode === 'today') {
+        const todayStart = new Date();
+        todayStart.setHours(0, 0, 0, 0);
+        return txTime >= todayStart.getTime();
+      }
+      if (reportFilterMode === 'since_reset') {
+        if (resetTimeStr) {
+          const rt = new Date(resetTimeStr).getTime();
+          if (!isNaN(rt) && rt > 0) return txTime >= rt;
+        }
+        return false;
+      }
+      return true;
+    });
+  }, [activeTransactions, reportFilterMode, resetTimeStr]);
+
+  const reportSummary = useMemo(() => {
+    let successFlexiCount = 0;
+    let successFlexiAmt = 0;
+    let rejectedFlexiCount = 0;
+    let rejectedFlexiAmt = 0;
+    let successDriveCount = 0;
+    let successDriveAmt = 0;
+    let rejectedDriveCount = 0;
+    let rejectedDriveAmt = 0;
+    const byDate: Record<string, any> = {};
+
+    telecomReportTxs.forEach((t) => {
+      const amt = Number(t.amount) || 0;
+      const isSucc = t.status === 'success' || t.status === 'approved';
+      const isRej = t.status === 'rejected' || t.status === 'cancelled' || t.status === 'failed';
+      const drive = isDriveOfferTx(t);
+
+      if (t.type === 'telecom_recharge') {
+        if (isSucc) {
+          if (drive) {
+            successDriveCount++;
+            successDriveAmt += amt;
+          } else {
+            successFlexiCount++;
+            successFlexiAmt += amt;
+          }
+        } else if (isRej) {
+          if (drive) {
+            rejectedDriveCount++;
+            rejectedDriveAmt += amt;
+          } else {
+            rejectedFlexiCount++;
+            rejectedFlexiAmt += amt;
+          }
+        }
       }
 
-      // Fetch offers
-      await fetchOffers();
-
-      // Fetch notices for telecom
-      const noticesSnap = await getDocs(collection(db, 'notices'));
-      const noticesList: any[] = [];
-      noticesSnap.forEach((d) => {
-        noticesList.push({ id: d.id, ...d.data() });
-      });
-      const filteredNotices = noticesList.filter(n => n.section === 'telecom');
-      filteredNotices.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
-      setLocalNotices(filteredNotices);
-
-    } catch (e) {
-      console.error("Error loading telecom admin data:", e);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const fetchOffers = async () => {
-    try {
-      const snap = await getDocs(collection(db, 'offers'));
-      const list: Offer[] = [];
-      snap.forEach((d) => {
-        const data = d.data();
-        list.push({ ...data, id: data.id || d.id, docId: d.id } as Offer);
-      });
-      list.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
-      setOffers(list);
-    } catch (err) {
-      console.error("Error fetching offers:", err);
-    }
-  };
-
-  // Telecom notice creation
-  const handleSendNotice = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newNoticeTitle.trim() || !newNoticeBody.trim()) return;
-
-    setIsSendingNotice(true);
-    try {
-      const noticeId = `not-tel-${Date.now()}`;
-      const noticeObj = {
-        id: noticeId,
-        title: newNoticeTitle,
-        body: newNoticeBody,
-        section: 'telecom',
-        createdAt: new Date().toISOString()
-      };
-
-      await addDoc(collection(db, 'notices'), noticeObj);
-      alert('টেলিকম নোটিশটি সফলভাবে পাঠানো হয়েছে!');
-      setNewNoticeTitle('');
-      setNewNoticeBody('');
-
-      setLocalNotices(prev => [noticeObj, ...prev]);
-    } catch (err: any) {
-      console.error("Error sending telecom notice:", err);
-      alert('নোটিশ পাঠাতে ব্যর্থ হয়েছে: ' + err.message);
-    } finally {
-      setIsSendingNotice(false);
-    }
-  };
-
-  const handleDeleteNotice = async (docId: string, id: string) => {
-    if (!window.confirm('আপনি কি এই নোটিশটি ডিলিট করতে চান?')) return;
-    try {
-      await deleteDoc(doc(db, 'notices', docId));
-      setLocalNotices(prev => prev.filter(n => n.id !== id));
-      alert('নোটিশটি সফলভাবে মুছে ফেলা হয়েছে!');
-    } catch (err) {
-      console.error("Error deleting notice:", err);
-    }
-  };
-
-  // Save scrolling ticker (announcement) text
-  const handleSaveTicker = async () => {
-    try {
-      const configRef = doc(db, 'system_settings', 'app_config');
-      await setDoc(configRef, { telecomTicker: tickerText }, { merge: true });
-      alert("স্ক্রলিং ঘোষণা ও নোটিশ সফলভাবে আপডেট করা হয়েছে!");
-    } catch (err: any) {
-      alert("ত্রুটি: " + err.message);
-    }
-  };
-
-  // Save commission rates
-  const handleSaveRates = async () => {
-    try {
-      const configRef = doc(db, 'system_settings', 'app_config');
-      await setDoc(configRef, { 
-        mobileRechargePercent: Number(mobRechargePct),
-        alaapRechargePercent: Number(alaapRechargePct),
-        brilliantRechargePercent: Number(brilliantRechargePct)
-      }, { merge: true });
-      alert("রিচার্জ কমিশন ও রেট সেটিংস সফলভাবে আপডেট করা হয়েছে!");
-    } catch (err: any) {
-      alert("ত্রুটি: " + err.message);
-    }
-  };
-
-  // Add a Telecom Banner slide
-  const handleAddBanner = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newBannerTitle.trim() || !newBannerDesc.trim()) {
-      alert("দয়া করে টাইটেল এবং বিবরণ পূরণ করুন!");
-      return;
-    }
-
-    try {
-      const newBannerObj = {
-        id: Date.now(),
-        tag: newBannerTag.trim() || "টেলিকম অফার",
-        title: newBannerTitle.trim(),
-        description: newBannerDesc.trim(),
-        bgGradient: newBannerGradient.trim() || "from-slate-950 via-cyan-950 to-emerald-950",
-        image: newBannerImage.trim() || "https://images.unsplash.com/photo-1511707171634-5f897ff02aa9?auto=format&fit=crop&q=80&w=650"
-      };
-
-      const updatedBanners = [...bannersList, newBannerObj];
-      const configRef = doc(db, 'system_settings', 'app_config');
-      await setDoc(configRef, { telecomBanners: updatedBanners }, { merge: true });
-
-      setBannersList(updatedBanners);
-      setNewBannerTag('');
-      setNewBannerTitle('');
-      setNewBannerDesc('');
-      setNewBannerImage('');
-      setNewBannerGradient('from-slate-950 via-cyan-950 to-emerald-950');
-      alert("নতুন ব্যানার সফলভাবে সংযুক্ত করা হয়েছে!");
-    } catch (err: any) {
-      alert("ত্রুটি: " + err.message);
-    }
-  };
-
-  // Delete a Telecom Banner slide
-  const handleDeleteBanner = async (bannerId: number) => {
-    if (!window.confirm("আপনি কি এই ব্যানারটি মুছে ফেলতে চান?")) return;
-    try {
-      const updatedBanners = bannersList.filter(b => b.id !== bannerId);
-      const configRef = doc(db, 'system_settings', 'app_config');
-      await setDoc(configRef, { telecomBanners: updatedBanners }, { merge: true });
-      setBannersList(updatedBanners);
-      alert("ব্যানারটি সফলভাবে মুছে ফেলা হয়েছে!");
-    } catch (err: any) {
-      alert("ত্রুটি: " + err.message);
-    }
-  };
-
-  // Add Operator Category
-  const handleAddCategory = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newCategoryId.trim() || !newCategoryLabel.trim()) {
-      alert("দয়া করে অপারেটর আইডি এবং নাম পূরণ করুন!");
-      return;
-    }
-
-    try {
-      const newCatObj = {
-        id: newCategoryId.trim(),
-        label: newCategoryLabel.trim()
-      };
-
-      if (categoriesList.some(c => c.id.toLowerCase() === newCatObj.id.toLowerCase())) {
-        alert("এই আইডি দিয়ে অপারেটর অলরেডি রয়েছে!");
-        return;
-      }
-
-      const updatedCats = [...categoriesList, newCatObj];
-      const configRef = doc(db, 'system_settings', 'app_config');
-      await setDoc(configRef, { telecomCategories: updatedCats }, { merge: true });
-
-      setCategoriesList(updatedCats);
-      setNewCategoryId('');
-      setNewCategoryLabel('');
-      alert("নতুন অপারেটর সফলভাবে যুক্ত করা হয়েছে!");
-    } catch (err: any) {
-      alert("ত্রুটি: " + err.message);
-    }
-  };
-
-  // Delete Operator Category
-  const handleDeleteCategory = async (catId: string) => {
-    if (!window.confirm(`আপনি কি "${catId}" অপারেটরটি মুছে ফেলতে চান?`)) return;
-    try {
-      const updatedCats = categoriesList.filter(c => c.id !== catId);
-      const configRef = doc(db, 'system_settings', 'app_config');
-      await setDoc(configRef, { telecomCategories: updatedCats }, { merge: true });
-      setCategoriesList(updatedCats);
-      alert("অপারেটরটি সফলভাবে মুছে ফেলা হয়েছে!");
-    } catch (err: any) {
-      alert("ত্রুটি: " + err.message);
-    }
-  };
-
-  // Cashback Rules
-  const handleStartEditCashbackRule = (rule: any) => {
-    const ruleId = rule.id || `cb_${rule.amount}_${rule.operator || 'all'}`;
-    setEditingCbRuleId(ruleId);
-    setCbAmountRule(String(rule.amount || ''));
-    setCbCashbackRule(String(rule.cashback || ''));
-    const op = rule.operator || 'all';
-    const knownOps = ['all', 'Grameenphone', 'Robi', 'Airtel', 'Banglalink', 'Teletalk', 'Skitto', 'Alaap', 'Brilliant'];
-    if (knownOps.includes(op)) {
-      setCbOperatorRule(op);
-      setCbCustomOperator('');
-    } else {
-      setCbOperatorRule('custom');
-      setCbCustomOperator(op);
-    }
-  };
-
-  const handleCancelEditCashbackRule = () => {
-    setEditingCbRuleId(null);
-    setCbAmountRule('');
-    setCbCashbackRule('');
-    setCbOperatorRule('all');
-    setCbCustomOperator('');
-  };
-
-  const handleAddCashbackRule = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!cbAmountRule || cbCashbackRule === '') {
-      alert('দয়া করে রিচার্জের পরিমাণ এবং ক্যাশব্যাকের পরিমাণ সঠিকভাবে লিখুন!');
-      return;
-    }
-
-    const amount = Number(cbAmountRule);
-    const cashback = Number(cbCashbackRule);
-
-    if (isNaN(amount) || amount <= 0 || isNaN(cashback) || cashback < 0) {
-      alert('দয়া করে সঠিক ধনাত্মক সংখ্যা লিখুন!');
-      return;
-    }
-
-    let finalOperator = cbOperatorRule;
-    if (cbOperatorRule === 'custom') {
-      finalOperator = cbCustomOperator.trim() || 'সকল অপারেটর';
-    }
-
-    setCbSaving(true);
-    try {
-      const currentRules = appConfig?.rechargeCashbackRules || [];
-      let updatedRules: any[] = [];
-
-      if (editingCbRuleId) {
-        let matched = false;
-        updatedRules = currentRules.map((r, idx) => {
-          const ruleId = r.id || `cb_${r.amount}_${r.operator || 'all'}`;
-          if (ruleId === editingCbRuleId) {
-            matched = true;
-            return {
-              ...r,
-              id: ruleId,
-              amount,
-              cashback,
-              operator: finalOperator
+      if (t.createdAt) {
+        const d = new Date(t.createdAt);
+        if (!isNaN(d.getTime())) {
+          const dateStr = d.toISOString().split('T')[0];
+          if (!byDate[dateStr]) {
+            byDate[dateStr] = {
+              dateStr,
+              formattedDate: d.toLocaleDateString('bn-BD', { day: 'numeric', month: 'long', year: 'numeric' }),
+              flexiCount: 0,
+              flexiAmount: 0,
+              driveCount: 0,
+              driveAmount: 0,
+              rejectedCount: 0,
+              rejectedAmount: 0,
+              totalSalesAmount: 0
             };
           }
-          return r;
+          if (isSucc) {
+            if (drive) {
+              byDate[dateStr].driveCount++;
+              byDate[dateStr].driveAmount += amt;
+            } else {
+              byDate[dateStr].flexiCount++;
+              byDate[dateStr].flexiAmount += amt;
+            }
+            byDate[dateStr].totalSalesAmount += amt;
+          } else if (isRej) {
+            byDate[dateStr].rejectedCount++;
+            byDate[dateStr].rejectedAmount += amt;
+          }
+        }
+      }
+    });
+
+    return {
+      successFlexiCount,
+      successFlexiAmt,
+      rejectedFlexiCount,
+      rejectedFlexiAmt,
+      successDriveCount,
+      successDriveAmt,
+      rejectedDriveCount,
+      rejectedDriveAmt,
+      byDateList: Object.values(byDate).sort((a: any, b: any) => b.dateStr.localeCompare(a.dateStr))
+    };
+  }, [telecomReportTxs]);
+
+  const telecomLogs = useMemo(
+    () =>
+      activeTransactions.filter((t) => {
+        const isTel =
+          t.type === 'telecom_recharge' ||
+          (t.type as string) === 'bill_pay' ||
+          (t.description || '').includes('রিচার্জ') ||
+          (t.typeLabel || '').includes('রিচার্জ');
+        if (!isTel) return false;
+        if (filterTxStatus !== 'all') {
+          if (filterTxStatus === 'success' && t.status !== 'success' && t.status !== 'approved') return false;
+          if (filterTxStatus === 'failed' && t.status !== 'failed' && t.status !== 'rejected' && t.status !== 'cancelled') return false;
+          if (filterTxStatus === 'pending' && t.status !== 'pending') return false;
+        }
+        if (searchTxQuery.trim()) {
+          const q = searchTxQuery.toLowerCase();
+          return (
+            (t.userName || '').toLowerCase().includes(q) ||
+            (t.memberId || '').toLowerCase().includes(q) ||
+            (t.description || '').toLowerCase().includes(q) ||
+            (t.id || '').toLowerCase().includes(q) ||
+            String(t.amount || '').includes(q)
+          );
+        }
+        return true;
+      }),
+    [activeTransactions, filterTxStatus, searchTxQuery]
+  );
+
+  // Helpers
+  const getServiceCfg = (key: string) => {
+    const def = DEFAULT_SERVICES_CONFIG[key] || { title: key, icon: '⚡', subtitle: '', isActive: true };
+    const custom = servicesConfig?.[key];
+    return {
+      title: custom?.title || def.title,
+      icon: custom?.icon || def.icon,
+      subtitle: custom?.subtitle ?? def.subtitle,
+      isActive: custom?.isActive !== false
+    };
+  };
+
+  const renderTileIcon = (iconStr: string, sizeClass = 'w-5 h-5') => {
+    if (iconStr.startsWith('http://') || iconStr.startsWith('https://') || iconStr.startsWith('data:')) {
+      return <img src={iconStr} alt="" className={`${sizeClass} object-contain rounded-md`} />;
+    }
+    return <span className="text-base leading-none">{iconStr}</span>;
+  };
+
+  const renderQuickIcon = (iconStr: string, bgClass: string) => {
+    if (iconStr.startsWith('http://') || iconStr.startsWith('https://') || iconStr.startsWith('data:')) {
+      return (
+        <div className={`w-8 h-8 rounded-full ${bgClass} flex items-center justify-center overflow-hidden p-1`}>
+          <img src={iconStr} alt="" className="w-full h-full object-contain" />
+        </div>
+      );
+    }
+    return <div className={`w-8 h-8 rounded-full ${bgClass} flex items-center justify-center text-sm`}>{iconStr}</div>;
+  };
+
+  const handleCopy = (text: string, key: string) => {
+    if (!text) return;
+    navigator.clipboard.writeText(text).catch(() => {});
+    setCopiedKey(key);
+    setTimeout(() => setCopiedKey(null), 2000);
+  };
+
+  const extractTargetPhone = (tx: any): string => {
+    for (const field of [tx.phone, tx.receiverPhone, tx.phoneNumber, tx.mobileNumber, tx.accountNumber]) {
+      if (field && String(field).trim() !== '') return String(field).trim();
+    }
+    const match = (tx.description || '').match(/(?:01[3-9]\d{8})/);
+    return match ? match[0] : '';
+  };
+
+  const getSuggestedCashback = (amount: number, operator: string) => {
+    const rules = appConfig?.rechargeCashbackRules || [];
+    const matched = rules.find(
+      (r) => Number(r.amount) === amount && (!r.operator || r.operator === 'all' || r.operator.toLowerCase() === operator.toLowerCase())
+    );
+    if (matched) return Number(matched.cashback) || 0;
+    const matchedSlab = slabs.find((s) => Number(s.amount) === amount);
+    return matchedSlab ? Number(matchedSlab.cashback) || 0 : 0;
+  };
+
+  // --- REAL-TIME FIRESTORE ADMIN ACTIONS ---
+
+  const handleToggleMasterTelecom = async () => {
+    const nextVal = !telecomEnabled;
+    setTelecomEnabled(nextVal);
+    try {
+      await setDoc(doc(db, 'system_settings', 'app_config'), { telecomEnabled: nextVal }, { merge: true });
+      showToast(nextVal ? 'BNB টেলিকম সার্ভিস চালু করা হয়েছে!' : 'BNB টেলিকম সার্ভিস সাময়িকভাবে বন্ধ করা হয়েছে!', nextVal ? 'success' : 'info');
+    } catch (err: any) {
+      setTelecomEnabled(!nextVal);
+      showToast('আপডেট করতে ব্যর্থ: ' + (err?.message || ''), 'error');
+    }
+  };
+
+  // Offer CRUD & Quick Controls
+  const openAddOfferModal = () => {
+    setEditingOffer(null);
+    setOfferTitle('');
+    setOfferOperator(selectedOperator !== 'all' ? selectedOperator : categoriesList[0]?.id || 'Grameenphone');
+    setOfferCategory(selectedCategory !== 'all' ? selectedCategory : 'internet');
+    setOfferValidity('30 দিন');
+    setOfferPrice('');
+    setOfferRegularPrice('');
+    setOfferIsHot(true);
+    setOfferIsActive(true);
+    setOfferNote('');
+    setActiveModal('offer_form');
+  };
+
+  const openEditOfferModal = (off: Offer) => {
+    setEditingOffer(off);
+    setOfferTitle(off.title || '');
+    setOfferOperator(off.operator || 'Grameenphone');
+    setOfferCategory(off.category || 'internet');
+    setOfferValidity(off.validity || '30 দিন');
+    setOfferPrice(String(off.price ?? ''));
+    const regPrice =
+      off.regularPrice !== undefined && Number(off.regularPrice) > 0
+        ? Number(off.regularPrice)
+        : off.commission
+        ? Number(off.price) + Number(off.commission)
+        : '';
+    setOfferRegularPrice(regPrice === '' ? '' : String(regPrice));
+    setOfferIsHot(Boolean(off.isHot));
+    setOfferIsActive(off.isActive !== false);
+    setOfferNote(off.note || '');
+    setActiveModal('offer_form');
+  };
+
+  const handleSaveOffer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const priceNum = Number(offerPrice);
+    if (!offerTitle.trim() || !priceNum || priceNum <= 0) {
+      showToast('সঠিক অফারের নাম ও দাম লিখুন।', 'error');
+      return;
+    }
+    const regNum = Number(offerRegularPrice) || 0;
+    const commNum = regNum > priceNum ? regNum - priceNum : 0;
+
+    setSaving(true);
+    try {
+      const nowIso = new Date().toISOString();
+      if (editingOffer) {
+        const docKey = editingOffer.docId || editingOffer.id;
+        await updateDoc(doc(db, 'offers', docKey), {
+          title: offerTitle.trim(),
+          operator: offerOperator,
+          category: offerCategory,
+          validity: offerValidity.trim() || '30 দিন',
+          price: priceNum,
+          regularPrice: regNum,
+          commission: commNum,
+          isHot: offerIsHot,
+          isActive: offerIsActive,
+          note: offerNote.trim(),
+          updatedAt: nowIso
         });
-        if (!matched) {
-          updatedRules.push({
-            id: editingCbRuleId,
-            amount,
-            cashback,
-            operator: finalOperator
-          });
+        showToast('অফারটি সফলভাবে আপডেট হয়েছে!');
+      } else {
+        const offerId = `off-${Date.now()}`;
+        await setDoc(doc(db, 'offers', offerId), {
+          id: offerId,
+          title: offerTitle.trim(),
+          operator: offerOperator,
+          category: offerCategory,
+          validity: offerValidity.trim() || '30 দিন',
+          price: priceNum,
+          regularPrice: regNum,
+          commission: commNum,
+          isHot: offerIsHot,
+          isActive: offerIsActive,
+          note: offerNote.trim(),
+          createdAt: nowIso,
+          updatedAt: nowIso
+        });
+        showToast('নতুন অফারটি লাইভ যুক্ত করা হয়েছে!');
+      }
+      setActiveModal(null);
+    } catch (err: any) {
+      showToast('অফার সেভ করতে ব্যর্থ: ' + (err?.message || ''), 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleToggleOfferActive = async (off: Offer) => {
+    const nextActive = off.isActive === false;
+    const docKey = off.docId || off.id;
+    try {
+      await updateDoc(doc(db, 'offers', docKey), {
+        isActive: nextActive,
+        updatedAt: new Date().toISOString()
+      });
+      showToast(nextActive ? `"${off.title}" চালু করা হয়েছে` : `"${off.title}" বন্ধ করা হয়েছে`, nextActive ? 'success' : 'info');
+    } catch (err: any) {
+      showToast('স্ট্যাটাস পরিবর্তন ব্যর্থ: ' + (err?.message || ''), 'error');
+    }
+  };
+
+  const handleToggleOfferHot = async (off: Offer) => {
+    const docKey = off.docId || off.id;
+    try {
+      await updateDoc(doc(db, 'offers', docKey), {
+        isHot: !off.isHot,
+        updatedAt: new Date().toISOString()
+      });
+      showToast(!off.isHot ? 'হট ব্যাজ যুক্ত হয়েছে 🔥' : 'হট ব্যাজ সরানো হয়েছে', 'info');
+    } catch (err: any) {
+      showToast('আপডেট ব্যর্থ: ' + (err?.message || ''), 'error');
+    }
+  };
+
+  const handleQuickPriceStep = async (off: Offer, delta: number) => {
+    const nextPrice = Math.max(1, Math.round(Number(off.price || 0) + delta));
+    const docKey = off.docId || off.id;
+    const regPrice = Number(off.regularPrice || 0);
+    const nextComm = regPrice > nextPrice ? regPrice - nextPrice : 0;
+    try {
+      await updateDoc(doc(db, 'offers', docKey), {
+        price: nextPrice,
+        commission: nextComm,
+        updatedAt: new Date().toISOString()
+      });
+      showToast(`দাম ৳${nextPrice} আপডেট হয়েছে`);
+    } catch (err: any) {
+      showToast('দাম আপডেট ব্যর্থ: ' + (err?.message || ''), 'error');
+    }
+  };
+
+  const handleDeleteOffer = (off: Offer) => {
+    setConfirmState({
+      title: 'অফার ডিলিট করবেন?',
+      message: `"${off.title}" (${off.operator}) স্থায়ীভাবে মুছে ফেলা হবে। ইউজার অ্যাপ থেকেও এটি সাথে সাথে সরে যাবে।`,
+      confirmLabel: 'ডিলিট করুন',
+      danger: true,
+      onConfirm: async () => {
+        try {
+          await deleteDoc(doc(db, 'offers', off.docId || off.id));
+          showToast('অফারটি মুছে ফেলা হয়েছে!');
+        } catch (err: any) {
+          showToast('ডিলিট করতে ব্যর্থ: ' + (err?.message || ''), 'error');
+        }
+      }
+    });
+  };
+
+  const handleBulkPriceApply = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const val = Number(bulkValue);
+    if (!val || val <= 0) {
+      showToast('সঠিক সংখ্যা লিখুন।', 'error');
+      return;
+    }
+    const targets = bulkScope === 'filtered' ? filteredOffers : offers;
+    if (targets.length === 0) {
+      showToast('কোনো অফার পাওয়া যায়নি।', 'error');
+      return;
+    }
+    setSaving(true);
+    try {
+      const batch = writeBatch(db);
+      const nowIso = new Date().toISOString();
+      targets.forEach((off) => {
+        const curPrice = Number(off.price || 0);
+        const diff = bulkType === 'percent' ? Math.round((curPrice * val) / 100) : val;
+        const nextPrice = Math.max(1, bulkMode === 'increase' ? curPrice + diff : curPrice - diff);
+        const regPrice = Number(off.regularPrice || 0);
+        const nextComm = regPrice > nextPrice ? regPrice - nextPrice : 0;
+        batch.update(doc(db, 'offers', off.docId || off.id), {
+          price: nextPrice,
+          commission: nextComm,
+          updatedAt: nowIso
+        });
+      });
+      await batch.commit();
+      showToast(`${targets.length}টি অফারের দাম সফলভাবে আপডেট হয়েছে!`);
+      setBulkValue('');
+      setActiveModal(null);
+    } catch (err: any) {
+      showToast('বাল্ক আপডেট ব্যর্থ: ' + (err?.message || ''), 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // Settings & Rules Save Handlers
+  const handleSaveRatesAndRules = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    setSaving(true);
+    try {
+      await setDoc(
+        doc(db, 'system_settings', 'app_config'),
+        {
+          telecomEnabled,
+          mobileRechargePercent: Number(mobRechargePct) || 0,
+          alaapRechargePercent: Number(alaapRechargePct) || 0,
+          brilliantRechargePercent: Number(brilliantRechargePct) || 0,
+          telecomMinRecharge: Math.max(1, Number(minRecharge) || 10),
+          telecomMaxRecharge: Math.max(10, Number(maxRecharge) || 5000),
+          telecomRules: telecomRules.trim()
+        },
+        { merge: true }
+      );
+      showToast('কমিশন হার, লিমিট ও নিয়মাবলী রিয়েল-টাইমে সেভ হয়েছে!');
+    } catch (err: any) {
+      showToast('সেভ করতে ব্যর্থ: ' + (err?.message || ''), 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSaveServicesConfig = async () => {
+    setSaving(true);
+    try {
+      await setDoc(
+        doc(db, 'system_settings', 'app_config'),
+        {
+          telecomServicesConfig: servicesConfig
+        },
+        { merge: true }
+      );
+      showToast('সার্ভিস ও কুইক অ্যাকশন সেটিংস আপডেট হয়েছে!');
+    } catch (err: any) {
+      showToast('সেভ ব্যর্থ: ' + (err?.message || ''), 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSaveHelpline = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      await setDoc(
+        doc(db, 'system_settings', 'app_config'),
+        {
+          telecomHelplinePhone: helplinePhone.trim(),
+          telecomHelplineFacebook: helplineFacebook.trim(),
+          telecomHelplineNotice: helplineNotice.trim()
+        },
+        { merge: true }
+      );
+      showToast('হেল্পলাইন তথ্য সফলভাবে আপডেট হয়েছে!');
+    } catch (err: any) {
+      showToast('হেল্পলাইন সেভ ব্যর্থ: ' + (err?.message || ''), 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSaveMoneyExchange = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    setSaving(true);
+    try {
+      await setDoc(
+        doc(db, 'system_settings', 'app_config'),
+        {
+          moneyExchangeRatesConfig: {
+            enabled: exchangeEnabled,
+            noticeText: exchangeNotice.trim(),
+            flatFee: Number(exchangeFlatFee) || 0,
+            rates: exchangeRatesList
+          }
+        },
+        { merge: true }
+      );
+      showToast('মানি এক্সচেঞ্জ রেট ও সেটিংস আপডেট হয়েছে!');
+    } catch (err: any) {
+      showToast('মানি এক্সচেঞ্জ সেভ ব্যর্থ: ' + (err?.message || ''), 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSaveSlabsAndOpCashback = async () => {
+    setSaving(true);
+    try {
+      await setDoc(
+        doc(db, 'system_settings', 'app_config'),
+        {
+          telecomDefaultSlabs: slabs,
+          telecomOperatorCashbacks: operatorCashbacks
+        },
+        { merge: true }
+      );
+      showToast('রিচার্জ স্ল্যাব ও অপারেটর ক্যাশব্যাক আপডেট হয়েছে!');
+    } catch (err: any) {
+      showToast('স্ল্যাব সেভ ব্যর্থ: ' + (err?.message || ''), 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // Cashback Rules CRUD
+  const handleSaveCashbackRule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const amt = Number(cbAmountRule);
+    const cb = Number(cbCashbackRule);
+    if (!amt || amt <= 0 || isNaN(cb) || cb < 0) {
+      showToast('সঠিক রিচার্জের পরিমাণ ও ক্যাশব্যাক লিখুন।', 'error');
+      return;
+    }
+    setSaving(true);
+    try {
+      const currentRules = [...(appConfig?.rechargeCashbackRules || [])];
+      if (editingCbRuleId) {
+        const idx = currentRules.findIndex((r) => r.id === editingCbRuleId);
+        if (idx >= 0) {
+          currentRules[idx] = { id: editingCbRuleId, amount: amt, cashback: cb, operator: cbOperatorRule };
         }
       } else {
-        const newRule = {
-          id: `cb_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
-          amount,
-          cashback,
-          operator: finalOperator
-        };
-
-        const filteredRules = currentRules.filter(r => {
-          const sameAmount = Number(r.amount) === amount;
-          const sameOp = (r.operator || 'all').toLowerCase() === finalOperator.toLowerCase();
-          return !(sameAmount && sameOp);
-        });
-
-        updatedRules = [...filteredRules, newRule];
+        currentRules.push({ id: `cb-${Date.now()}`, amount: amt, cashback: cb, operator: cbOperatorRule });
       }
-
-      updatedRules.sort((a, b) => Number(a.amount) - Number(b.amount));
-
-      const configRef = doc(db, 'system_settings', 'app_config');
-      await setDoc(configRef, { rechargeCashbackRules: updatedRules }, { merge: true });
-
-      setAppConfig(prev => ({
-        ...prev,
-        rechargeCashbackRules: updatedRules
-      }));
-
+      currentRules.sort((a, b) => Number(a.amount) - Number(b.amount));
+      await setDoc(doc(db, 'system_settings', 'app_config'), { rechargeCashbackRules: currentRules }, { merge: true });
       setCbAmountRule('');
       setCbCashbackRule('');
       setCbOperatorRule('all');
-      setCbCustomOperator('');
       setEditingCbRuleId(null);
-      alert(editingCbRuleId ? "ক্যাশব্যাক অফার রুলটি সফলভাবে আপডেট করা হয়েছে!" : "ক্যাশব্যাক অফার রুলটি সফলভাবে সংরক্ষণ করা হয়েছে!");
+      showToast(editingCbRuleId ? 'ক্যাশব্যাক রুল আপডেট হয়েছে!' : 'নতুন ক্যাশব্যাক রুল যুক্ত হয়েছে!');
     } catch (err: any) {
-      console.error("Error saving cashback rule:", err);
-      alert("রুল সেভ করতে সমস্যা হয়েছেঃ " + err.message);
+      showToast('রুল সেভ ব্যর্থ: ' + (err?.message || ''), 'error');
     } finally {
-      setCbSaving(false);
+      setSaving(false);
     }
   };
 
-  const handleDeleteCashbackRule = async (targetRule: any) => {
-    const ruleAmount = typeof targetRule === 'object' ? targetRule.amount : targetRule;
-    const ruleOp = typeof targetRule === 'object' ? (targetRule.operator || 'all') : 'all';
-    const ruleId = typeof targetRule === 'object' ? targetRule.id : null;
-
-    const opLabel = ruleOp === 'Grameenphone' ? 'গ্রামীনফোন' :
-                    ruleOp === 'Robi' ? 'রবি' :
-                    ruleOp === 'Airtel' ? 'এয়ারটেল' :
-                    ruleOp === 'Banglalink' ? 'বাংলালিংক' :
-                    ruleOp === 'Teletalk' ? 'টেলিটক' :
-                    ruleOp === 'Skitto' ? 'স্কিটো' :
-                    ruleOp === 'Alaap' ? 'আলাপ' :
-                    ruleOp === 'Brilliant' ? 'ব্রিলিয়ান্ট' :
-                    ruleOp === 'all' ? 'সকল অপারেটর' : ruleOp;
-
-    if (!window.confirm(`আপনি কি ৳${ruleAmount} (${opLabel}) এর ক্যাশব্যাক রুলটি মুছে ফেলতে চান?`)) return;
-
+  const handleDeleteCashbackRule = async (ruleId?: string, idxFallback?: number) => {
+    const currentRules = [...(appConfig?.rechargeCashbackRules || [])];
+    const nextRules = currentRules.filter((r, i) => (ruleId ? r.id !== ruleId : i !== idxFallback));
     try {
-      const currentRules = appConfig?.rechargeCashbackRules || [];
-      let updatedRules: any[] = [];
-
-      if (ruleId) {
-        updatedRules = currentRules.filter(r => (r.id || `cb_${r.amount}_${r.operator || 'all'}`) !== ruleId);
-      } else {
-        updatedRules = currentRules.filter(r => {
-          const matchAmount = Number(r.amount) === Number(ruleAmount);
-          const matchOp = (r.operator || 'all').toLowerCase() === ruleOp.toLowerCase();
-          return !(matchAmount && matchOp);
-        });
-      }
-
-      const configRef = doc(db, 'system_settings', 'app_config');
-      await setDoc(configRef, { rechargeCashbackRules: updatedRules }, { merge: true });
-
-      setAppConfig(prev => ({
-        ...prev,
-        rechargeCashbackRules: updatedRules
-      }));
-
-      // Reset edit mode if deleting the currently edited rule
-      if (editingCbRuleId && (ruleId === editingCbRuleId || targetRule.id === editingCbRuleId)) {
-        handleCancelEditCashbackRule();
-      }
-
-      alert("ক্যাশব্যাক রুলটি সফলভাবে মুছে ফেলা হয়েছে!");
+      await setDoc(doc(db, 'system_settings', 'app_config'), { rechargeCashbackRules: nextRules }, { merge: true });
+      showToast('ক্যাশব্যাক রুল মুছে ফেলা হয়েছে!', 'info');
     } catch (err: any) {
-      console.error("Error deleting cashback rule:", err);
-      alert("রুল ডিলিট করতে সমস্যা হয়েছেঃ " + err.message);
+      showToast('মুছে ফেলা ব্যর্থ: ' + (err?.message || ''), 'error');
     }
   };
 
-  // Telecom Offer Edit/Post handlers
-  const handleStartEditOffer = (op: Offer) => {
-    setEditingOfferId(op.id);
-    setEditingDocId(op.docId || op.id);
-    setOfferTitle(op.title || '');
-    const regPriceStr = op.regularPrice !== undefined && op.regularPrice !== null && Number(op.regularPrice) > 0
-      ? String(op.regularPrice)
-      : (op.commission !== undefined && op.commission !== null && Number(op.commission) > 0
-          ? String(Number(op.price || 0) + Number(op.commission))
-          : '');
-    setOfferCommission(regPriceStr);
-    setOfferOperator(op.operator || 'Grameenphone');
-    setOfferCategory(op.category || 'internet');
-    setOfferValidity(op.validity || '');
-    setOfferPrice(op.price !== undefined && op.price !== null ? String(op.price) : '');
-    setOfferIsHot(!!op.isHot);
-  };
-
-  const handleCancelEditOffer = () => {
-    setEditingOfferId(null);
-    setEditingDocId(null);
-    setOfferTitle('');
-    setOfferCommission('');
-    setOfferValidity('');
-    setOfferPrice('');
-    setOfferIsHot(false);
-  };
-
-  const handlePostOffer = async (e: React.FormEvent) => {
+  // Operators CRUD
+  const handleAddOperator = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!offerTitle.trim() || !offerPrice || !offerValidity.trim()) {
-      alert('সব তথ্য সঠিকভাবে দিন!');
+    const idClean = newOperatorId.trim() || newOperatorLabel.trim();
+    const labelClean = newOperatorLabel.trim().toUpperCase();
+    if (!idClean || !labelClean) {
+      showToast('অপারেটরের নাম লিখুন।', 'error');
       return;
     }
-
+    const nextList = [...categoriesList, { id: idClean, label: labelClean }];
+    setSaving(true);
     try {
-      const regVal = offerCommission ? Number(offerCommission) : 0;
-      const priceVal = Number(offerPrice) || 0;
-      const commVal = (regVal > 0 && regVal > priceVal) ? regVal - priceVal : 0;
-
-      if (editingDocId) {
-        // Update existing offer doc
-        await updateDoc(doc(db, 'offers', editingDocId), {
-          title: offerTitle.trim(),
-          operator: offerOperator,
-          category: offerCategory,
-          validity: offerValidity.trim(),
-          price: priceVal,
-          regularPrice: regVal > 0 ? regVal : priceVal,
-          commission: commVal,
-          isHot: offerIsHot,
-          updatedAt: new Date().toISOString()
-        });
-        alert('অফার প্যাকেজটি সফলভাবে আপডেট করা হয়েছে!');
-      } else {
-        // Create new offer doc
-        const offerId = `off-${Date.now()}`;
-        await addDoc(collection(db, 'offers'), {
-          id: offerId,
-          title: offerTitle.trim(),
-          operator: offerOperator,
-          category: offerCategory,
-          validity: offerValidity.trim(),
-          price: priceVal,
-          regularPrice: regVal > 0 ? regVal : priceVal,
-          commission: commVal,
-          isHot: offerIsHot,
-          createdAt: new Date().toISOString()
-        });
-        alert('নতুন অফার সফলভাবে যুক্ত করা হয়েছে!');
-      }
-
-      handleCancelEditOffer();
-      setOfferSuccess(true);
-      setTimeout(() => setOfferSuccess(false), 3000);
-      fetchOffers();
+      await setDoc(doc(db, 'system_settings', 'app_config'), { telecomCategories: nextList }, { merge: true });
+      setCategoriesList(nextList);
+      setNewOperatorId('');
+      setNewOperatorLabel('');
+      showToast(`"${labelClean}" অপারেটর যুক্ত হয়েছে!`);
     } catch (err: any) {
-      console.error("Error saving offer:", err);
-      alert("অফার সংরক্ষণ করতে সমস্যা হয়েছেঃ " + err.message);
+      showToast('অপারেটর যুক্ত ব্যর্থ: ' + (err?.message || ''), 'error');
+    } finally {
+      setSaving(false);
     }
   };
 
-  const handleDeleteOffer = async (offerId: string, docId?: string) => {
-    if (!window.confirm('আপনি কি এই অফারটি ডিলিট করতে চান?')) return;
-    
-    // Optimistically update local UI state immediately
-    setOffers((prev) => prev.filter((o) => o.id !== offerId && o.docId !== docId && o.docId !== offerId));
-
+  const handleDeleteOperator = async (opId: string) => {
+    const nextList = categoriesList.filter((c) => c.id !== opId);
     try {
-      let isDeleted = false;
-      if (docId) {
+      await setDoc(doc(db, 'system_settings', 'app_config'), { telecomCategories: nextList }, { merge: true });
+      setCategoriesList(nextList);
+      if (selectedOperator === opId) setSelectedOperator('all');
+      showToast('অপারেটর সরানো হয়েছে!', 'info');
+    } catch (err: any) {
+      showToast('অপারেটর ডিলিট ব্যর্থ: ' + (err?.message || ''), 'error');
+    }
+  };
+
+  // Ticker & Notices CRUD
+  const handleSaveTicker = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      await setDoc(doc(db, 'system_settings', 'app_config'), { telecomTicker: tickerText.trim() }, { merge: true });
+      showToast('স্ক্রলিং ঘোষণা আপডেট হয়েছে!');
+    } catch (err: any) {
+      showToast('ঘোষণা সেভ ব্যর্থ: ' + (err?.message || ''), 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleAddNotice = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newNoticeTitle.trim() || !newNoticeBody.trim()) {
+      showToast('নোটিশের শিরোনাম ও বিবরণ লিখুন।', 'error');
+      return;
+    }
+    setSaving(true);
+    try {
+      const noticeId = `not-tel-${Date.now()}`;
+      await addDoc(collection(db, 'notices'), {
+        id: noticeId,
+        title: newNoticeTitle.trim(),
+        content: newNoticeBody.trim(),
+        body: newNoticeBody.trim(),
+        section: 'telecom',
+        createdAt: new Date().toISOString()
+      });
+      setNewNoticeTitle('');
+      setNewNoticeBody('');
+      showToast('টেলিকম নোটিশ লাইভ প্রকাশিত হয়েছে!');
+    } catch (err: any) {
+      showToast('নোটিশ প্রকাশ ব্যর্থ: ' + (err?.message || ''), 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteNotice = (docId: string) => {
+    setConfirmState({
+      title: 'নোটিশ মুছবেন?',
+      message: 'এই টেলিকম নোটিশটি ইউজার অ্যাপ থেকেও সাথে সাথে মুছে যাবে।',
+      confirmLabel: 'মুছে ফেলুন',
+      danger: true,
+      onConfirm: async () => {
         try {
-          await deleteDoc(doc(db, 'offers', docId));
-          isDeleted = true;
-        } catch (e) {
-          console.warn("Direct docId delete failed, attempting query match:", e);
+          await deleteDoc(doc(db, 'notices', docId));
+          showToast('নোটিশ মুছে ফেলা হয়েছে!', 'info');
+        } catch (err: any) {
+          showToast('মুছতে ব্যর্থ: ' + (err?.message || ''), 'error');
         }
       }
-
-      // Query-based deletion to clean up doc by id or docId if direct docId missed
-      const oQuery = await getDocs(collection(db, 'offers'));
-      for (const docSnap of oQuery.docs) {
-        const data = docSnap.data();
-        if (docSnap.id === docId || docSnap.id === offerId || data.id === offerId || data.id === docId) {
-          await deleteDoc(doc(db, 'offers', docSnap.id));
-          isDeleted = true;
-        }
-      }
-
-      await fetchOffers();
-      alert('অফারটি সফলভাবে মুছে ফেলা হয়েছে!');
-    } catch (err: any) {
-      console.error("Error deleting offer:", err);
-      alert("অফার ডিলিট করতে সমস্যা হয়েছে: " + (err?.message || 'Error'));
-      await fetchOffers();
-    }
+    });
   };
 
-  const handleSeedDefaultOffers = async () => {
-    setLoading(true);
+  // Report Reset / Restore
+  const handleResetReportToZero = () => {
+    setConfirmState({
+      title: 'সেলস রিপোর্ট জিরো (০) করবেন?',
+      message: 'এরপর থেকে নতুন লেনদেনগুলো ০ থেকে গণনা করা হবে। আপনি যেকোনো সময় সম্পূর্ণ ইতিহাস রিস্টোর করতে পারবেন।',
+      confirmLabel: 'জিরো করুন',
+      danger: true,
+      onConfirm: async () => {
+        const nowIso = new Date().toISOString();
+        setCustomResetAt(nowIso);
+        try {
+          localStorage.setItem('telecom_report_reset_at', nowIso);
+        } catch {}
+        setReportFilterMode('since_reset');
+        await setDoc(doc(db, 'system_settings', 'app_config'), { telecomReportResetAt: nowIso }, { merge: true });
+        showToast('সেলস রিপোর্ট জিরো (০) করা হয়েছে!');
+      }
+    });
+  };
+
+  const handleRestoreFullReport = async () => {
+    setCustomResetAt('');
     try {
-      const PRESET_OFFERS = [
-        { title: "50GB INTERNET (GP Pack)", operator: "Grameenphone", category: "internet", validity: "30 Days", price: 615, commission: 80, isHot: true },
-        { title: "100GB INTERNET GP VIP", operator: "Grameenphone", category: "internet", validity: "30 Days", price: 745, commission: 120, isHot: true },
-        { title: "700 Robi Minute Combo", operator: "Robi", category: "minute", validity: "30 Days", price: 345, commission: 45, isHot: true },
-        { title: "500 MARVEL MINUTES Airtel", operator: "Airtel", category: "minute", validity: "30 Days", price: 270, commission: 35, isHot: true },
-        { title: "৳1000 RECHARGE SPECIAL Blast", operator: "Alaap", category: "bundle", validity: "UNLIMITED", price: 1000, commission: 100, isHot: true },
-        { title: "১০ জিবি ইন্টারনেট ধামাকা প্যাক", operator: "Banglalink", category: "internet", validity: "৩০ দিন", price: 349, commission: 50, isHot: false },
-        { title: "৩০ জিবি সুপার ক্লাব Robi", operator: "Robi", category: "internet", validity: "৩০ দিন", price: 599, commission: 90, isHot: false },
-        { title: "৫০০ মিনিট বাংলালিংক এক্সট্রা", operator: "Banglalink", category: "minute", validity: "৩০ দিন", price: 298, commission: 10, isHot: true }
-      ];
-
-      for (const op of PRESET_OFFERS) {
-        const offerId = `off-preset-${Math.random().toString(36).substring(2, 10)}`;
-        await addDoc(collection(db, 'offers'), {
-          ...op,
-          id: offerId,
-          createdAt: new Date().toISOString()
-        });
-      }
-      fetchOffers();
-      alert('ডিফল্ট ৩জি/৪জি প্যাকেজ সমুহ সফলভাবে লোড হয়েছে!');
-    } catch (err) {
-      console.error(err);
-    } finally {
-      setLoading(false);
-    }
+      localStorage.removeItem('telecom_report_reset_at');
+    } catch {}
+    setReportFilterMode('all');
+    await setDoc(doc(db, 'system_settings', 'app_config'), { telecomReportResetAt: '' }, { merge: true });
+    showToast('সম্পূর্ণ পূর্বের ইতিহাস রিস্টোর হয়েছে!');
   };
 
-  // Filtered admin offers for UI display
-  const filteredAdminOffers = offers.filter((op) => {
-    if (adminOfferOperatorFilter !== 'all') {
-      if (op.operator.toLowerCase() !== adminOfferOperatorFilter.toLowerCase()) {
-        return false;
-      }
-    }
-    if (adminOfferCategoryFilter !== 'all') {
-      if (op.category !== adminOfferCategoryFilter) {
-        return false;
-      }
-    }
-    if (adminOfferSearchQuery.trim()) {
-      const q = adminOfferSearchQuery.toLowerCase();
-      const matchTitle = (op.title || '').toLowerCase().includes(q);
-      const matchOp = (op.operator || '').toLowerCase().includes(q);
-      const matchVal = (op.validity || '').toLowerCase().includes(q);
-      if (!matchTitle && !matchOp && !matchVal) return false;
-    }
-    return true;
-  });
-
-  // Manual Balance adjustment submit handler
-  const handleAdjustSubmit = async (e: React.FormEvent) => {
+  // Member Wallet Balance Adjust (Atomic + Auto Notification + Transaction Log)
+  const handleAdjustBalanceSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const amount = Number(adjustAmount);
     if (!adjustTargetUid) {
-      alert('দয়া করে একজন সদস্য নির্বাচন করুন!');
+      showToast('একজন সদস্য নির্বাচন করুন।', 'error');
       return;
     }
-    const amount = parseFloat(adjustAmount);
-    if (isNaN(amount) || amount <= 0) {
-      alert('দয়া করে সঠিক ধনাত্মক টাকার পরিমাণ প্রবেশ করান!');
+    if (!amount || amount <= 0) {
+      showToast('সঠিক টাকার পরিমাণ লিখুন।', 'error');
       return;
     }
     if (!adjustReason.trim()) {
-      alert('দয়া করে ট্রানজেকশনের কারণ বা নোট প্রদান করুন!');
+      showToast('কারণ বা নোট লিখুন।', 'error');
       return;
     }
-
-    setIsAdjusting(true);
+    const targetUser = activeUsers.find((u) => u.uid === adjustTargetUid);
+    if (!targetUser) {
+      showToast('সদস্য খুঁজে পাওয়া যায়নি।', 'error');
+      return;
+    }
+    setSaving(true);
     try {
-      const activeUsersList = propUsers || localUsers;
-      const targetUser = activeUsersList.find(u => u.uid === adjustTargetUid);
-      if (!targetUser) {
-        alert('সদস্য খুঁজে পাওয়া যায়নি!');
-        setIsAdjusting(false);
-        return;
-      }
-
-      let currentBal = 0;
-      let balanceField = 'telecomBalance';
-      let walletLabel = 'রিচার্জ ব্যালেন্স';
-
-      if (adjustWalletType === 'balance') {
-        currentBal = getEffectiveBalance(targetUser);
-        balanceField = 'balance';
-        walletLabel = 'মেইন ওয়ালেট ব্যালেন্স';
-      } else {
-        currentBal = targetUser.telecomBalance || 0;
-        balanceField = 'telecomBalance';
-        walletLabel = 'রিচার্জ ব্যালেন্স';
-      }
-
-      let finalBal = currentBal;
-      let txType = 'deposit';
-      let txLabel = 'রিচার্জ বোনাস';
-      let paymentMethod = 'Recharge Admin Bonus';
-      let description = '';
-      let notifTitle = '';
-      let notifBody = '';
-
+      let prevBal = 0;
+      let nextBal = 0;
+      const walletLabel = adjustWalletType === 'balance' ? 'মেইন ওয়ালেট ব্যালেন্স' : 'রিচার্জ ব্যালেন্স';
       const userRef = doc(db, 'users', targetUser.uid);
+
       await runTransaction(db, async (t) => {
-        const uSnap = await t.get(userRef);
-        const uData = uSnap.exists() ? uSnap.data() : targetUser;
+        const snap = await t.get(userRef);
+        const uData = snap.exists() ? snap.data() : targetUser;
+        prevBal = adjustWalletType === 'balance' ? getEffectiveBalance(uData) : Number(uData.telecomBalance) || 0;
+        nextBal = adjustActionType === 'deduct' ? Math.max(0, prevBal - amount) : prevBal + amount;
         if (adjustWalletType === 'balance') {
-          currentBal = getEffectiveBalance(uData);
+          t.update(userRef, { balance: nextBal, mainBalance: nextBal });
         } else {
-          currentBal = Number(uData.telecomBalance) || 0;
-        }
-
-        if (adjustActionType === 'deduct') {
-          finalBal = Math.max(0, currentBal - amount);
-          txType = 'withdraw';
-          txLabel = adjustWalletType === 'balance' ? 'অ্যাডমিন চার্জ কর্তন' : 'রিচার্জ চার্জ কর্তন';
-          paymentMethod = 'Recharge Admin Debit';
-          description = `অ্যাডমিন কর্তনঃ ${adjustReason}। পূর্বের ${walletLabel}ঃ ৳${currentBal} | নতুন ${walletLabel}ঃ ৳${finalBal}।`;
-          notifTitle = `⚠️ ${walletLabel} কর্তন করা হয়েছে`;
-          notifBody = `প্রিয় গ্রাহক, আপনার ${walletLabel} হতে এডমিন প্যানেল কর্তৃক ৳${amount} কেটে নেওয়া হয়েছে।\nকারণ/নোট: ${adjustReason}`;
-        } else {
-          finalBal = currentBal + amount;
-          txType = 'deposit';
-          txLabel = adjustWalletType === 'balance' ? 'অ্যাডমিন বোনাস' : 'রিচার্জ বোনাস';
-          paymentMethod = 'Recharge Admin Bonus';
-          description = `অ্যাডমিন বোনাসঃ ${adjustReason}। পূর্বের ${walletLabel}ঃ ৳${currentBal} | নতুন ${walletLabel}ঃ ৳${finalBal}।`;
-          notifTitle = `🎉 ${walletLabel} বোনাস যুক্ত হয়েছে!`;
-          notifBody = `প্রিয় গ্রাহক, আমাদের এডমিন প্যানেল থেকে আপনার ${walletLabel}-এ ৳${amount} বোনাস যুক্ত করা হয়েছে।\nবোনাস নোট: ${adjustReason}`;
-        }
-
-        if (balanceField === 'balance') {
-          t.update(userRef, { balance: finalBal, mainBalance: finalBal });
-        } else {
-          t.update(userRef, { [balanceField]: finalBal });
+          t.update(userRef, { telecomBalance: nextBal });
         }
       });
 
-      // Create Transaction Log
+      const isDeduct = adjustActionType === 'deduct';
       await addDoc(collection(db, 'transactions'), {
         id: `tx-telecom-adj-${Date.now()}`,
         userId: targetUser.uid,
         userName: targetUser.name,
         memberId: targetUser.memberId || 'N/A',
-        type: txType,
-        typeLabel: txLabel,
-        amount: amount,
+        type: isDeduct ? 'withdraw' : 'deposit',
+        typeLabel: isDeduct ? 'টেলিকম অ্যাডমিন কর্তন' : 'টেলিকম অ্যাডমিন বোনাস',
+        amount,
         status: 'success',
         createdAt: new Date().toISOString(),
-        paymentMethod: paymentMethod,
-        description: description
+        paymentMethod: isDeduct ? 'Telecom Admin Debit' : 'Telecom Admin Bonus',
+        description: `${isDeduct ? 'অ্যাডমিন কর্তন' : 'অ্যাডমিন বোনাস'}ঃ ${adjustReason.trim()}। পূর্বের ${walletLabel}: ৳${prevBal} | নতুন: ৳${nextBal}।`
       });
 
-      // Send Push Notification
       await addDoc(collection(db, 'user_notifications'), {
         userId: targetUser.uid,
         memberId: targetUser.memberId || 'N/A',
-        title: notifTitle,
-        body: notifBody,
+        title: isDeduct ? `⚠️ ${walletLabel} কর্তন হয়েছে` : `🎉 ${walletLabel} বোনাস যুক্ত হয়েছে!`,
+        body: `প্রিয় ${targetUser.name}, এডমিন প্যানেল থেকে আপনার ${walletLabel}-এ ৳${amount} ${
+          isDeduct ? 'কর্তন' : 'যোগ'
+        } করা হয়েছে। কারণ: ${adjustReason.trim()}`,
         read: false,
         isPersonal: true,
         category: 'admin_msg',
+        notifyType: isDeduct ? 'debit' : 'credit',
+        amount,
         createdAt: new Date().toISOString()
       });
 
-      alert('সদস্যের ওয়ালেট ব্যালেন্স সফলভাবে আপডেট করা হয়েছে!');
-      
-      // Reset form states
       setAdjustAmount('');
       setAdjustReason('');
       setAdjustTargetUid('');
-
-      // Refresh users local state list if prop wasn't passed
-      fetchData();
-
+      showToast('সদস্যের ব্যালেন্স আপডেট ও নোটিফিকেশন পাঠানো হয়েছে!');
     } catch (err: any) {
-      console.error("Error processing balance adjustment:", err);
-      alert('ওয়ালেট ব্যালেন্স আপডেট করতে ব্যর্থ হয়েছে।');
+      showToast('ব্যালেন্স আপডেট ব্যর্থ: ' + (err?.message || ''), 'error');
     } finally {
-      setIsAdjusting(false);
+      setSaving(false);
     }
   };
 
-  const handleSaveServicesConfig = async () => {
-    setLoading(true);
-    try {
-      const configRef = doc(db, 'system_settings', 'app_config');
-      await setDoc(configRef, {
-        telecomServicesConfig: servicesConfig,
-        telecomHelplinePhone: helplinePhone,
-        telecomHelplineFacebook: helplineFacebook,
-        telecomHelplineNotice: helplineNotice
-      }, { merge: true });
-
-      setAppConfig((prev) => ({ 
-        ...prev, 
-        telecomServicesConfig: servicesConfig,
-        telecomHelplinePhone: helplinePhone,
-        telecomHelplineFacebook: helplineFacebook,
-        telecomHelplineNotice: helplineNotice
-      }));
-      alert('সফলভাবে সার্ভিস লেবেল, আইকন ও হেল্পলাইন সেটিংস আপডেট করা হয়েছে! 🚀');
-    } catch (err: any) {
-      console.error(err);
-      alert('সেটিংস সেভ করতে ব্যর্থ: ' + err.message);
-    } finally {
-      setLoading(false);
-    }
+  // Services configs for top 4 purple bar & 4 quick action cards
+  const mobCfg = getServiceCfg('mobile_recharge');
+  const alaapCfg = getServiceCfg('alaap_recharge');
+  const brilliantCfg = getServiceCfg('brilliant_recharge');
+  const exchangeCfg = getServiceCfg('money_exchange');
+  const dataCfg = getServiceCfg('data_pack');
+  const minuteCfg = getServiceCfg('minute_pack');
+  const builderCfg = getServiceCfg('pack_builder');
+  const rawHelpCfg = getServiceCfg('balance_add');
+  const helplineCfg = {
+    ...rawHelpCfg,
+    title: rawHelpCfg.title && rawHelpCfg.title !== 'ব্যালেন্স এড' ? rawHelpCfg.title : 'হেল্পলাইন',
+    icon: rawHelpCfg.icon && rawHelpCfg.icon !== '💰' ? rawHelpCfg.icon : '🎧'
   };
 
-  const handleSaveMoneyExchangeConfig = async () => {
-    setLoading(true);
-    try {
-      const configObj = {
-        enabled: exchangeEnabled,
-        noticeText: exchangeNotice,
-        flatFee: Number(exchangeFlatFee) || 0,
-        rates: exchangeRatesList
-      };
-
-      const configRef = doc(db, 'system_settings', 'app_config');
-      await setDoc(configRef, {
-        moneyExchangeRatesConfig: configObj
-      }, { merge: true });
-
-      setAppConfig((prev) => ({ ...prev, moneyExchangeRatesConfig: configObj }));
-      alert('সফলভাবে মানি এক্সচেঞ্জ কন্ট্রোল প্যানেল সেটিংস আপডেট করা হয়েছে! 🚀');
-    } catch (err: any) {
-      console.error(err);
-      alert('সেটিংস সেভ করতে ব্যর্থ: ' + err.message);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  // Helper to suggest or lookup cashback based on rules or default slabs
-  const getSuggestedCashback = (amount: number, operator: string) => {
-    // 1. Look up trigger rules
-    const rules = appConfig?.rechargeCashbackRules || [];
-    const matchedRule = rules.find(r => r.amount === amount);
-    if (matchedRule) return matchedRule.cashback;
-
-    // 2. Look up operator cashbacks
-    const opCashbacks = cfgOperatorCashbacks[operator];
-    if (opCashbacks) {
-      if (amount === cfgSlab1Amt) return opCashbacks.slab1;
-      if (amount === cfgSlab2Amt) return opCashbacks.slab2;
-      if (amount === cfgSlab3Amt) return opCashbacks.slab3;
-      if (amount === cfgSlab4Amt) return opCashbacks.slab4;
-    }
-
-    // 3. Look up default slabs
-    if (appConfig?.telecomDefaultSlabs) {
-      const matchedSlab = appConfig.telecomDefaultSlabs.find(s => s.amount === amount);
-      if (matchedSlab) return matchedSlab.cashback;
-    }
-
-    return 0;
-  };
-
-  const activeUsers = propUsers || localUsers;
-  const activeTransactions = (propTransactions && propTransactions.length > localTransactions.length) 
-    ? propTransactions 
-    : (localTransactions.length > 0 ? localTransactions : (propTransactions || []));
-
-  // --- AUTOMATED TELECOM REPORT & ANALYTICS COMPUTATION ---
-  const rawTelecomTransactions = activeTransactions.filter(t => 
-    t.type === 'telecom_recharge' || 
-    (t.type as string) === 'bill_pay' ||
-    (t.description || '').includes('রিচার্জ') ||
-    (t.description || '').includes('ড্রাইভ') ||
-    (t.description || '').includes('অফার')
-  );
-
-  const resetTimeStr = customResetAt || appConfig?.telecomReportResetAt || (typeof window !== 'undefined' ? localStorage.getItem('telecom_report_reset_at') : '') || '';
-
-  const telecomTransactions = rawTelecomTransactions.filter(t => {
-    if (!t.createdAt) return false;
-    const txTime = new Date(t.createdAt).getTime();
-
-    if (reportFilterMode === 'today') {
-      const todayStart = new Date();
-      todayStart.setHours(0, 0, 0, 0);
-      return txTime >= todayStart.getTime();
-    }
-
-    if (reportFilterMode === 'since_reset') {
-      if (resetTimeStr) {
-        const resetTime = new Date(resetTimeStr).getTime();
-        if (!isNaN(resetTime) && resetTime > 0) {
-          return txTime >= resetTime;
-        }
-      }
-      // If no reset point set or in since_reset mode, exclude past sample transactions so report starts cleanly at 0
-      return false;
-    }
-
-    return true;
-  });
-
-  const isDriveOffer = (t: Transaction) => {
-    const desc = (t.description || '').toLowerCase();
-    return desc.includes('প্যাক') || desc.includes('gb') || desc.includes('মিনিট') || desc.includes('অফার') || desc.includes('ড্রাইভ') || desc.includes('প্যাকেজ') || desc.includes('মেগাবাইট') || desc.includes('ইন্টারনেট') || desc.includes('mb') || desc.includes('min');
-  };
-
-  // 1. Flexiload / General Recharges
-  const successFlexiList = telecomTransactions.filter(t => 
-    (t.status === 'success' || t.status === 'approved') && 
-    t.type === 'telecom_recharge' && 
-    !isDriveOffer(t)
-  );
-  const successFlexiCount = successFlexiList.length;
-  const successFlexiTotalAmount = successFlexiList.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
-
-  const rejectedFlexiList = telecomTransactions.filter(t => 
-    (t.status === 'rejected' || t.status === 'cancelled' || t.status === 'failed') && 
-    t.type === 'telecom_recharge' && 
-    !isDriveOffer(t)
-  );
-  const rejectedFlexiCount = rejectedFlexiList.length;
-  const rejectedFlexiTotalAmount = rejectedFlexiList.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
-
-  // 2. Drive Offers (MB / Minute / Pack)
-  const successDriveList = telecomTransactions.filter(t => 
-    (t.status === 'success' || t.status === 'approved') && 
-    t.type === 'telecom_recharge' && 
-    isDriveOffer(t)
-  );
-  const successDriveCount = successDriveList.length;
-  const successDriveTotalAmount = successDriveList.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
-
-  const rejectedDriveList = telecomTransactions.filter(t => 
-    (t.status === 'rejected' || t.status === 'cancelled' || t.status === 'failed') && 
-    t.type === 'telecom_recharge' && 
-    isDriveOffer(t)
-  );
-  const rejectedDriveCount = rejectedDriveList.length;
-  const rejectedDriveTotalAmount = rejectedDriveList.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
-
-  // 3. Date-wise Sales Breakdown Map & List
-  const salesByDateMap: Record<string, {
-    dateStr: string;
-    formattedDate: string;
-    flexiCount: number;
-    flexiAmount: number;
-    driveCount: number;
-    driveAmount: number;
-    rejectedFlexiCount: number;
-    rejectedFlexiAmount: number;
-    rejectedDriveCount: number;
-    rejectedDriveAmount: number;
-    totalSalesAmount: number;
-  }> = {};
-
-  telecomTransactions.forEach(t => {
-    if (!t.createdAt) return;
-    const d = new Date(t.createdAt);
-    if (isNaN(d.getTime())) return;
-    
-    const dateStr = d.toISOString().split('T')[0];
-    const formattedDate = d.toLocaleDateString('bn-BD', {
-      day: 'numeric',
-      month: 'long',
-      year: 'numeric'
-    });
-
-    if (!salesByDateMap[dateStr]) {
-      salesByDateMap[dateStr] = {
-        dateStr,
-        formattedDate,
-        flexiCount: 0,
-        flexiAmount: 0,
-        driveCount: 0,
-        driveAmount: 0,
-        rejectedFlexiCount: 0,
-        rejectedFlexiAmount: 0,
-        rejectedDriveCount: 0,
-        rejectedDriveAmount: 0,
-        totalSalesAmount: 0
-      };
-    }
-
-    const isSucc = t.status === 'success' || t.status === 'approved';
-    const isRej = t.status === 'rejected' || t.status === 'cancelled' || t.status === 'failed';
-    const amt = Number(t.amount) || 0;
-    const drive = isDriveOffer(t);
-
-    if (isSucc) {
-      if (drive) {
-        salesByDateMap[dateStr].driveCount += 1;
-        salesByDateMap[dateStr].driveAmount += amt;
-      } else {
-        salesByDateMap[dateStr].flexiCount += 1;
-        salesByDateMap[dateStr].flexiAmount += amt;
-      }
-      salesByDateMap[dateStr].totalSalesAmount += amt;
-    } else if (isRej) {
-      if (drive) {
-        salesByDateMap[dateStr].rejectedDriveCount += 1;
-        salesByDateMap[dateStr].rejectedDriveAmount += amt;
-      } else {
-        salesByDateMap[dateStr].rejectedFlexiCount += 1;
-        salesByDateMap[dateStr].rejectedFlexiAmount += amt;
-      }
-    }
-  });
-
-  const salesByDateList = Object.values(salesByDateMap).sort((a, b) => b.dateStr.localeCompare(a.dateStr));
-
-  // Filter pending recharges, add money, and bill pays
-  const allTelecomPending = activeTransactions.filter(t => 
-    t.status === 'pending' && (
-      t.type === 'telecom_recharge' || 
-      t.type === 'bill_pay' as any || 
-      (t.type === 'deposit' && ((t.description || '').includes('টেলিকম') || (t.typeLabel || '').includes('টেলিকম')))
-    )
-  );
-
-  const pendingFlexiRequests = allTelecomPending.filter(t => 
-    t.type === 'telecom_recharge' && (!t.description || (!t.description.toLowerCase().includes('প্যাক') && !t.description.toLowerCase().includes('gb') && !t.description.toLowerCase().includes('মিনিট') && !t.description.toLowerCase().includes('অফার') && !t.description.toLowerCase().includes('ড্রাইভ')))
-  );
-
-  const pendingDriveRequests = allTelecomPending.filter(t => 
-    t.type === 'telecom_recharge' && t.description && (t.description.toLowerCase().includes('প্যাক') || t.description.toLowerCase().includes('gb') || t.description.toLowerCase().includes('মিনিট') || t.description.toLowerCase().includes('অফার') || t.description.toLowerCase().includes('ড্রাইভ'))
-  );
-
-  const pendingAddMoneyRequests = allTelecomPending.filter(t => 
-    t.type === 'deposit' || (t.typeLabel || '').includes('টেলিকম') || (t.description || '').includes('টেলিকম')
-  );
-
-  const pendingBillRequests = allTelecomPending.filter(t => (t.type as string) === 'bill_pay' || t.type === 'utility');
-
-  const pendingRequests = 
-    pendingSubTab === 'flexiload' ? pendingFlexiRequests :
-    pendingSubTab === 'drive' ? pendingDriveRequests :
-    pendingSubTab === 'add_money' ? pendingAddMoneyRequests :
-    pendingSubTab === 'bill' ? pendingBillRequests :
-    allTelecomPending;
-
-  // Filter historical telecom logs
-  const telecomLogs = activeTransactions.filter(t => 
-    (t.type === 'telecom_recharge' || t.type === 'bill_pay' as any) &&
-    (filterTxStatus === 'all' ? true : t.status === filterTxStatus) &&
-    (filterTxOperator === 'all' ? true : (t.description || '').toLowerCase().includes(filterTxOperator.toLowerCase()) || (t.paymentMethod || '').toLowerCase().includes(filterTxOperator.toLowerCase())) &&
-    (searchTxQuery.trim() === '' ? true : 
-      (t.userName || '').toLowerCase().includes(searchTxQuery.toLowerCase()) ||
-      (t.memberId || '').toLowerCase().includes(searchTxQuery.toLowerCase()) ||
-      (t.id || '').toLowerCase().includes(searchTxQuery.toLowerCase()) ||
-      (t.description || '').toLowerCase().includes(searchTxQuery.toLowerCase())
-    )
-  );
-
-  // Filter users based on search member query
-  const filteredUsers = activeUsers.filter(u => 
-    (u.name || '').toLowerCase().includes(searchMemberQuery.toLowerCase()) || 
-    (u.phone || '').includes(searchMemberQuery) || 
-    (u.memberId || '').toLowerCase().includes(searchMemberQuery.toLowerCase())
-  );
-
-  // Stats for the header boxes
-  const totalOffersCount = offers.length;
-  const activeRulesCount = appConfig?.rechargeCashbackRules?.length || 0;
-  const pendingRequestsCount = pendingRequests.length;
-  const totalNoticesCount = localNotices.length;
+  const filteredMembers = useMemo(() => {
+    const q = searchMemberQuery.toLowerCase().trim();
+    if (!q) return activeUsers.slice(0, 30);
+    return activeUsers
+      .filter(
+        (u) =>
+          (u.name || '').toLowerCase().includes(q) ||
+          (u.phone || '').includes(q) ||
+          (u.memberId || '').toLowerCase().includes(q)
+      )
+      .slice(0, 30);
+  }, [activeUsers, searchMemberQuery]);
 
   return (
-    <div className="space-y-5 max-w-6xl mx-auto text-left pb-16 font-sans">
-      {/* Top Telecom Admin Bar */}
-      <div className="bg-slate-900 text-white rounded-3xl p-4 sm:p-5 shadow-lg border border-slate-800 flex items-center justify-between gap-3 flex-wrap">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-2xl bg-gradient-to-br from-cyan-500 to-teal-600 flex items-center justify-center shadow-md shrink-0">
-            <Smartphone className="w-5 h-5 text-white" />
+    <div className="min-h-[88vh] bg-[#0b6623] text-slate-800 font-sans flex flex-col relative rounded-3xl overflow-hidden shadow-xl">
+      {/* Floating Toast Notification */}
+      <AnimatePresence>
+        {toast && (
+          <motion.div
+            initial={{ opacity: 0, y: -20 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -20 }}
+            className={`fixed top-4 left-1/2 -translate-x-1/2 z-[120] px-4 py-2.5 rounded-2xl shadow-xl border text-xs font-black flex items-center gap-2 max-w-[92vw] ${
+              toast.type === 'error'
+                ? 'bg-rose-600 text-white border-rose-400'
+                : toast.type === 'info'
+                ? 'bg-indigo-700 text-white border-indigo-400'
+                : 'bg-emerald-600 text-white border-emerald-400'
+            }`}
+          >
+            <span>{toast.type === 'error' ? '⚠️' : toast.type === 'info' ? 'ℹ️' : '✅'}</span>
+            <span>{toast.text}</span>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* EXACT REPLICA GREEN TOP HEADER (User Panel Look + Admin Controls) */}
+      <header className="bg-gradient-to-b from-[#0b6623] via-[#005a36] to-[#004d1a] text-white px-3.5 pt-3 pb-2.5 rounded-b-[28px] shadow-sm border-b border-emerald-700/60 relative overflow-hidden z-20 space-y-2.5">
+        <div className="flex items-center justify-between gap-1.5">
+          <div className="flex items-center gap-2 min-w-0">
+            <UnifiedBackButton onClick={onClose} variant="dark" title="অ্যাডমিন গ্রিডে ফিরুন" />
+            <div className="text-left min-w-0">
+              <h1 className="text-xs sm:text-sm font-black flex items-center gap-1 text-white truncate">
+                <Zap className="w-3.5 h-3.5 text-amber-300 fill-amber-300 shrink-0" />
+                <span>BNB টেলিকম</span>
+                <span className="text-[8.5px] bg-amber-400/20 text-amber-200 border border-amber-300/40 px-1.5 py-0.5 rounded-md font-extrabold shrink-0">
+                  ADMIN
+                </span>
+              </h1>
+              <p className="text-[8.5px] sm:text-[9.5px] text-emerald-200 font-mono leading-none truncate">
+                ID: {user.memberId} • রিয়েল-টাইম কন্ট্রোল
+              </p>
+            </div>
           </div>
-          <div className="min-w-0">
-            <h2 className="text-sm sm:text-base font-black text-white leading-tight truncate">
-              BNB টেলিকম এডমিন কন্ট্রোল
-            </h2>
-            <p className="text-[10.5px] sm:text-xs text-slate-300 font-medium truncate">
-              ফ্লেক্সিলোড, ড্রাইভ অফার, কমিশন রুলস, নোটিশ ও সার্ভিস পরিচালনা
-            </p>
+
+          {/* Grouped Header Admin Actions */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            {/* Master ON/OFF Switch */}
+            <button
+              type="button"
+              onClick={handleToggleMasterTelecom}
+              className={`flex items-center gap-1 px-2 py-1 rounded-full text-[9.5px] font-black border transition active:scale-95 cursor-pointer ${
+                telecomEnabled
+                  ? 'bg-emerald-500/25 border-emerald-300/40 text-emerald-100'
+                  : 'bg-rose-600/90 border-rose-300/50 text-white animate-pulse'
+              }`}
+              title="টেলিকম সেকশন চালু বা বন্ধ করুন"
+            >
+              <Power className="w-3 h-3" />
+              <span>{telecomEnabled ? 'চালু' : 'বন্ধ'}</span>
+            </button>
+
+            {/* Pending Orders Button */}
+            <button
+              type="button"
+              onClick={() => setActiveModal('pending')}
+              className="relative flex items-center gap-1 bg-black/25 hover:bg-black/40 border border-white/20 px-2.5 py-1 rounded-full text-[10px] font-black text-white transition active:scale-95 cursor-pointer"
+              title="পেন্ডিং রিচার্জ ও ড্রাইভ অর্ডার"
+            >
+              <Clock className="w-3 h-3 text-amber-300" />
+              <span>অর্ডার</span>
+              {allTelecomPending.length > 0 && (
+                <span className="bg-rose-500 text-white text-[9px] font-mono font-black px-1.5 rounded-full leading-tight">
+                  {allTelecomPending.length}
+                </span>
+              )}
+            </button>
+
+            {/* Master Rules & Settings Button */}
+            <button
+              type="button"
+              onClick={() => {
+                setServiceControlTab('rates_rules');
+                setActiveModal('service_control');
+              }}
+              className="p-1.5 bg-white/20 hover:bg-white/30 text-white rounded-lg border border-white/20 transition cursor-pointer active:scale-95"
+              title="কমিশন, নিয়ম ও সেটিংস"
+            >
+              <Sliders className="w-3.5 h-3.5 text-white" />
+            </button>
+
+            {/* History & Balance Adjust Button (Exact User Panel Position) */}
+            <button
+              type="button"
+              onClick={() => {
+                setHistoryModalTab('logs');
+                setActiveModal('history_balance');
+              }}
+              className="p-1.5 bg-white/20 hover:bg-white/30 text-white rounded-lg border border-white/20 transition cursor-pointer active:scale-95"
+              title="লেনদেনের হিস্ট্রি ও ব্যালেন্স অ্যাডজাস্ট"
+            >
+              <ClipboardList className="w-3.5 h-3.5 text-white" />
+            </button>
           </div>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+
+        {/* Announcement Ticker (ঘোষণা) — Exact Replica + Inline Edit Button */}
+        <div className="flex items-center gap-2 overflow-hidden w-full pt-1 px-0.5 relative z-10">
+          <div className="bg-white text-[#005a36] text-[10.5px] font-black px-3 py-1 rounded-full shrink-0 shadow-xs flex items-center gap-1">
+            <span>ঘোষণা</span>
+          </div>
+          <div className="flex-grow overflow-hidden relative">
+            <motion.div
+              animate={{ x: ['100%', '-100%'] }}
+              transition={{ repeat: Infinity, duration: 18, ease: 'linear' }}
+              className="whitespace-nowrap text-[12px] font-bold text-white leading-none py-0.5 tracking-wide inline-block"
+            >
+              {tickerText ||
+                'BNB টেলিকমে স্বাগতম। ইনস্ট্যান্ট ২৫ পয়সা সাশ্রয়ে মিনিট ও ডাটা প্যাক কিনুন ২০০ টাকা পর্যন্ত ক্যাশব্যাক অফারে।'}
+            </motion.div>
+          </div>
           <button
             type="button"
-            onClick={fetchData}
-            disabled={loading}
-            className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600/80 text-white text-xs font-black flex items-center gap-1.5 transition active:scale-95 cursor-pointer disabled:opacity-60"
+            onClick={() => setActiveModal('notices_ticker')}
+            className="px-2 py-1 bg-white/20 hover:bg-white/30 text-white rounded-full text-[9.5px] font-black flex items-center gap-1 shrink-0 border border-white/20 cursor-pointer active:scale-95"
+            title="ঘোষণা ও নোটিশ এডিট করুন"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            <span>রিফ্রেশ</span>
+            <Pencil className="w-2.5 h-2.5" />
+            <span>এডিট</span>
           </button>
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-rose-600 border border-slate-600/80 hover:border-rose-500 text-white text-xs font-black transition active:scale-95 cursor-pointer"
-          >
-            প্যানেল বন্ধ করুন
-          </button>
+        </div>
+      </header>
+
+      {/* MAIN STREAM — EXACT REPLICA OF USER PANEL TELECOM SCREEN */}
+      <div className="flex-1 overflow-y-auto px-3.5 sm:px-4 py-4 space-y-4 pb-10 max-w-md sm:max-w-lg w-full mx-auto">
+        {/* Disabled Master Service Alert Banner (if Admin turned Telecom OFF) */}
+        {!telecomEnabled && (
+          <div className="bg-rose-600 text-white p-3 rounded-2xl border border-rose-400 shadow-md flex items-center justify-between gap-2 text-xs font-black">
+            <span>⚠️ টেলিকম সার্ভিস বর্তমানে ইউজারদের জন্য বন্ধ আছে!</span>
+            <button
+              type="button"
+              onClick={handleToggleMasterTelecom}
+              className="px-2.5 py-1 bg-white text-rose-700 rounded-xl text-[10px] font-black cursor-pointer shrink-0"
+            >
+              চালু করুন
+            </button>
+          </div>
+        )}
+
+        {/* Telecom Notices Block (Exact Purple Style + Inline Admin Controls) */}
+        {localNotices.length > 0 && (
+          <div className="space-y-2">
+            {localNotices.map((n, idx) => (
+              <div
+                key={`${n.docId || n.id}-${idx}`}
+                className="bg-purple-50 border border-purple-200 p-3.5 rounded-2xl text-left relative overflow-hidden shadow-xs"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <span className="w-6 h-6 rounded-full bg-purple-100 flex items-center justify-center text-xs shrink-0 mt-0.5">
+                      📢
+                    </span>
+                    <div className="space-y-0.5 min-w-0">
+                      <h4 className="text-xs font-black text-purple-900 leading-snug">{n.title}</h4>
+                      <p className="text-[11px] text-purple-800 font-bold leading-normal">{n.content || n.body}</p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteNotice(n.docId || n.id)}
+                    className="p-1.5 text-rose-500 hover:bg-rose-100 rounded-lg transition cursor-pointer shrink-0"
+                    title="নোটিশ মুছুন"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* EXACT PURPLE GRADIENT 4-CARD SERVICE BAR */}
+        <div className="bg-gradient-to-br from-indigo-700 via-violet-800 to-purple-900 rounded-2xl p-2.5 shadow-xl border border-indigo-500/30 relative overflow-hidden">
+          <div className="absolute inset-0 bg-[radial-gradient(circle_at_top_right,rgba(139,92,246,0.25),transparent)] pointer-events-none" />
+
+          <div className="grid grid-cols-4 gap-2 relative z-10">
+            {/* 1. Mobile Recharge */}
+            <button
+              type="button"
+              onClick={() => {
+                setServiceControlTab('rates_rules');
+                setActiveModal('service_control');
+              }}
+              className={`relative py-2.5 px-1 bg-white hover:bg-slate-50 text-indigo-950 font-black rounded-xl text-[10.5px] transition-all cursor-pointer shadow-md text-center flex flex-col items-center justify-center gap-1 active:scale-95 border border-white/15 ${
+                !mobCfg.isActive ? 'opacity-55 grayscale' : ''
+              }`}
+            >
+              <span
+                className={`absolute top-1.5 right-1.5 w-2 h-2 rounded-full ${
+                  mobCfg.isActive ? 'bg-emerald-500' : 'bg-rose-500'
+                }`}
+                title={mobCfg.isActive ? 'চালু' : 'বন্ধ'}
+              />
+              {renderTileIcon(mobCfg.icon)}
+              <span className="font-bold tracking-tight text-[10px] line-clamp-1">{mobCfg.title}</span>
+            </button>
+
+            {/* 2. Alaap Recharge */}
+            <button
+              type="button"
+              onClick={() => {
+                setServiceControlTab('rates_rules');
+                setActiveModal('service_control');
+              }}
+              className={`relative py-2.5 px-1 bg-indigo-500/35 hover:bg-indigo-500/50 border border-indigo-400/20 text-indigo-50 font-black rounded-xl text-[10.5px] transition-all cursor-pointer text-center flex flex-col items-center justify-center gap-1 active:scale-95 ${
+                !alaapCfg.isActive ? 'opacity-45' : ''
+              }`}
+            >
+              <span
+                className={`absolute top-1.5 right-1.5 w-2 h-2 rounded-full ${
+                  alaapCfg.isActive ? 'bg-emerald-400' : 'bg-rose-500'
+                }`}
+                title={alaapCfg.isActive ? 'চালু' : 'বন্ধ'}
+              />
+              {renderTileIcon(alaapCfg.icon)}
+              <span className="font-bold tracking-tight text-[10px] line-clamp-1">{alaapCfg.title}</span>
+            </button>
+
+            {/* 3. Brilliant Recharge */}
+            <button
+              type="button"
+              onClick={() => {
+                setServiceControlTab('rates_rules');
+                setActiveModal('service_control');
+              }}
+              className={`relative py-2.5 px-1 bg-indigo-500/35 hover:bg-indigo-500/50 border border-indigo-400/20 text-indigo-50 font-black rounded-xl text-[10.5px] transition-all cursor-pointer text-center flex flex-col items-center justify-center gap-1 active:scale-95 ${
+                !brilliantCfg.isActive ? 'opacity-45' : ''
+              }`}
+            >
+              <span
+                className={`absolute top-1.5 right-1.5 w-2 h-2 rounded-full ${
+                  brilliantCfg.isActive ? 'bg-emerald-400' : 'bg-rose-500'
+                }`}
+                title={brilliantCfg.isActive ? 'চালু' : 'বন্ধ'}
+              />
+              {renderTileIcon(brilliantCfg.icon)}
+              <span className="font-bold tracking-tight text-[10px] line-clamp-1">{brilliantCfg.title}</span>
+            </button>
+
+            {/* 4. Money Exchange */}
+            <button
+              type="button"
+              onClick={() => setActiveModal('money_exchange')}
+              className={`relative py-2.5 px-1 bg-indigo-500/35 hover:bg-indigo-500/50 border border-indigo-400/20 text-indigo-50 font-black rounded-xl text-[10.5px] transition-all cursor-pointer text-center flex flex-col items-center justify-center gap-1 active:scale-95 ${
+                !exchangeCfg.isActive || !exchangeEnabled ? 'opacity-45' : ''
+              }`}
+            >
+              <span
+                className={`absolute top-1.5 right-1.5 w-2 h-2 rounded-full ${
+                  exchangeCfg.isActive && exchangeEnabled ? 'bg-emerald-400' : 'bg-rose-500'
+                }`}
+                title={exchangeCfg.isActive && exchangeEnabled ? 'চালু' : 'বন্ধ'}
+              />
+              {renderTileIcon(exchangeCfg.icon)}
+              <span className="font-bold tracking-tight text-[10px] line-clamp-1">{exchangeCfg.title}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* EXACT QUICK ACTIONS 4-CARD ROW */}
+        <div className="space-y-2.5">
+          <div className="flex items-center justify-between px-0.5">
+            <h3 className="text-xs font-bold text-emerald-100/85 uppercase tracking-wider font-mono">কুইক অ্যাকশনস</h3>
+            <button
+              type="button"
+              onClick={() => {
+                setServiceControlTab('services_icons');
+                setActiveModal('service_control');
+              }}
+              className="text-[10px] font-black text-white bg-white/15 hover:bg-white/25 border border-white/20 px-2.5 py-0.5 rounded-full transition cursor-pointer flex items-center gap-1"
+            >
+              <Pencil className="w-2.5 h-2.5" />
+              <span>আইকন ও চালু/বন্ধ</span>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-4 gap-2.5">
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedCategory('internet');
+                setSelectedOperator('all');
+              }}
+              className={`relative bg-white border p-2.5 rounded-2xl flex flex-col items-center justify-center text-center gap-1.5 transition-all text-slate-700 hover:text-indigo-700 cursor-pointer active:scale-95 shadow-xs ${
+                selectedCategory === 'internet' ? 'border-indigo-500 ring-2 ring-indigo-400/50' : 'border-slate-200'
+              } ${!dataCfg.isActive ? 'opacity-55' : ''}`}
+            >
+              {!dataCfg.isActive && (
+                <span className="absolute top-1 right-1 text-[7.5px] bg-rose-600 text-white px-1 rounded font-black">বন্ধ</span>
+              )}
+              {renderQuickIcon(dataCfg.icon, 'bg-indigo-500/10')}
+              <span className="text-[9.5px] font-extrabold font-sans line-clamp-1">{dataCfg.title}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedCategory('minute');
+                setSelectedOperator('all');
+              }}
+              className={`relative bg-white border p-2.5 rounded-2xl flex flex-col items-center justify-center text-center gap-1.5 transition-all text-slate-700 hover:text-indigo-700 cursor-pointer active:scale-95 shadow-xs ${
+                selectedCategory === 'minute' ? 'border-indigo-500 ring-2 ring-indigo-400/50' : 'border-slate-200'
+              } ${!minuteCfg.isActive ? 'opacity-55' : ''}`}
+            >
+              {!minuteCfg.isActive && (
+                <span className="absolute top-1 right-1 text-[7.5px] bg-rose-600 text-white px-1 rounded font-black">বন্ধ</span>
+              )}
+              {renderQuickIcon(minuteCfg.icon, 'bg-amber-500/10')}
+              <span className="text-[9.5px] font-extrabold font-sans line-clamp-1">{minuteCfg.title}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedCategory('bundle');
+                setSelectedOperator('all');
+              }}
+              className={`relative bg-white border p-2.5 rounded-2xl flex flex-col items-center justify-center text-center gap-1.5 transition-all text-slate-700 hover:text-indigo-700 cursor-pointer active:scale-95 shadow-xs ${
+                selectedCategory === 'bundle' ? 'border-indigo-500 ring-2 ring-indigo-400/50' : 'border-slate-200'
+              } ${!builderCfg.isActive ? 'opacity-55' : ''}`}
+            >
+              {!builderCfg.isActive && (
+                <span className="absolute top-1 right-1 text-[7.5px] bg-rose-600 text-white px-1 rounded font-black">বন্ধ</span>
+              )}
+              {renderQuickIcon(builderCfg.icon, 'bg-emerald-500/10')}
+              <span className="text-[9.5px] font-extrabold font-sans line-clamp-1">{builderCfg.title}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveModal('helpline')}
+              className={`relative bg-white border border-slate-200 hover:border-indigo-500 p-2.5 rounded-2xl flex flex-col items-center justify-center text-center gap-1.5 transition-all text-slate-700 hover:text-indigo-700 cursor-pointer active:scale-95 shadow-xs ${
+                !helplineCfg.isActive ? 'opacity-55' : ''
+              }`}
+            >
+              {!helplineCfg.isActive && (
+                <span className="absolute top-1 right-1 text-[7.5px] bg-rose-600 text-white px-1 rounded font-black">বন্ধ</span>
+              )}
+              {renderQuickIcon(helplineCfg.icon, 'bg-purple-500/10')}
+              <span className="text-[9.5px] font-extrabold font-sans line-clamp-1">{helplineCfg.title}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* EXACT NETWORK OPERATOR CATEGORY CHIPS */}
+        <div className="space-y-2 overflow-hidden">
+          <div className="flex items-center justify-between px-0.5">
+            <h3 className="text-xs font-bold text-emerald-100/85 uppercase tracking-wider font-mono">
+              নেটওয়ার্ক অপারেটর ক্যাটাগরি
+            </h3>
+            <button
+              type="button"
+              onClick={() => setActiveModal('operators')}
+              className="text-[10px] font-black text-white bg-white/15 hover:bg-white/25 border border-white/20 px-2.5 py-0.5 rounded-full transition cursor-pointer flex items-center gap-1"
+            >
+              <Plus className="w-2.5 h-2.5" />
+              <span>অপারেটর ম্যানেজ</span>
+            </button>
+          </div>
+
+          <div className="flex gap-2 pb-1.5 overflow-x-auto scrollbar-thin scrollbar-thumb-white/30">
+            {operatorList.map((op, idx) => {
+              const isSelected = selectedOperator.toLowerCase() === op.id.toLowerCase();
+              return (
+                <button
+                  key={`${op.id}-${idx}`}
+                  type="button"
+                  onClick={() => setSelectedOperator(op.id)}
+                  className={`px-3.5 py-1.5 text-xs font-black rounded-xl transition-all cursor-pointer whitespace-nowrap shrink-0 border uppercase tracking-wider ${
+                    isSelected
+                      ? 'bg-gradient-to-r from-indigo-600 to-indigo-700 text-white border-indigo-400 ring-2 ring-indigo-400/40'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50 shadow-xs'
+                  }`}
+                >
+                  {op.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* EXACT SUB-TAB FILTER BAR */}
+        <div className="flex bg-white/25 backdrop-blur-xs rounded-xl p-1 border border-white/25 shadow-xs">
+          {categoryTabList.map((tab) => {
+            const isSelected = selectedCategory === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setSelectedCategory(tab.id)}
+                className={`flex-1 py-1.5 px-2 text-center text-[10.5px] font-black rounded-lg transition-all cursor-pointer ${
+                  isSelected ? 'bg-white text-indigo-700 shadow-xs' : 'text-emerald-950/90 hover:text-white'
+                }`}
+              >
+                {tab.name}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* EXACT SEARCH INPUT */}
+        <div className="relative">
+          <span className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
+            <Search className="w-4 h-4" />
+          </span>
+          <input
+            type="text"
+            placeholder="অপারেশন বা ধামাকা প্যাক খুঁজুন..."
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            className="block w-full pl-10 pr-4 py-2.5 bg-white border border-slate-200 rounded-2xl text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 text-xs font-sans font-bold shadow-xs"
+          />
+        </div>
+
+        {/* TODAY'S HOT DHAMAKA OFFERS + ADMIN QUICK CONTROL BAR */}
+        <div className="space-y-3">
+          <div className="flex justify-between items-center px-0.5">
+            <h3 className="text-xs font-bold text-emerald-100/90 uppercase tracking-wider font-mono">
+              আজকের হট ধামাকা অফার
+            </h3>
+            <span className="text-[9.5px] bg-white text-rose-600 border border-rose-100 font-black px-2.5 py-0.5 rounded-full shadow-xs">
+              LIVE RATES
+            </span>
+          </div>
+
+          {/* Admin Offer Controls Strip (Add Offer, Bulk Price +/-, Active/Paused Filter) */}
+          <div className="flex items-center justify-between gap-2 flex-wrap bg-black/20 border border-white/15 rounded-2xl p-2">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <button
+                type="button"
+                onClick={openAddOfferModal}
+                className="px-3 py-1.5 bg-amber-400 hover:bg-amber-300 text-slate-950 font-black rounded-xl text-[11px] flex items-center gap-1 transition active:scale-95 cursor-pointer shadow-sm"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>নতুন অফার যোগ</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveModal('bulk_price')}
+                className="px-2.5 py-1.5 bg-white/15 hover:bg-white/25 text-white border border-white/25 font-black rounded-xl text-[10.5px] flex items-center gap-1 transition active:scale-95 cursor-pointer"
+              >
+                <TrendingUp className="w-3 h-3 text-emerald-300" />
+                <span>দাম +/-</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setServiceControlTab('cashback');
+                  setActiveModal('service_control');
+                }}
+                className="px-2.5 py-1.5 bg-white/15 hover:bg-white/25 text-white border border-white/25 font-black rounded-xl text-[10.5px] flex items-center gap-1 transition active:scale-95 cursor-pointer"
+              >
+                <Gift className="w-3 h-3 text-amber-300" />
+                <span>ক্যাশব্যাক ও নিয়ম</span>
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1 text-[9.5px] font-black">
+              <button
+                type="button"
+                onClick={() => setStatusFilter('all')}
+                className={`px-2 py-1 rounded-lg cursor-pointer transition ${
+                  statusFilter === 'all' ? 'bg-white text-emerald-900' : 'text-emerald-100 hover:bg-white/10'
+                }`}
+              >
+                সব ({offers.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setStatusFilter('active')}
+                className={`px-2 py-1 rounded-lg cursor-pointer transition ${
+                  statusFilter === 'active' ? 'bg-emerald-400 text-slate-950' : 'text-emerald-100 hover:bg-white/10'
+                }`}
+              >
+                চালু ({activeOffersCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => setStatusFilter('inactive')}
+                className={`px-2 py-1 rounded-lg cursor-pointer transition ${
+                  statusFilter === 'inactive' ? 'bg-rose-500 text-white' : 'text-emerald-100 hover:bg-white/10'
+                }`}
+              >
+                বন্ধ ({inactiveOffersCount})
+              </button>
+            </div>
+          </div>
+
+          {/* EXACT OFFER CARDS LIST + INLINE ADMIN CONTROLS */}
+          <div className="space-y-2.5">
+            {filteredOffers.length === 0 ? (
+              <div className="text-center py-10 bg-white rounded-3xl border border-slate-200 p-6 space-y-3 shadow-xs">
+                <p className="text-xs font-bold text-slate-500">
+                  এই অপারেটর বা ফিল্টারের জন্য বর্তমানে কোনো অফার পাওয়া যায়নি।
+                </p>
+                <div className="flex items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedOperator('all');
+                      setSelectedCategory('all');
+                      setSearchQuery('');
+                      setStatusFilter('all');
+                    }}
+                    className="px-3 py-1.5 text-[11px] bg-slate-100 hover:bg-slate-200 text-slate-700 font-extrabold rounded-xl cursor-pointer"
+                  >
+                    সব ফিল্টার রিসেট
+                  </button>
+                  <button
+                    type="button"
+                    onClick={openAddOfferModal}
+                    className="px-3 py-1.5 text-[11px] bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold rounded-xl cursor-pointer flex items-center gap-1"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> নতুন অফার যোগ করুন
+                  </button>
+                </div>
+              </div>
+            ) : (
+              filteredOffers.map((off, idx) => {
+                const isActive = off.isActive !== false;
+                const regDisplay =
+                  off.regularPrice && Number(off.regularPrice) > 0
+                    ? Number(off.regularPrice)
+                    : off.commission && Number(off.commission) > 0
+                    ? Number(off.price) + Number(off.commission)
+                    : 0;
+
+                return (
+                  <div
+                    key={`${off.docId || off.id}-${idx}`}
+                    className={`bg-white border p-3.5 sm:p-4 rounded-3xl transition-all shadow-sm ${
+                      isActive ? 'border-slate-100' : 'border-rose-300 opacity-75 bg-rose-50/30'
+                    }`}
+                  >
+                    {/* Exact User-Panel Top Layout */}
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="space-y-1.5 flex-1 min-w-0 text-left">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span
+                            className={`text-[8.5px] font-black px-2 py-0.5 rounded-md uppercase tracking-wide shrink-0 ${OPERATOR_BADGE_CLASS(
+                              off.operator
+                            )}`}
+                          >
+                            {off.operator}
+                          </span>
+                          {off.isHot && (
+                            <span className="text-[8.5px] bg-rose-50 text-rose-600 font-extrabold px-1.5 py-0.5 rounded-md flex items-center gap-0.5 border border-rose-100">
+                              🔥 HOT
+                            </span>
+                          )}
+                          <span className="text-[8.5px] bg-slate-100 text-slate-500 font-bold px-1.5 py-0.5 rounded-md border border-slate-200 font-mono">
+                            {off.validity}
+                          </span>
+                          {!isActive && (
+                            <span className="text-[8.5px] bg-rose-600 text-white font-black px-1.5 py-0.5 rounded-md">
+                              বন্ধ আছে
+                            </span>
+                          )}
+                        </div>
+
+                        <h4 className="text-xs font-black text-slate-800 leading-snug line-clamp-2">{off.title}</h4>
+                      </div>
+
+                      <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
+                        {regDisplay > 0 && (
+                          <div className="text-right">
+                            <span className="text-[9.5px] text-slate-500 font-bold block">রেগুলার</span>
+                            <span className="text-xs font-black font-mono text-slate-800 line-through decoration-rose-500">
+                              ৳{regDisplay}
+                            </span>
+                          </div>
+                        )}
+                        <div className="text-right">
+                          <span className="text-[9.5px] text-slate-500 font-bold block">অফারে কিনুন</span>
+                          <strong className="text-sm font-black font-mono text-emerald-600 block">৳ {off.price}</strong>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => openEditOfferModal(off)}
+                          className="py-1.5 px-3 bg-gradient-to-r from-indigo-600 to-indigo-700 hover:from-indigo-700 hover:to-indigo-800 text-white font-extrabold rounded-xl text-[10.5px] transition cursor-pointer shadow-md select-none border border-indigo-600 active:scale-95"
+                        >
+                          এডিট
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Sleek Admin Control Bar (On/Off, Price -/+, Hot, Delete) */}
+                    <div className="mt-2.5 pt-2.5 border-t border-slate-100 flex items-center justify-between gap-1.5 flex-wrap">
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleToggleOfferActive(off)}
+                          className={`px-2.5 py-1 rounded-xl text-[10px] font-black flex items-center gap-1 transition cursor-pointer active:scale-95 border ${
+                            isActive
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                              : 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
+                          }`}
+                        >
+                          <Power className="w-3 h-3" />
+                          <span>{isActive ? 'চালু' : 'বন্ধ'}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => handleToggleOfferHot(off)}
+                          className={`px-2 py-1 rounded-xl text-[10px] font-black flex items-center gap-0.5 transition cursor-pointer border ${
+                            off.isHot
+                              ? 'bg-orange-50 text-orange-600 border-orange-200'
+                              : 'bg-slate-50 text-slate-400 border-slate-200 hover:text-slate-600'
+                          }`}
+                          title="হট ট্যাগ চালু/বন্ধ"
+                        >
+                          <Flame className="w-3 h-3" />
+                          <span>HOT</span>
+                        </button>
+                      </div>
+
+                      {/* Quick Price Adjust Stepper */}
+                      <div className="flex items-center gap-1">
+                        <span className="text-[9.5px] text-slate-400 font-bold mr-0.5">দাম:</span>
+                        <button
+                          type="button"
+                          onClick={() => handleQuickPriceStep(off, -5)}
+                          className="px-1.5 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg text-[10px] font-mono font-black cursor-pointer active:scale-95"
+                          title="৫ টাকা কমান"
+                        >
+                          -5
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleQuickPriceStep(off, -1)}
+                          className="p-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg cursor-pointer active:scale-95"
+                          title="১ টাকা কমান"
+                        >
+                          <Minus className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleQuickPriceStep(off, 1)}
+                          className="p-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg cursor-pointer active:scale-95"
+                          title="১ টাকা বাড়ান"
+                        >
+                          <Plus className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleQuickPriceStep(off, 5)}
+                          className="px-1.5 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded-lg text-[10px] font-mono font-black cursor-pointer active:scale-95"
+                          title="৫ টাকা বাড়ান"
+                        >
+                          +5
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteOffer(off)}
+                          className="ml-1 p-1.5 bg-rose-50 hover:bg-rose-600 text-rose-600 hover:text-white border border-rose-200 rounded-lg transition cursor-pointer active:scale-95"
+                          title="অফার ডিলিট করুন"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
         </div>
       </div>
 
-      {/* Main Dashboard */}
-      {!activeSection ? (
-        <div className="space-y-4">
-          {/* Top 4 Quick KPI Summary Boxes (Always 4 in one row) */}
-          <div className="grid grid-cols-4 gap-1.5 sm:gap-3">
-            <button
-              type="button"
-              onClick={() => setActiveSection('pending')}
-              className="bg-indigo-50/80 hover:bg-indigo-100/70 border border-indigo-200/80 rounded-xl sm:rounded-2xl p-2 sm:p-3.5 text-left shadow-2xs transition hover:shadow-md active:scale-98 cursor-pointer flex flex-col justify-between"
+      {/* ================================================================= */}
+      {/* MODAL 1: ADD / EDIT OFFER MODAL                                   */}
+      {/* ================================================================= */}
+      <AnimatePresence>
+        {activeModal === 'offer_form' && (
+          <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+            <motion.div
+              initial={{ y: '100%' }}
+              animate={{ y: 0 }}
+              exit={{ y: '100%' }}
+              transition={{ type: 'spring', damping: 26, stiffness: 220 }}
+              className="w-full max-w-md bg-white rounded-t-3xl sm:rounded-3xl overflow-hidden shadow-2xl max-h-[92vh] flex flex-col text-left"
             >
-              <p className="text-[8.5px] sm:text-[11px] font-black text-indigo-800 leading-tight line-clamp-2">
-                পেন্ডিং রিচার্জ রিকোয়েস্ট
-              </p>
-              <div className="mt-1 sm:mt-2 flex items-baseline gap-1 flex-wrap">
-                <span className="text-sm sm:text-2xl font-black text-slate-900 font-mono leading-none">{pendingRequestsCount}</span>
-                <span className="text-[8px] sm:text-xs font-black text-indigo-600">টি বাকি</span>
-              </div>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setActiveSection('offers')}
-              className="bg-emerald-50/80 hover:bg-emerald-100/70 border border-emerald-200/80 rounded-xl sm:rounded-2xl p-2 sm:p-3.5 text-left shadow-2xs transition hover:shadow-md active:scale-98 cursor-pointer flex flex-col justify-between"
-            >
-              <p className="text-[8.5px] sm:text-[11px] font-black text-emerald-800 leading-tight line-clamp-2">
-                সচল ইন্টারনেট ও মিনিট অফার
-              </p>
-              <div className="mt-1 sm:mt-2 flex items-baseline gap-1 flex-wrap">
-                <span className="text-sm sm:text-2xl font-black text-slate-900 font-mono leading-none">{totalOffersCount}</span>
-                <span className="text-[8px] sm:text-xs font-black text-emerald-600">টি লাইভ</span>
-              </div>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setActiveSection('cashback_rules')}
-              className="bg-purple-50/80 hover:bg-purple-100/70 border border-purple-200/80 rounded-xl sm:rounded-2xl p-2 sm:p-3.5 text-left shadow-2xs transition hover:shadow-md active:scale-98 cursor-pointer flex flex-col justify-between"
-            >
-              <p className="text-[8.5px] sm:text-[11px] font-black text-purple-800 leading-tight line-clamp-2">
-                সক্রিয় ক্যাশব্যাক অফার রুলস
-              </p>
-              <div className="mt-1 sm:mt-2 flex items-baseline gap-1 flex-wrap">
-                <span className="text-sm sm:text-2xl font-black text-slate-900 font-mono leading-none">{activeRulesCount}</span>
-                <span className="text-[8px] sm:text-xs font-black text-purple-600">টি সচল</span>
-              </div>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setActiveSection('notices')}
-              className="bg-amber-50/80 hover:bg-amber-100/70 border border-amber-200/80 rounded-xl sm:rounded-2xl p-2 sm:p-3.5 text-left shadow-2xs transition hover:shadow-md active:scale-98 cursor-pointer flex flex-col justify-between"
-            >
-              <p className="text-[8.5px] sm:text-[11px] font-black text-amber-800 leading-tight line-clamp-2">
-                টেলিকম সচল নোটিশ সংখ্যা
-              </p>
-              <div className="mt-1 sm:mt-2 flex items-baseline gap-1 flex-wrap">
-                <span className="text-sm sm:text-2xl font-black text-slate-900 font-mono leading-none">{totalNoticesCount}</span>
-                <span className="text-[8px] sm:text-xs font-black text-amber-600">টি বোর্ড</span>
-              </div>
-            </button>
-          </div>
-
-          {/* Core 5 Master Control Modules (Always 5 in one row) */}
-          <div>
-            <div className="flex justify-between items-center mb-2 gap-2">
-              <h3 className="text-xs sm:text-sm font-black text-slate-800 tracking-tight font-sans">টেলিকম এডমিন কন্ট্রোল প্যানেল (৫টি সেকশন)</h3>
-              <span className="text-[9.5px] sm:text-[10px] font-extrabold text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded-full border border-indigo-100 shrink-0">
-                সুসংগঠিত ও দ্রুত এক্সেস
-              </span>
-            </div>
-            
-            <div className="grid grid-cols-5 gap-1 sm:gap-2.5">
-              
-              {/* Box 1: Pending Requests & Approvals */}
-              <button
-                type="button"
-                onClick={() => setActiveSection('pending')}
-                className="group relative bg-white hover:bg-indigo-50/40 border border-slate-200/90 hover:border-indigo-500 rounded-xl sm:rounded-2xl p-1.5 sm:p-3.5 text-center sm:text-left transition-all duration-200 hover:shadow-md active:scale-98 cursor-pointer flex flex-col items-center sm:items-stretch justify-between min-h-[88px] sm:min-h-[126px] w-full"
-              >
-                <div className="flex flex-col sm:flex-row items-center sm:justify-between gap-1 w-full">
-                  <div className="w-7 h-7 sm:w-9 sm:h-9 rounded-lg sm:rounded-xl bg-gradient-to-br from-indigo-500 to-indigo-600 text-white flex items-center justify-center group-hover:scale-105 transition-all shrink-0 shadow-xs">
-                    <Clock className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-                  </div>
-                  {pendingRequestsCount > 0 ? (
-                    <span className="px-1 sm:px-2 py-0.5 bg-rose-500 text-white text-[7px] sm:text-[9.5px] font-black rounded-full animate-pulse flex items-center gap-0.5 shrink-0 max-w-full truncate">
-                      {pendingRequestsCount}টি
-                    </span>
-                  ) : (
-                    <span className="px-1 sm:px-2 py-0.5 bg-emerald-50 text-emerald-700 text-[7px] sm:text-[9.5px] font-bold rounded-full border border-emerald-200/60 shrink-0">
-                      সব শেষ
-                    </span>
-                  )}
+              <div className="bg-gradient-to-r from-[#0b6623] to-[#004d1a] text-white p-4 flex items-center justify-between shrink-0">
+                <div>
+                  <h3 className="text-sm font-black">{editingOffer ? 'অফার এডিট করুন' : 'নতুন প্যাকেজ / অফার যোগ করুন'}</h3>
+                  <p className="text-[10px] text-emerald-200 font-bold">সাবমিট করার সাথে সাথে ইউজার অ্যাপে লাইভ আপডেট হবে</p>
                 </div>
-                <div className="mt-1 sm:mt-2 min-w-0 w-full">
-                  <h4 className="text-[9px] sm:text-xs font-black text-slate-900 leading-[1.2] tracking-tight line-clamp-2">
-                    ১. পেন্ডিং রিকোয়েস্ট
-                  </h4>
-                  <p className="hidden sm:block text-[10px] text-slate-500 mt-0.5 font-medium line-clamp-1">
-                    ফ্লেক্সিলোড ও প্যাক অনুমোদন
-                  </p>
-                </div>
-                <div className="text-[7.5px] sm:text-[10px] text-indigo-600 font-extrabold mt-1 sm:mt-2 flex items-center justify-center sm:justify-start gap-0.5 group-hover:translate-x-0.5 transition shrink-0 truncate">
-                  <span className="sm:hidden">দেখুন ➜</span>
-                  <span className="hidden sm:inline">পেন্ডিং তালিকা দেখুন ➜</span>
-                </div>
-              </button>
-
-              {/* Box 2: Offers & Packages */}
-              <button
-                type="button"
-                onClick={() => setActiveSection('offers')}
-                className="group relative bg-white hover:bg-emerald-50/40 border border-slate-200/90 hover:border-emerald-500 rounded-xl sm:rounded-2xl p-1.5 sm:p-3.5 text-center sm:text-left transition-all duration-200 hover:shadow-md active:scale-98 cursor-pointer flex flex-col items-center sm:items-stretch justify-between min-h-[88px] sm:min-h-[126px] w-full"
-              >
-                <div className="flex flex-col sm:flex-row items-center sm:justify-between gap-1 w-full">
-                  <div className="w-7 h-7 sm:w-9 sm:h-9 rounded-lg sm:rounded-xl bg-gradient-to-br from-emerald-500 to-teal-600 text-white flex items-center justify-center group-hover:scale-105 transition-all shrink-0 shadow-xs">
-                    <Plus className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-                  </div>
-                  <span className="px-1 sm:px-2 py-0.5 bg-emerald-50 text-emerald-700 text-[7px] sm:text-[9.5px] font-extrabold rounded-full border border-emerald-200/60 shrink-0 max-w-full truncate">
-                    {totalOffersCount}টি লাইভ
-                  </span>
-                </div>
-                <div className="mt-1 sm:mt-2 min-w-0 w-full">
-                  <h4 className="text-[9px] sm:text-xs font-black text-slate-900 leading-[1.2] tracking-tight line-clamp-2">
-                    ২. অফার ও ড্রাইভ প্যাক
-                  </h4>
-                  <p className="hidden sm:block text-[10px] text-slate-500 mt-0.5 font-medium line-clamp-1">
-                    ইন্টারনেট, মিনিট ও বান্ডেল প্যাক
-                  </p>
-                </div>
-                <div className="text-[7.5px] sm:text-[10px] text-emerald-600 font-extrabold mt-1 sm:mt-2 flex items-center justify-center sm:justify-start gap-0.5 group-hover:translate-x-0.5 transition shrink-0 truncate">
-                  <span className="sm:hidden">অফার ➜</span>
-                  <span className="hidden sm:inline">অফার ম্যানেজমেন্ট ➜</span>
-                </div>
-              </button>
-
-              {/* Box 3: Master Commission & Cashback Settings */}
-              <button
-                type="button"
-                onClick={() => setActiveSection('rates')}
-                className="group relative bg-white hover:bg-violet-50/40 border border-slate-200/90 hover:border-violet-500 rounded-xl sm:rounded-2xl p-1.5 sm:p-3.5 text-center sm:text-left transition-all duration-200 hover:shadow-md active:scale-98 cursor-pointer flex flex-col items-center sm:items-stretch justify-between min-h-[88px] sm:min-h-[126px] w-full"
-              >
-                <div className="flex flex-col sm:flex-row items-center sm:justify-between gap-1 w-full">
-                  <div className="w-7 h-7 sm:w-9 sm:h-9 rounded-lg sm:rounded-xl bg-gradient-to-br from-violet-500 to-purple-600 text-white flex items-center justify-center group-hover:scale-105 transition-all shrink-0 shadow-xs">
-                    <Gift className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-                  </div>
-                  <span className="px-1 sm:px-2 py-0.5 bg-violet-50 text-violet-700 text-[7px] sm:text-[9.5px] font-extrabold rounded-full border border-violet-200/60 shrink-0 max-w-full truncate">
-                    কমিশন
-                  </span>
-                </div>
-                <div className="mt-1 sm:mt-2 min-w-0 w-full">
-                  <h4 className="text-[9px] sm:text-xs font-black text-slate-900 leading-[1.2] tracking-tight line-clamp-2">
-                    ৩. কমিশন ও ক্যাশব্যাক
-                  </h4>
-                  <p className="hidden sm:block text-[10px] text-slate-500 mt-0.5 font-medium line-clamp-1">
-                    ডিফল্ট রেট %, স্ল্যাব ও ক্যাশব্যাক
-                  </p>
-                </div>
-                <div className="text-[7.5px] sm:text-[10px] text-violet-600 font-extrabold mt-1 sm:mt-2 flex items-center justify-center sm:justify-start gap-0.5 group-hover:translate-x-0.5 transition shrink-0 truncate">
-                  <span className="sm:hidden">সেটআপ ➜</span>
-                  <span className="hidden sm:inline">কমিশন সেটআপ ➜</span>
-                </div>
-              </button>
-
-              {/* Box 4: Notices, Banners & Scrolling Ticker */}
-              <button
-                type="button"
-                onClick={() => setActiveSection('notices')}
-                className="group relative bg-white hover:bg-amber-50/40 border border-slate-200/90 hover:border-amber-500 rounded-xl sm:rounded-2xl p-1.5 sm:p-3.5 text-center sm:text-left transition-all duration-200 hover:shadow-md active:scale-98 cursor-pointer flex flex-col items-center sm:items-stretch justify-between min-h-[88px] sm:min-h-[126px] w-full"
-              >
-                <div className="flex flex-col sm:flex-row items-center sm:justify-between gap-1 w-full">
-                  <div className="w-7 h-7 sm:w-9 sm:h-9 rounded-lg sm:rounded-xl bg-gradient-to-br from-amber-500 to-orange-600 text-white flex items-center justify-center group-hover:scale-105 transition-all shrink-0 shadow-xs">
-                    <Megaphone className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-                  </div>
-                  <span className="px-1 sm:px-2 py-0.5 bg-amber-50 text-amber-700 text-[7px] sm:text-[9.5px] font-extrabold rounded-full border border-amber-200/60 shrink-0 max-w-full truncate">
-                    নোটিশ
-                  </span>
-                </div>
-                <div className="mt-1 sm:mt-2 min-w-0 w-full">
-                  <h4 className="text-[9px] sm:text-xs font-black text-slate-900 leading-[1.2] tracking-tight line-clamp-2">
-                    ৪. নোটিশ ও ব্যানার
-                  </h4>
-                  <p className="hidden sm:block text-[10px] text-slate-500 mt-0.5 font-medium line-clamp-1">
-                    স্ক্রলিং ঘোষণা ও প্রোমো ব্যানার
-                  </p>
-                </div>
-                <div className="text-[7.5px] sm:text-[10px] text-amber-600 font-extrabold mt-1 sm:mt-2 flex items-center justify-center sm:justify-start gap-0.5 group-hover:translate-x-0.5 transition shrink-0 truncate">
-                  <span className="sm:hidden">বোর্ড ➜</span>
-                  <span className="hidden sm:inline">পাবলিশার বোর্ড ➜</span>
-                </div>
-              </button>
-
-              {/* Box 5: Transactions History & Member Wallet Adjust */}
-              <button
-                type="button"
-                onClick={() => setActiveSection('history')}
-                className="group relative bg-white hover:bg-blue-50/40 border border-slate-200/90 hover:border-blue-500 rounded-xl sm:rounded-2xl p-1.5 sm:p-3.5 text-center sm:text-left transition-all duration-200 hover:shadow-md active:scale-98 cursor-pointer flex flex-col items-center sm:items-stretch justify-between min-h-[88px] sm:min-h-[126px] w-full"
-              >
-                <div className="flex flex-col sm:flex-row items-center sm:justify-between gap-1 w-full">
-                  <div className="w-7 h-7 sm:w-9 sm:h-9 rounded-lg sm:rounded-xl bg-gradient-to-br from-blue-600 to-indigo-700 text-white flex items-center justify-center group-hover:scale-105 transition-all shrink-0 shadow-xs">
-                    <FileText className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-                  </div>
-                  <span className="px-1 sm:px-2 py-0.5 bg-blue-50 text-blue-700 text-[7px] sm:text-[9.5px] font-extrabold rounded-full border border-blue-200/60 shrink-0 max-w-full truncate">
-                    খতিয়ান
-                  </span>
-                </div>
-                <div className="mt-1 sm:mt-2 min-w-0 w-full">
-                  <h4 className="text-[9px] sm:text-xs font-black text-slate-900 leading-[1.2] tracking-tight line-clamp-2">
-                    ৫. ইতিহাস ও ব্যালেন্স
-                  </h4>
-                  <p className="hidden sm:block text-[10px] text-slate-500 mt-0.5 font-medium line-clamp-1">
-                    ট্রানজেকশন লগস ও ব্যালেন্স এডিটর
-                  </p>
-                </div>
-                <div className="text-[7.5px] sm:text-[10px] text-blue-600 font-extrabold mt-1 sm:mt-2 flex items-center justify-center sm:justify-start gap-0.5 group-hover:translate-x-0.5 transition shrink-0 truncate">
-                  <span className="sm:hidden">হিসাব ➜</span>
-                  <span className="hidden sm:inline">হিসাব ও সমন্বয় ➜</span>
-                </div>
-              </button>
-
-            </div>
-          </div>
-
-          {/* Comprehensive 20-Card Telecom Audit & Stats Matrix (4 per row mobile, 5 per row desktop) */}
-          <div className="space-y-2">
-            <div className="flex items-center justify-between px-1">
-              <h3 className="text-xs font-black text-slate-800 flex items-center gap-1.5 uppercase tracking-wide">
-                <span>📊</span> BNB টেলিকম বিস্তারিত অডিট ও হিসাব মেট্রিক্স (২০টি সেকশন)
-              </h3>
-              <span className="text-[9.5px] sm:text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200 shrink-0">
-                রিয়েল-টাইম সিঙ্কড
-              </span>
-            </div>
-
-            <div className="grid grid-cols-4 sm:grid-cols-5 gap-1 sm:gap-2">
-              {[
-                { label: '১. মোট লেনদেন', val: `৳${localTransactions.filter((t: any) => (t.type||'').toLowerCase().includes('recharge') || (t.category||'').toLowerCase().includes('recharge') || t.isAutoRecharge).reduce((s, t) => s + Number(t.amount || t.bdtAmount || 0), 0).toLocaleString('bn-BD')}`, sub: `${localTransactions.filter((t: any) => (t.type||'').toLowerCase().includes('recharge') || (t.category||'').toLowerCase().includes('recharge') || t.isAutoRecharge).length}টি লেনদেন`, bg: 'bg-emerald-50/80 border-emerald-200 text-emerald-950', icon: '📥' },
-                { label: '২. সফল রিচার্জ', val: `৳${localTransactions.filter((t: any) => ((t.type||'').toLowerCase().includes('recharge') || (t.category||'').toLowerCase().includes('recharge') || t.isAutoRecharge) && (t.status === 'success' || t.status === 'approved')).reduce((s, t) => s + Number(t.amount || t.bdtAmount || 0), 0).toLocaleString('bn-BD')}`, sub: `${localTransactions.filter((t: any) => ((t.type||'').toLowerCase().includes('recharge') || (t.category||'').toLowerCase().includes('recharge') || t.isAutoRecharge) && (t.status === 'success' || t.status === 'approved')).length}টি সফল`, bg: 'bg-teal-50/80 border-teal-200 text-teal-950', icon: '✅' },
-                { label: '৩. পেন্ডিং', val: `${pendingRequestsCount}টি`, sub: 'অপেক্ষমাণ', bg: 'bg-amber-50/80 border-amber-200 text-amber-950', icon: '⏳' },
-                { label: '৪. ব্যর্থ / বাতিল', val: `৳${localTransactions.filter((t: any) => ((t.type||'').toLowerCase().includes('recharge') || (t.category||'').toLowerCase().includes('recharge') || t.isAutoRecharge) && (t.status === 'rejected' || t.status === 'failed')).reduce((s, t) => s + Number(t.amount || t.bdtAmount || 0), 0).toLocaleString('bn-BD')}`, sub: `${localTransactions.filter((t: any) => ((t.type||'').toLowerCase().includes('recharge') || (t.category||'').toLowerCase().includes('recharge') || t.isAutoRecharge) && (t.status === 'rejected' || t.status === 'failed')).length}টি বাতিল`, bg: 'bg-rose-50/80 border-rose-200 text-rose-950', icon: '❌' },
-                { label: '৫. ফ্লেক্সিলোড', val: `৳${localTransactions.filter((t: any) => ((t.type||'').toLowerCase().includes('recharge') || (t.category||'').toLowerCase().includes('recharge') || t.isAutoRecharge) && !(t.description||'').toLowerCase().includes('alap') && !(t.description||'').toLowerCase().includes('brilliant')).reduce((s, t) => s + Number(t.amount || t.bdtAmount || 0), 0).toLocaleString('bn-BD')}`, sub: 'সাধারণ রিচার্জ', bg: 'bg-sky-50/80 border-sky-200 text-sky-950', icon: '📱' },
-                { label: '৬. আলাপ রিচার্জ', val: `৳${localTransactions.filter((t: any) => (t.description||'').toLowerCase().includes('alap') || (t.description||'').toLowerCase().includes('আলাপ')).reduce((s, t) => s + Number(t.amount || t.bdtAmount || 0), 0).toLocaleString('bn-BD')}`, sub: 'আলাপ অ্যাপ', bg: 'bg-indigo-50/80 border-indigo-200 text-indigo-950', icon: '📞' },
-                { label: '৭. ব্রিলিয়ান্ট', val: `৳${localTransactions.filter((t: any) => (t.description||'').toLowerCase().includes('brilliant') || (t.description||'').toLowerCase().includes('ব্রিলিয়ান্ট')).reduce((s, t) => s + Number(t.amount || t.bdtAmount || 0), 0).toLocaleString('bn-BD')}`, sub: 'কলিং অ্যাপ', bg: 'bg-violet-50/80 border-violet-200 text-violet-950', icon: '🌐' },
-                { label: '৮. এমবি প্যাক', val: `৳${localTransactions.filter((t: any) => (t.description||'').toLowerCase().includes('mb') || (t.description||'').toLowerCase().includes('internet')).reduce((s, t) => s + Number(t.amount || t.bdtAmount || 0), 0).toLocaleString('bn-BD')}`, sub: 'ডাটা প্যাক', bg: 'bg-blue-50/80 border-blue-200 text-blue-950', icon: '📶' },
-                { label: '৯. মিনিট প্যাক', val: `৳${localTransactions.filter((t: any) => (t.description||'').toLowerCase().includes('minute') || (t.description||'').toLowerCase().includes('মিনিট')).reduce((s, t) => s + Number(t.amount || t.bdtAmount || 0), 0).toLocaleString('bn-BD')}`, sub: 'টকটাইম প্যাক', bg: 'bg-cyan-50/80 border-cyan-200 text-cyan-950', icon: '⏱️' },
-                { label: '১০. ড্রাইভ অফার', val: `৳${localTransactions.filter((t: any) => (t.description||'').toLowerCase().includes('drive') || (t.description||'').toLowerCase().includes('ড্রাইভ')).reduce((s, t) => s + Number(t.amount || t.bdtAmount || 0), 0).toLocaleString('bn-BD')}`, sub: 'স্পেশাল অফার', bg: 'bg-fuchsia-50/80 border-fuchsia-200 text-fuchsia-950', icon: '⚡' },
-                { label: '১১. এক্সচেঞ্জ', val: `৳${localTransactions.filter((t: any) => (t.description||'').toLowerCase().includes('exchange') || (t.type||'').toLowerCase().includes('exchange')).reduce((s, t) => s + Number(t.amount || t.bdtAmount || 0), 0).toLocaleString('bn-BD')}`, sub: 'ট্রান্সফার', bg: 'bg-purple-50/80 border-purple-200 text-purple-950', icon: '🔄' },
-                { label: '১২. নিট লাভ', val: `৳${localTransactions.filter((t: any) => t.status === 'success' || t.status === 'approved').reduce((s, t: any) => s + Number(t.commission || t.profit || Number(t.amount || 0) * 0.02 || 0), 0).toLocaleString('bn-BD')}`, sub: 'কমিশন/লাভ', bg: 'bg-emerald-100/90 border-emerald-300 text-emerald-950 font-black', icon: '💰' },
-                { label: '১৩. ক্যাশব্যাক', val: `৳${localTransactions.filter((t: any) => t.cashback || t.rechargeCashback).reduce((s, t: any) => s + Number(t.cashback || t.rechargeCashback || 0), 0).toLocaleString('bn-BD')}`, sub: 'সদস্য বোনাস', bg: 'bg-amber-100/90 border-amber-300 text-amber-950', icon: '🎁' },
-                { label: '১৪. সচল অফার', val: `${totalOffersCount}টি`, sub: 'লাইভ ডিল', bg: 'bg-teal-100/80 border-teal-300 text-teal-950', icon: '🏷️' },
-                { label: '১৫. রুলস সংখ্যা', val: `${activeRulesCount}টি`, sub: 'স্লাব ও রুলস', bg: 'bg-indigo-100/80 border-indigo-300 text-indigo-950', icon: '⚙️' },
-                { label: '১৬. নোটিশ বোর্ড', val: `${totalNoticesCount}টি`, sub: 'সচল ঘোষণা', bg: 'bg-amber-50 border-amber-200 text-amber-950', icon: '📢' },
-                { label: '১৭. সমন্বয় লগ', val: `${localTransactions.length}টি`, sub: 'মোট রেকর্ড', bg: 'bg-slate-100 border-slate-300 text-slate-900', icon: '📊' },
-                { label: '১৮. গেটওয়ে', val: '24/7 সচল', sub: 'অটো সিস্টেম', bg: 'bg-emerald-50 border-emerald-200 text-emerald-950', icon: '🟢' },
-                { label: '১৯. দৈনিক ট্রাফিক', val: `${localTransactions.filter((t: any) => t.date === new Date().toLocaleDateString('bn-BD')).length}টি`, sub: 'আজকের সংখ্যা', bg: 'bg-blue-50 border-blue-200 text-blue-950', icon: '📈' },
-                { label: '২০. কমিশন রেট', val: `${mobRechargePct}%`, sub: 'ডিফল্ট হার', bg: 'bg-purple-50 border-purple-200 text-purple-950', icon: '💎' }
-              ].map((card, idx) => (
-                <div
-                  key={idx}
-                  className={`border rounded-xl sm:rounded-2xl p-1.5 sm:p-2.5 shadow-2xs flex flex-col justify-between transition hover:shadow-md ${card.bg}`}
+                <button
+                  type="button"
+                  onClick={() => setActiveModal(null)}
+                  className="p-1.5 bg-white/15 hover:bg-white/25 rounded-full cursor-pointer"
                 >
-                  <div className="flex items-center justify-between gap-0.5 text-slate-600 mb-0.5">
-                    <span className="text-[8px] sm:text-[10px] font-black truncate">{card.label}</span>
-                    <span className="text-[10px] sm:text-sm shrink-0">{card.icon}</span>
-                  </div>
-                  <p className="text-[10.5px] sm:text-sm font-black font-mono tracking-tight my-0.5 truncate">
-                    {card.val}
-                  </p>
-                  <span className="text-[7.5px] sm:text-[9px] font-bold opacity-80 block truncate">{card.sub}</span>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      ) : (
-        <div className="bg-slate-50 rounded-3xl p-1 md:p-2 border border-slate-200/60 shadow-sm">
-          
-          {/* Sub-navigation bar if inside related master rules & settings sections */}
-          {(['rates', 'slabs', 'cashback_rules', 'operators', 'categories', 'services', 'money_exchange_admin'].includes(activeSection || '')) && (
-            <div className="bg-violet-900/90 text-white p-2.5 rounded-2xl mb-4 flex items-center gap-2 overflow-x-auto">
-              <span className="text-xs font-black text-amber-300 shrink-0 px-2">কমিশন ও নিয়মকানুনঃ</span>
-              <button
-                type="button"
-                onClick={() => setActiveSection('rates')}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer whitespace-nowrap ${activeSection === 'rates' ? 'bg-amber-400 text-slate-950 font-black shadow-sm' : 'bg-violet-800/80 hover:bg-violet-700 text-violet-100'}`}
-              >
-                📊 ডিফল্ট কমিশন (%)
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveSection('slabs')}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer whitespace-nowrap ${activeSection === 'slabs' ? 'bg-amber-400 text-slate-950 font-black shadow-sm' : 'bg-violet-800/80 hover:bg-violet-700 text-violet-100'}`}
-              >
-                🏷️ কুইক রিচার্জ স্ল্যাব
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveSection('cashback_rules')}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer whitespace-nowrap ${activeSection === 'cashback_rules' ? 'bg-amber-400 text-slate-950 font-black shadow-sm' : 'bg-violet-800/80 hover:bg-violet-700 text-violet-100'}`}
-              >
-                🎁 ক্যাশব্যাক অফার রুলস
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveSection('operators')}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer whitespace-nowrap ${activeSection === 'operators' ? 'bg-amber-400 text-slate-950 font-black shadow-sm' : 'bg-violet-800/80 hover:bg-violet-700 text-violet-100'}`}
-              >
-                📶 অপারেটর ক্যাশব্যাক
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveSection('categories')}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer whitespace-nowrap ${activeSection === 'categories' ? 'bg-amber-400 text-slate-950 font-black shadow-sm' : 'bg-violet-800/80 hover:bg-violet-700 text-violet-100'}`}
-              >
-                ⚙️ অপারেটর ক্যাটাগরি
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveSection('services')}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer whitespace-nowrap ${activeSection === 'services' ? 'bg-amber-400 text-slate-950 font-black shadow-sm' : 'bg-violet-800/80 hover:bg-violet-700 text-violet-100'}`}
-              >
-                🎨 সার্ভিস ও হেল্পলাইন
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveSection('money_exchange_admin')}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer whitespace-nowrap ${activeSection === 'money_exchange_admin' ? 'bg-amber-400 text-slate-950 font-black shadow-sm' : 'bg-violet-800/80 hover:bg-violet-700 text-violet-100'}`}
-              >
-                💸 মানি এক্সচেঞ্জ রেট
-              </button>
-            </div>
-          )}
-
-          {(['notices', 'ticker', 'banners'].includes(activeSection || '')) && (
-            <div className="bg-amber-900/90 text-white p-2.5 rounded-2xl mb-4 flex items-center gap-2 overflow-x-auto">
-              <span className="text-xs font-black text-amber-300 shrink-0 px-2">নোটিশ ও প্রমোশনঃ</span>
-              <button
-                type="button"
-                onClick={() => setActiveSection('notices')}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer whitespace-nowrap ${activeSection === 'notices' ? 'bg-amber-400 text-slate-950 font-black shadow-sm' : 'bg-amber-800/80 hover:bg-amber-700 text-amber-100'}`}
-              >
-                📢 লাইভ নোটিশ বোর্ড
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveSection('ticker')}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer whitespace-nowrap ${activeSection === 'ticker' ? 'bg-amber-400 text-slate-950 font-black shadow-sm' : 'bg-amber-800/80 hover:bg-amber-700 text-amber-100'}`}
-              >
-                📣 স্ক্রলিং এনাউন্সমেন্ট
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveSection('banners')}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer whitespace-nowrap ${activeSection === 'banners' ? 'bg-amber-400 text-slate-950 font-black shadow-sm' : 'bg-amber-800/80 hover:bg-amber-700 text-amber-100'}`}
-              >
-                🖼️ প্রমোশন ব্যানার স্লাইডার
-              </button>
-            </div>
-          )}
-
-          {(['history', 'adjust_balance'].includes(activeSection || '')) && (
-            <div className="bg-slate-900 text-white p-2.5 rounded-2xl mb-4 flex items-center gap-2 overflow-x-auto">
-              <span className="text-xs font-black text-amber-300 shrink-0 px-2">খতিয়ান ও ব্যালেন্সঃ</span>
-              <button
-                type="button"
-                onClick={() => setActiveSection('history')}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer whitespace-nowrap ${activeSection === 'history' ? 'bg-amber-400 text-slate-950 font-black shadow-sm' : 'bg-slate-800 hover:bg-slate-700 text-slate-200'}`}
-              >
-                📜 লেনদেনের ইতিহাস ও লগস
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveSection('adjust_balance')}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer whitespace-nowrap ${activeSection === 'adjust_balance' ? 'bg-amber-400 text-slate-950 font-black shadow-sm' : 'bg-slate-800 hover:bg-slate-700 text-slate-200'}`}
-              >
-                💸 মেম্বার ওয়ালেট এড/মাইনাস
-              </button>
-            </div>
-          )}
-          
-          {/* Back Navigation Header */}
-          <div className="bg-white rounded-2xl p-4.5 mb-6 shadow-2xs border border-slate-100 flex items-center justify-between gap-3 flex-wrap">
-            <div className="flex items-center gap-3">
-              <button
-                onClick={() => setActiveSection(null)}
-                className="p-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl transition font-black active:scale-95 cursor-pointer"
-                title="ড্যাশবোর্ডে ফিরে যান"
-              >
-                <ArrowLeft className="w-4 h-4" />
-              </button>
-              <div>
-                <h3 className="text-base font-black text-indigo-950">
-                  {activeSection === 'pending' && '📋 পেন্ডিং রিচার্জ ও বিল রিকোয়েস্ট অনুমোদন'}
-                  {activeSection === 'offers' && '📱 সচল ব্রডব্যান্ড ও মোবাইল রিচার্জ অফারস'}
-                  {activeSection === 'slabs' && '📊 ৪টি কাস্টম রিচার্জ স্ল্যাব সেটিংস'}
-                  {activeSection === 'operators' && '📶 অপারেটর ভিত্তিক ক্যাশব্যাক পার্সেন্টেজ'}
-                  {activeSection === 'cashback_rules' && '🎁 মোবাইল রিচার্জ ভিত্তিক অতিরিক্ত ক্যাশব্যাক অফার'}
-                  {activeSection === 'adjust_balance' && '💸 মেম্বার ওয়ালেট সমন্বয় ও বোনাস যোগ'}
-                  {activeSection === 'notices' && '📢 টেলিকম স্ক্রিন লাইভ নোটিশ বোর্ড'}
-                  {activeSection === 'history' && '📜 টেলিকম লেনদেনের বিস্তারিত ইতিহাস ও লগস'}
-                  {activeSection === 'banners' && '🖼️ টেলিকম ব্যানার স্লাইডার কনফিগারেশন'}
-                  {activeSection === 'ticker' && '📣 স্ক্রলিং ঘোষণা ও রানিং নোটিশ এডিটর'}
-                  {activeSection === 'categories' && '⚙️ নেটওয়ার্ক অপারেটর ক্যাটাগরি ম্যানেজার'}
-                  {activeSection === 'rates' && '💹 রিচার্জ কমিশন ও ডিফল্ট রেট পার্সেন্টেজ'}
-                  {activeSection === 'services' && '🎨 টেলিকম ৮টি সার্ভিস বাটন টাইটেল, আইকন ও লোগো ম্যানেজার'}
-                  {activeSection === 'money_exchange_admin' && '💸 মানি এক্সচেঞ্জ কারেন্সি রেট ও সম্পূর্ণ কন্ট্রোল প্যানেল'}
-                </h3>
-                <p className="text-[11px] text-slate-550 mt-0.5 font-medium leading-relaxed">
-                  {activeSection === 'pending' && 'গ্রাহকদের ফ্লেক্সিলোড ও ইউটিলিটি বিল পেমেন্ট রিকোয়েস্ট চেক ও দ্রুত একশনে অনুমোদন করুন।'}
-                  {activeSection === 'offers' && 'নতুন ইন্টারনেট ও কল প্যাক আপলোড বা পূর্বে আপলোডকৃত যেকোনো প্যাক ডিলিট করতে পারেন।'}
-                  {activeSection === 'slabs' && 'মেম্বারদের মোবাইল রিচার্জ স্ক্রিনে প্রদর্শিত ৪টি কাস্টম স্ল্যাব বাটন ও স্ল্যাব ক্যাশব্যাক কনফিগ করুন।'}
-                  {activeSection === 'operators' && 'জিপি, রবি, এয়ারটেল, বাংলালিংক, টেলিটক ও স্কিটো এর ক্যাশব্যাক আলাদাভাবে এডিট করুন।'}
-                  {activeSection === 'cashback_rules' && 'নির্দিষ্ট টাকার রিচার্জে মেম্বাররা কত টাকা কমিশন ক্যাশব্যাক পাবেন তা এখান থেকে সেট করুন।'}
-                  {activeSection === 'adjust_balance' && 'সদস্যের মেইন ব্যালেন্স বা রিচার্জ ব্যালেন্সে সরাসরি চার্জ কর্তন বা ক্যাশব্যাক বোনাস প্রদান।'}
-                  {activeSection === 'notices' && 'টেলিকম অফার স্ক্রিনের উপরের সতর্কবার্তা পোস্ট করুন।'}
-                  {activeSection === 'history' && 'সফল, পেন্ডিং বা রিজেক্ট হওয়া সকল টেলিকম ট্রানজেকশন ফিল্টার বা সার্চ করতে পারেন।'}
-                  {activeSection === 'banners' && 'ইউজারদের টেলিকম ড্যাশবোর্ডের উপরে প্রদর্শিত প্রমোশনাল ব্যানার বা স্লাইড সমূহ পরিচালনা করুন।'}
-                  {activeSection === 'ticker' && 'টেলিকম স্ক্রিনে রানিং স্ক্রলিং লাল/সবুজ সতর্কবার্তা এবং এনাউন্সমেন্ট টেক্সট এডিট করুন।'}
-                  {activeSection === 'categories' && 'ইউজার রিচার্জ পেজে প্রদর্শিত সিম নেটওয়ার্ক অপারেটর ক্যাটাগরি বাটন সমূহ সংযোজন ও বিয়োজন।'}
-                  {activeSection === 'rates' && 'মোবাইল রিচার্জ, আলাপ VoIP এবং ব্রিলিয়ান্ট রিচার্জের জন্য ডিফল্ট লাভ কমিশন হার (%) সেট করুন।'}
-                  {activeSection === 'services' && 'মোবাইল রিচার্জ, আলাপ, ব্রিলিয়ান্ট, মানি এক্সচেঞ্জ ও কুইক অ্যাকশন বাটনগুলোর টাইটেল ও আইকন পরিবর্তন করুন।'}
-                  {activeSection === 'money_exchange_admin' && 'মালয়েশিয়া, সৌদি আরব, ইউএই, কাতার, কুয়েত, ওমান, ইউএসডি সহ বিভিন্ন দেশের কারেন্সি রেট ও বোনাস এডিট করুন।'}
-                </p>
+                  <X className="w-4 h-4" />
+                </button>
               </div>
-            </div>
-            
-            {/* Action Indicators */}
-            <div className="flex gap-2 font-mono text-[10px]">
-              <span className="px-3.5 py-1.5 bg-indigo-50 text-indigo-700 font-extrabold rounded-lg uppercase tracking-wide">
-                Section ID: {activeSection}
-              </span>
-            </div>
-          </div>
 
-          {/* Render Active Section Content */}
-          <div className="p-2 md:p-4 bg-white rounded-2xl border border-slate-100 min-h-[300px]">
-            
-            {/* SECTION 1: PENDING REQUESTS APPROVAL */}
-            {activeSection === 'pending' && (
-              <div className="space-y-4">
-                <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center pb-2 border-b border-slate-100 gap-2">
+              <form onSubmit={handleSaveOffer} className="p-4 space-y-3.5 overflow-y-auto flex-1 text-xs">
+                <div>
+                  <label className="block text-[10.5px] font-black text-slate-600 mb-1">প্যাকেজ / অফারের নাম *</label>
+                  <input
+                    type="text"
+                    required
+                    value={offerTitle}
+                    onChange={(e) => setOfferTitle(e.target.value)}
+                    placeholder="যেমন: এয়ারটেল ৫০ জিবি ৫০০ মিনিট"
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl font-bold focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
                   <div>
-                    <h4 className="text-xs font-black text-slate-700 uppercase tracking-wide">পেন্ডিং আবেদন তালিকা ({pendingRequests.length} টি)</h4>
-                    <p className="text-[10px] text-slate-400">টেলিকমের বিভিন্ন ক্যাটাগরির পেন্ডিং আবেদন আলাদাভাবে পরিচালনা করুন</p>
+                    <label className="block text-[10.5px] font-black text-slate-600 mb-1">অপারেটর *</label>
+                    <select
+                      value={offerOperator}
+                      onChange={(e) => setOfferOperator(e.target.value)}
+                      className="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl font-bold focus:outline-none focus:border-indigo-500"
+                    >
+                      {(categoriesList.length ? categoriesList : DEFAULT_OPERATORS).map((op) => (
+                        <option key={op.id} value={op.id}>
+                          {op.label}
+                        </option>
+                      ))}
+                    </select>
                   </div>
-                  <span className="text-[10px] bg-amber-50 text-amber-700 font-black px-2.5 py-1 rounded-md shrink-0">আপগ্রেডঃ রিয়েল-টাইম সিঙ্ক</span>
+                  <div>
+                    <label className="block text-[10.5px] font-black text-slate-600 mb-1">ক্যাটাগরি *</label>
+                    <select
+                      value={offerCategory}
+                      onChange={(e) => setOfferCategory(e.target.value as any)}
+                      className="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl font-bold focus:outline-none focus:border-indigo-500"
+                    >
+                      <option value="internet">ডাটা প্যাক (Internet)</option>
+                      <option value="minute">মিনিট প্যাক (Minute)</option>
+                      <option value="bundle">বান্ডেল অফার (Bundle)</option>
+                    </select>
+                  </div>
                 </div>
 
-                {/* Sub-tab selection bar for Telecom Pending (Moved ABOVE the report box) */}
-                <div className="flex flex-wrap gap-1.5 p-1 bg-slate-100 rounded-2xl border border-slate-200/80">
+                <div className="grid grid-cols-3 gap-2.5">
+                  <div>
+                    <label className="block text-[10.5px] font-black text-slate-600 mb-1">মেয়াদ *</label>
+                    <input
+                      type="text"
+                      required
+                      value={offerValidity}
+                      onChange={(e) => setOfferValidity(e.target.value)}
+                      placeholder="30 দিন"
+                      className="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl font-bold focus:outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10.5px] font-black text-slate-600 mb-1">রেগুলার দাম (৳)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={offerRegularPrice}
+                      onChange={(e) => setOfferRegularPrice(e.target.value)}
+                      placeholder="599"
+                      className="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl font-mono font-bold focus:outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10.5px] font-black text-emerald-700 mb-1">অফার দাম (৳) *</label>
+                    <input
+                      type="number"
+                      required
+                      min={1}
+                      value={offerPrice}
+                      onChange={(e) => setOfferPrice(e.target.value)}
+                      placeholder="550"
+                      className="w-full px-3 py-2.5 bg-emerald-50 border border-emerald-300 rounded-xl font-mono font-black text-emerald-800 focus:outline-none focus:border-emerald-600"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[10.5px] font-black text-slate-600 mb-1">বিশেষ শর্ত বা নোট (ঐচ্ছিক)</label>
+                  <input
+                    type="text"
+                    value={offerNote}
+                    onChange={(e) => setOfferNote(e.target.value)}
+                    placeholder="যেমন: শুধুমাত্র প্রিপেইড সিমের জন্য"
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl font-bold focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5 pt-1">
                   <button
                     type="button"
-                    onClick={() => setPendingSubTab('all')}
-                    className={`px-3 py-1.5 rounded-xl text-xs font-black transition-all cursor-pointer flex items-center gap-1.5 ${
-                      pendingSubTab === 'all'
-                        ? 'bg-indigo-600 text-white shadow-sm'
-                        : 'text-slate-600 hover:bg-slate-200/60'
+                    onClick={() => setOfferIsActive(!offerIsActive)}
+                    className={`p-2.5 rounded-xl border font-black flex items-center justify-center gap-1.5 cursor-pointer transition ${
+                      offerIsActive
+                        ? 'bg-emerald-50 border-emerald-300 text-emerald-700'
+                        : 'bg-rose-50 border-rose-300 text-rose-700'
                     }`}
                   >
-                    <span>📂 সকল পেন্ডিং</span>
-                    <span className={`px-1.5 py-0.5 text-[9px] rounded-md font-mono ${
-                      pendingSubTab === 'all' ? 'bg-indigo-700 text-white' : 'bg-slate-200 text-slate-700'
-                    }`}>
-                      {allTelecomPending.length}
-                    </span>
+                    <Power className="w-3.5 h-3.5" />
+                    <span>{offerIsActive ? 'স্ট্যাটাস: চালু' : 'স্ট্যাটাস: বন্ধ'}</span>
                   </button>
 
                   <button
                     type="button"
-                    onClick={() => setPendingSubTab('flexiload')}
-                    className={`px-3 py-1.5 rounded-xl text-xs font-black transition-all cursor-pointer flex items-center gap-1.5 ${
-                      pendingSubTab === 'flexiload'
-                        ? 'bg-emerald-600 text-white shadow-sm'
-                        : 'text-slate-600 hover:bg-slate-200/60'
+                    onClick={() => setOfferIsHot(!offerIsHot)}
+                    className={`p-2.5 rounded-xl border font-black flex items-center justify-center gap-1.5 cursor-pointer transition ${
+                      offerIsHot
+                        ? 'bg-orange-50 border-orange-300 text-orange-700'
+                        : 'bg-slate-50 border-slate-200 text-slate-500'
                     }`}
                   >
-                    <span>📱 ফ্লেক্সিলোড / রিচার্জ</span>
-                    <span className={`px-1.5 py-0.5 text-[9px] rounded-md font-mono ${
-                      pendingSubTab === 'flexiload' ? 'bg-emerald-700 text-white' : 'bg-slate-200 text-slate-700'
-                    }`}>
-                      {pendingFlexiRequests.length}
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setPendingSubTab('drive')}
-                    className={`px-3 py-1.5 rounded-xl text-xs font-black transition-all cursor-pointer flex items-center gap-1.5 ${
-                      pendingSubTab === 'drive'
-                        ? 'bg-amber-600 text-white shadow-sm'
-                        : 'text-slate-600 hover:bg-slate-200/60'
-                    }`}
-                  >
-                    <span>🎁 এমবি ও মিনিট ড্রাইভ অফার</span>
-                    <span className={`px-1.5 py-0.5 text-[9px] rounded-md font-mono ${
-                      pendingSubTab === 'drive' ? 'bg-amber-700 text-white' : 'bg-slate-200 text-slate-700'
-                    }`}>
-                      {pendingDriveRequests.length}
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setPendingSubTab('add_money')}
-                    className={`px-3 py-1.5 rounded-xl text-xs font-black transition-all cursor-pointer flex items-center gap-1.5 ${
-                      pendingSubTab === 'add_money'
-                        ? 'bg-sky-600 text-white shadow-sm'
-                        : 'text-slate-600 hover:bg-slate-200/60'
-                    }`}
-                  >
-                    <span>💰 রিচার্জ ব্যালেন্স ক্যাশ ইন</span>
-                    <span className={`px-1.5 py-0.5 text-[9px] rounded-md font-mono ${
-                      pendingSubTab === 'add_money' ? 'bg-sky-700 text-white' : 'bg-slate-200 text-slate-700'
-                    }`}>
-                      {pendingAddMoneyRequests.length}
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setPendingSubTab('bill')}
-                    className={`px-3 py-1.5 rounded-xl text-xs font-black transition-all cursor-pointer flex items-center gap-1.5 ${
-                      pendingSubTab === 'bill'
-                        ? 'bg-purple-600 text-white shadow-sm'
-                        : 'text-slate-600 hover:bg-slate-200/60'
-                    }`}
-                  >
-                    <span>⚡ ইউটিলিটি বিল</span>
-                    <span className={`px-1.5 py-0.5 text-[9px] rounded-md font-mono ${
-                      pendingSubTab === 'bill' ? 'bg-purple-700 text-white' : 'bg-slate-200 text-slate-700'
-                    }`}>
-                      {pendingBillRequests.length}
-                    </span>
+                    <Flame className="w-3.5 h-3.5" />
+                    <span>{offerIsHot ? '🔥 HOT চালু' : 'HOT বন্ধ'}</span>
                   </button>
                 </div>
 
-                {/* 📊 TELECOM LIVE SALES & STATS AUTOMATED REPORT */}
-                <div className="bg-gradient-to-br from-slate-900 via-indigo-950 to-slate-900 text-white rounded-2xl p-4 md:p-5 shadow-lg border border-indigo-900/50 space-y-4">
-                  <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-3 border-b border-indigo-800/40 pb-3">
-                    <div className="flex items-center gap-2.5">
-                      <div className="p-2 bg-indigo-600/30 border border-indigo-500/30 rounded-xl text-amber-400">
-                        <BarChart3 className="w-5 h-5" />
+                <div className="flex gap-2.5 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setActiveModal(null)}
+                    className="flex-1 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 font-black rounded-xl cursor-pointer"
+                  >
+                    বাতিল
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={saving}
+                    className="flex-1 py-3 bg-gradient-to-r from-indigo-600 to-indigo-700 hover:from-indigo-700 hover:to-indigo-800 text-white font-black rounded-xl shadow-md cursor-pointer disabled:opacity-60"
+                  >
+                    {saving ? 'সেভ হচ্ছে...' : editingOffer ? 'আপডেট সেভ করুন' : 'অফার লাইভ করুন'}
+                  </button>
+                </div>
+              </form>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* ================================================================= */}
+      {/* MODAL 2: BULK PRICE INCREASE / DECREASE                           */}
+      {/* ================================================================= */}
+      <AnimatePresence>
+        {activeModal === 'bulk_price' && (
+          <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+            <motion.div
+              initial={{ y: '100%' }}
+              animate={{ y: 0 }}
+              exit={{ y: '100%' }}
+              className="w-full max-w-md bg-white rounded-t-3xl sm:rounded-3xl overflow-hidden shadow-2xl text-left"
+            >
+              <div className="bg-indigo-900 text-white p-4 flex items-center justify-between">
+                <div>
+                  <h3 className="text-sm font-black">একসাথে সব অফারের দাম কমানো / বাড়ানো</h3>
+                  <p className="text-[10px] text-indigo-200 font-bold">নির্দিষ্ট টাকা (৳) বা শতাংশ (%) অনুযায়ী দাম পরিবর্তন করুন</p>
+                </div>
+                <button type="button" onClick={() => setActiveModal(null)} className="p-1.5 bg-white/15 rounded-full cursor-pointer">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <form onSubmit={handleBulkPriceApply} className="p-4 space-y-4 text-xs">
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setBulkMode('decrease')}
+                    className={`py-2.5 rounded-xl font-black border cursor-pointer ${
+                      bulkMode === 'decrease' ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-slate-50 text-slate-600 border-slate-200'
+                    }`}
+                  >
+                    ⬇️ দাম কমান
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBulkMode('increase')}
+                    className={`py-2.5 rounded-xl font-black border cursor-pointer ${
+                      bulkMode === 'increase' ? 'bg-amber-500 text-slate-950 border-amber-500' : 'bg-slate-50 text-slate-600 border-slate-200'
+                    }`}
+                  >
+                    ⬆️ দাম বাড়ান
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setBulkType('fixed')}
+                    className={`py-2 rounded-xl font-black border cursor-pointer ${
+                      bulkType === 'fixed' ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-slate-50 text-slate-600 border-slate-200'
+                    }`}
+                  >
+                    টাকা (৳) হিসেবে
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBulkType('percent')}
+                    className={`py-2 rounded-xl font-black border cursor-pointer ${
+                      bulkType === 'percent' ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-slate-50 text-slate-600 border-slate-200'
+                    }`}
+                  >
+                    শতাংশ (%) হিসেবে
+                  </button>
+                </div>
+
+                <div>
+                  <label className="block text-[10.5px] font-black text-slate-600 mb-1">
+                    কত {bulkType === 'fixed' ? 'টাকা (৳)' : 'শতাংশ (%)'} {bulkMode === 'decrease' ? 'কমাবেন' : 'বাড়াবেন'}?
+                  </label>
+                  <input
+                    type="number"
+                    required
+                    min={1}
+                    value={bulkValue}
+                    onChange={(e) => setBulkValue(e.target.value)}
+                    placeholder={bulkType === 'fixed' ? 'যেমন: 10' : 'যেমন: 5'}
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl font-mono font-black text-sm focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setBulkScope('filtered')}
+                    className={`py-2 px-2 rounded-xl font-bold border text-[10.5px] cursor-pointer ${
+                      bulkScope === 'filtered' ? 'bg-indigo-50 border-indigo-400 text-indigo-800' : 'bg-white border-slate-200 text-slate-600'
+                    }`}
+                  >
+                    বর্তমান ফিল্টার ({filteredOffers.length}টি)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBulkScope('all')}
+                    className={`py-2 px-2 rounded-xl font-bold border text-[10.5px] cursor-pointer ${
+                      bulkScope === 'all' ? 'bg-indigo-50 border-indigo-400 text-indigo-800' : 'bg-white border-slate-200 text-slate-600'
+                    }`}
+                  >
+                    সকল অফার ({offers.length}টি)
+                  </button>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="w-full py-3 bg-indigo-700 hover:bg-indigo-800 text-white font-black rounded-xl shadow-md cursor-pointer disabled:opacity-60"
+                >
+                  {saving ? 'আপডেট হচ্ছে...' : 'দাম পরিবর্তন নিশ্চিত করুন'}
+                </button>
+              </form>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* ================================================================= */}
+      {/* MODAL 3: SERVICE, COMMISSION, CASHBACK & RULES MASTER SETTINGS    */}
+      {/* ================================================================= */}
+      <AnimatePresence>
+        {activeModal === 'service_control' && (
+          <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+            <motion.div
+              initial={{ y: '100%' }}
+              animate={{ y: 0 }}
+              exit={{ y: '100%' }}
+              className="w-full max-w-lg bg-white rounded-t-3xl sm:rounded-3xl overflow-hidden shadow-2xl max-h-[92vh] flex flex-col text-left"
+            >
+              <div className="bg-gradient-to-r from-indigo-900 via-violet-900 to-purple-900 text-white p-4 flex items-center justify-between shrink-0">
+                <div>
+                  <h3 className="text-sm font-black">টেলিকম নিয়ম, কমিশন, ক্যাশব্যাক ও সার্ভিস কন্ট্রোল</h3>
+                  <p className="text-[10px] text-indigo-200 font-bold">সব পরিবর্তন ইউজার প্যানেলে সাথে সাথে কার্যকর হবে</p>
+                </div>
+                <button type="button" onClick={() => setActiveModal(null)} className="p-1.5 bg-white/15 rounded-full cursor-pointer">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Tabs */}
+              <div className="flex gap-1 p-2 bg-slate-100 border-b border-slate-200 overflow-x-auto shrink-0 text-[10.5px] font-black">
+                <button
+                  type="button"
+                  onClick={() => setServiceControlTab('rates_rules')}
+                  className={`px-3 py-1.5 rounded-xl whitespace-nowrap cursor-pointer ${
+                    serviceControlTab === 'rates_rules' ? 'bg-indigo-700 text-white shadow-xs' : 'text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  ⚙️ কমিশন ও নিয়ম
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setServiceControlTab('cashback')}
+                  className={`px-3 py-1.5 rounded-xl whitespace-nowrap cursor-pointer ${
+                    serviceControlTab === 'cashback' ? 'bg-indigo-700 text-white shadow-xs' : 'text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  🎁 ক্যাশব্যাক রুলস
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setServiceControlTab('services_icons')}
+                  className={`px-3 py-1.5 rounded-xl whitespace-nowrap cursor-pointer ${
+                    serviceControlTab === 'services_icons' ? 'bg-indigo-700 text-white shadow-xs' : 'text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  🎛️ বাটন চালু/বন্ধ ও আইকন
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setServiceControlTab('slabs')}
+                  className={`px-3 py-1.5 rounded-xl whitespace-nowrap cursor-pointer ${
+                    serviceControlTab === 'slabs' ? 'bg-indigo-700 text-white shadow-xs' : 'text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  🏷️ স্ল্যাব ও অপারেটর
+                </button>
+              </div>
+
+              <div className="p-4 overflow-y-auto flex-1 space-y-4 text-xs">
+                {/* TAB 1: Rates, Limits & Rules */}
+                {serviceControlTab === 'rates_rules' && (
+                  <form onSubmit={handleSaveRatesAndRules} className="space-y-4">
+                    <div className="flex items-center justify-between bg-slate-50 border border-slate-200 p-3 rounded-2xl">
+                      <div>
+                        <p className="font-black text-slate-800">BNB টেলিকম মাস্টার সুইচ</p>
+                        <p className="text-[10px] text-slate-500">বন্ধ করলে ইউজাররা নতুন রিচার্জ/প্যাক কিনতে পারবে না</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setTelecomEnabled(!telecomEnabled)}
+                        className={`px-3.5 py-1.5 rounded-xl font-black text-xs cursor-pointer transition ${
+                          telecomEnabled ? 'bg-emerald-600 text-white' : 'bg-rose-600 text-white'
+                        }`}
+                      >
+                        {telecomEnabled ? 'চালু আছে' : 'বন্ধ আছে'}
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2.5">
+                      <div>
+                        <label className="block text-[10px] font-black text-slate-600 mb-1">মোবাইল রিচার্জ (%)</label>
+                        <input
+                          type="number"
+                          step="0.1"
+                          value={mobRechargePct}
+                          onChange={(e) => setMobRechargePct(Number(e.target.value))}
+                          className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-mono font-black"
+                        />
                       </div>
                       <div>
-                        <h3 className="text-sm font-black text-white flex items-center gap-2 flex-wrap">
-                          📊 টেলিকম অটোমেটেড সেলস ও রিপোর্ট সামারি
-                          <span className="text-[10px] bg-emerald-500/20 text-emerald-300 font-extrabold px-2 py-0.5 rounded-full border border-emerald-500/30 animate-pulse">
-                            লাইভ অটো-সিঙ্ক
-                          </span>
-                        </h3>
-                        <p className="text-[11px] text-slate-300 font-medium">
-                          সফল ও বাতিল রিচার্জ, ড্রাইভ অফার সেলস এবং তারিখভিত্তিক বিক্রির সয়ংক্রিয় হিসাব
-                        </p>
+                        <label className="block text-[10px] font-black text-slate-600 mb-1">আলাপ রিচার্জ (%)</label>
+                        <input
+                          type="number"
+                          step="0.1"
+                          value={alaapRechargePct}
+                          onChange={(e) => setAlaapRechargePct(Number(e.target.value))}
+                          className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-mono font-black"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-black text-slate-600 mb-1">ব্রিলিয়ান্ট (%)</label>
+                        <input
+                          type="number"
+                          step="0.1"
+                          value={brilliantRechargePct}
+                          onChange={(e) => setBrilliantRechargePct(Number(e.target.value))}
+                          className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-mono font-black"
+                        />
                       </div>
                     </div>
 
-                    {/* Reset & Filter Action Controls */}
-                    <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto">
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[10px] font-black text-slate-600 mb-1">সর্বনিম্ন রিচার্জ (৳)</label>
+                        <input
+                          type="number"
+                          min={1}
+                          value={minRecharge}
+                          onChange={(e) => setMinRecharge(Number(e.target.value))}
+                          className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-mono font-black"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-black text-slate-600 mb-1">সর্বোচ্চ রিচার্জ (৳)</label>
+                        <input
+                          type="number"
+                          min={10}
+                          value={maxRecharge}
+                          onChange={(e) => setMaxRecharge(Number(e.target.value))}
+                          className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-mono font-black"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-[10px] font-black text-slate-600 mb-1">টেলিকম নিয়মাবলী ও শর্ত (ইউজার অ্যাপে প্রদর্শিত)</label>
+                      <textarea
+                        rows={4}
+                        value={telecomRules}
+                        onChange={(e) => setTelecomRules(e.target.value)}
+                        placeholder="যেমন: ১. ভুল নম্বরে রিচার্জ হলে কর্তৃপক্ষ দায়ী থাকবে না। ২. ড্রাইভ অফার সকাল ৯টা থেকে রাত ১০টা পর্যন্ত চালু থাকবে।"
+                        className="w-full p-3 bg-slate-50 border border-slate-200 rounded-xl font-bold text-xs focus:outline-none focus:border-indigo-500"
+                      />
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={saving}
+                      className="w-full py-3 bg-indigo-700 hover:bg-indigo-800 text-white font-black rounded-xl shadow-md cursor-pointer"
+                    >
+                      {saving ? 'সেভ হচ্ছে...' : 'কমিশন ও নিয়ম সেভ করুন'}
+                    </button>
+                  </form>
+                )}
+
+                {/* TAB 2: Cashback Rules */}
+                {serviceControlTab === 'cashback' && (
+                  <div className="space-y-4">
+                    <form onSubmit={handleSaveCashbackRule} className="bg-purple-50 border border-purple-200 p-3.5 rounded-2xl space-y-3">
+                      <h4 className="font-black text-purple-900">
+                        {editingCbRuleId ? 'ক্যাশব্যাক রুল এডিট করুন' : 'নতুন রিচার্জ ক্যাশব্যাক রুল যোগ করুন'}
+                      </h4>
+                      <div className="grid grid-cols-3 gap-2">
+                        <div>
+                          <label className="block text-[9.5px] font-black text-purple-800 mb-1">রিচার্জ (৳)</label>
+                          <input
+                            type="number"
+                            required
+                            min={1}
+                            value={cbAmountRule}
+                            onChange={(e) => setCbAmountRule(e.target.value)}
+                            placeholder="100"
+                            className="w-full p-2 bg-white border border-purple-200 rounded-xl font-mono font-black"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[9.5px] font-black text-purple-800 mb-1">ক্যাশব্যাক (৳)</label>
+                          <input
+                            type="number"
+                            required
+                            min={0}
+                            step="0.5"
+                            value={cbCashbackRule}
+                            onChange={(e) => setCbCashbackRule(e.target.value)}
+                            placeholder="5"
+                            className="w-full p-2 bg-white border border-purple-200 rounded-xl font-mono font-black"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[9.5px] font-black text-purple-800 mb-1">অপারেটর</label>
+                          <select
+                            value={cbOperatorRule}
+                            onChange={(e) => setCbOperatorRule(e.target.value)}
+                            className="w-full p-2 bg-white border border-purple-200 rounded-xl font-bold"
+                          >
+                            <option value="all">সকল অপারেটর</option>
+                            {(categoriesList.length ? categoriesList : DEFAULT_OPERATORS).map((op) => (
+                              <option key={op.id} value={op.id}>
+                                {op.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+                      <div className="flex gap-2">
+                        <button
+                          type="submit"
+                          disabled={saving}
+                          className="flex-1 py-2.5 bg-purple-700 hover:bg-purple-800 text-white font-black rounded-xl cursor-pointer"
+                        >
+                          {editingCbRuleId ? 'রুল আপডেট করুন' : '+ রুল যুক্ত করুন'}
+                        </button>
+                        {editingCbRuleId && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingCbRuleId(null);
+                              setCbAmountRule('');
+                              setCbCashbackRule('');
+                              setCbOperatorRule('all');
+                            }}
+                            className="px-3 py-2.5 bg-white border border-purple-200 text-purple-700 font-black rounded-xl cursor-pointer"
+                          >
+                            বাতিল
+                          </button>
+                        )}
+                      </div>
+                    </form>
+
+                    <div className="space-y-2">
+                      {(appConfig?.rechargeCashbackRules || []).length === 0 ? (
+                        <p className="text-center py-6 text-slate-400 font-bold">কোনো ক্যাশব্যাক রুল যোগ করা হয়নি।</p>
+                      ) : (
+                        (appConfig?.rechargeCashbackRules || []).map((rule, idx) => (
+                          <div
+                            key={rule.id || `rule-${idx}`}
+                            className="flex items-center justify-between bg-white border border-slate-200 p-3 rounded-2xl"
+                          >
+                            <div>
+                              <p className="font-black text-slate-800 font-mono">
+                                ৳{rule.amount} রিচার্জে ৳{rule.cashback} ক্যাশব্যাক
+                              </p>
+                              <span className="text-[10px] font-bold text-indigo-600 uppercase">
+                                অপারেটর: {rule.operator || 'সকল অপারেটর'}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingCbRuleId(rule.id || null);
+                                  setCbAmountRule(String(rule.amount));
+                                  setCbCashbackRule(String(rule.cashback));
+                                  setCbOperatorRule(rule.operator || 'all');
+                                }}
+                                className="p-1.5 bg-indigo-50 text-indigo-700 rounded-lg cursor-pointer"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteCashbackRule(rule.id, idx)}
+                                className="p-1.5 bg-rose-50 text-rose-600 rounded-lg cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* TAB 3: 8 Services & Quick Actions ON/OFF + Title & Icon Editor */}
+                {serviceControlTab === 'services_icons' && (
+                  <div className="space-y-3">
+                    {Object.keys(DEFAULT_SERVICES_CONFIG).map((key) => {
+                      const cfg = getServiceCfg(key);
+                      return (
+                        <div key={key} className="bg-slate-50 border border-slate-200 rounded-2xl p-3 space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <span className="w-8 h-8 rounded-xl bg-white border border-slate-200 flex items-center justify-center">
+                                {renderTileIcon(cfg.icon)}
+                              </span>
+                              <span className="font-black text-slate-800">{DEFAULT_SERVICES_CONFIG[key].title}</span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setServicesConfig((prev) => ({
+                                  ...prev,
+                                  [key]: { ...cfg, isActive: !cfg.isActive }
+                                }))
+                              }
+                              className={`px-3 py-1 rounded-xl text-[10.5px] font-black cursor-pointer ${
+                                cfg.isActive ? 'bg-emerald-600 text-white' : 'bg-rose-600 text-white'
+                              }`}
+                            >
+                              {cfg.isActive ? 'চালু' : 'বন্ধ'}
+                            </button>
+                          </div>
+                          <div className="grid grid-cols-3 gap-2">
+                            <input
+                              type="text"
+                              value={cfg.title}
+                              onChange={(e) =>
+                                setServicesConfig((prev) => ({
+                                  ...prev,
+                                  [key]: { ...cfg, title: e.target.value }
+                                }))
+                              }
+                              placeholder="বাটনের নাম"
+                              className="col-span-2 p-2 bg-white border border-slate-200 rounded-xl font-bold text-xs"
+                            />
+                            <input
+                              type="text"
+                              value={cfg.icon}
+                              onChange={(e) =>
+                                setServicesConfig((prev) => ({
+                                  ...prev,
+                                  [key]: { ...cfg, icon: e.target.value }
+                                }))
+                              }
+                              placeholder="ইমোজি/URL"
+                              className="p-2 bg-white border border-slate-200 rounded-xl font-bold text-xs text-center"
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={handleSaveServicesConfig}
+                      className="w-full py-3 bg-indigo-700 hover:bg-indigo-800 text-white font-black rounded-xl shadow-md cursor-pointer"
+                    >
+                      {saving ? 'সেভ হচ্ছে...' : 'সব বাটন সেটিংস সেভ করুন'}
+                    </button>
+                  </div>
+                )}
+
+                {/* TAB 4: Default Slabs */}
+                {serviceControlTab === 'slabs' && (
+                  <div className="space-y-4">
+                    <div className="space-y-2">
+                      <h4 className="font-black text-slate-800">৪টি কুইক রিচার্জ স্ল্যাব ও ক্যাশব্যাক</h4>
+                      <div className="grid grid-cols-2 gap-2.5">
+                        {slabs.map((slab, idx) => (
+                          <div key={idx} className="bg-slate-50 border border-slate-200 p-3 rounded-2xl space-y-2">
+                            <span className="text-[10px] font-black text-indigo-700">স্ল্যাব #{idx + 1}</span>
+                            <div className="grid grid-cols-2 gap-1.5">
+                              <div>
+                                <label className="text-[9px] text-slate-500 font-bold block">টাকা (৳)</label>
+                                <input
+                                  type="number"
+                                  value={slab.amount}
+                                  onChange={(e) => {
+                                    const next = [...slabs];
+                                    next[idx] = { ...next[idx], amount: Number(e.target.value) || 0 };
+                                    setSlabs(next);
+                                  }}
+                                  className="w-full p-1.5 bg-white border border-slate-200 rounded-lg font-mono font-black"
+                                />
+                              </div>
+                              <div>
+                                <label className="text-[9px] text-slate-500 font-bold block">ক্যাশব্যাক (৳)</label>
+                                <input
+                                  type="number"
+                                  value={slab.cashback}
+                                  onChange={(e) => {
+                                    const next = [...slabs];
+                                    next[idx] = { ...next[idx], cashback: Number(e.target.value) || 0 };
+                                    setSlabs(next);
+                                  }}
+                                  className="w-full p-1.5 bg-white border border-slate-200 rounded-lg font-mono font-black"
+                                />
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={handleSaveSlabsAndOpCashback}
+                      className="w-full py-3 bg-indigo-700 hover:bg-indigo-800 text-white font-black rounded-xl shadow-md cursor-pointer"
+                    >
+                      {saving ? 'সেভ হচ্ছে...' : 'স্ল্যাব সেটিংস সেভ করুন'}
+                    </button>
+                  </div>
+                )}
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* ================================================================= */}
+      {/* MODAL 4: MONEY EXCHANGE CONTROL                                   */}
+      {/* ================================================================= */}
+      <AnimatePresence>
+        {activeModal === 'money_exchange' && (
+          <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+            <motion.div
+              initial={{ y: '100%' }}
+              animate={{ y: 0 }}
+              exit={{ y: '100%' }}
+              className="w-full max-w-lg bg-white rounded-t-3xl sm:rounded-3xl overflow-hidden shadow-2xl max-h-[92vh] flex flex-col text-left"
+            >
+              <div className="bg-gradient-to-r from-indigo-800 to-purple-900 text-white p-4 flex items-center justify-between shrink-0">
+                <div>
+                  <h3 className="text-sm font-black">💸 মানি এক্সচেঞ্জ কন্ট্রোল ও কারেন্সি রেট</h3>
+                  <p className="text-[10px] text-indigo-200 font-bold">সার্ভিস চালু/বন্ধ, চার্জ ও দেশের রেট পরিবর্তন করুন</p>
+                </div>
+                <button type="button" onClick={() => setActiveModal(null)} className="p-1.5 bg-white/15 rounded-full cursor-pointer">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <form onSubmit={handleSaveMoneyExchange} className="p-4 overflow-y-auto flex-1 space-y-4 text-xs">
+                <div className="flex items-center justify-between bg-slate-50 border border-slate-200 p-3 rounded-2xl">
+                  <span className="font-black text-slate-800">মানি এক্সচেঞ্জ সার্ভিস স্ট্যাটাস</span>
+                  <button
+                    type="button"
+                    onClick={() => setExchangeEnabled(!exchangeEnabled)}
+                    className={`px-3.5 py-1.5 rounded-xl font-black cursor-pointer ${
+                      exchangeEnabled ? 'bg-emerald-600 text-white' : 'bg-rose-600 text-white'
+                    }`}
+                  >
+                    {exchangeEnabled ? 'চালু আছে' : 'বন্ধ আছে'}
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2.5">
+                  <div>
+                    <label className="block text-[10px] font-black text-slate-600 mb-1">ফ্ল্যাট ফি (৳)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={exchangeFlatFee}
+                      onChange={(e) => setExchangeFlatFee(Number(e.target.value))}
+                      className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-mono font-black"
+                    />
+                  </div>
+                  <div className="col-span-2">
+                    <label className="block text-[10px] font-black text-slate-600 mb-1">নোটিশ টেক্সট</label>
+                    <input
+                      type="text"
+                      value={exchangeNotice}
+                      onChange={(e) => setExchangeNotice(e.target.value)}
+                      className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-bold"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <h4 className="font-black text-slate-700">দেশভিত্তিক রেট (১ ইউনিট = কত টাকা ৳)</h4>
+                  {exchangeRatesList.map((r, idx) => (
+                    <div key={`${r.countryCode}-${idx}`} className="bg-slate-50 border border-slate-200 p-2.5 rounded-xl flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="text-lg">{r.flagEmoji || '🌍'}</span>
+                        <span className="font-black text-slate-800 truncate">{r.countryName}</span>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <input
+                          type="number"
+                          step="0.1"
+                          value={r.bdtRate}
+                          onChange={(e) => {
+                            const next = [...exchangeRatesList];
+                            next[idx] = { ...next[idx], bdtRate: Number(e.target.value) || 0 };
+                            setExchangeRatesList(next);
+                          }}
+                          className="w-20 p-1.5 bg-white border border-slate-300 rounded-lg font-mono font-black text-right text-emerald-700"
+                        />
+                        <span className="text-[10px] font-black text-slate-500">৳</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="w-full py-3 bg-indigo-700 hover:bg-indigo-800 text-white font-black rounded-xl shadow-md cursor-pointer"
+                >
+                  {saving ? 'সেভ হচ্ছে...' : 'মানি এক্সচেঞ্জ সেটিংস সেভ করুন'}
+                </button>
+              </form>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* ================================================================= */}
+      {/* MODAL 5: HELPLINE (EXACT USER PREVIEW + ADMIN EDIT FORM)          */}
+      {/* ================================================================= */}
+      <AnimatePresence>
+        {activeModal === 'helpline' && (
+          <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+            <motion.div
+              initial={{ y: '100%' }}
+              animate={{ y: 0 }}
+              exit={{ y: '100%' }}
+              className="w-full max-w-md bg-white rounded-t-3xl sm:rounded-3xl overflow-hidden shadow-2xl max-h-[92vh] flex flex-col text-left"
+            >
+              <div className="flex justify-between items-center border-b border-slate-100 p-4 shrink-0">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-10 h-10 rounded-2xl bg-emerald-500/10 text-emerald-600 flex items-center justify-center">
+                    <Headphones className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-black text-slate-900">BNB টেলিকম হেল্পলাইন</h3>
+                    <p className="text-[10px] text-slate-500 font-extrabold">ইউজার সাপোর্ট নম্বর ও লিংক কন্ট্রোল</p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveModal(null)}
+                  className="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <form onSubmit={handleSaveHelpline} className="p-4 overflow-y-auto flex-1 space-y-4 text-xs">
+                <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-2xl font-bold text-emerald-900 flex items-start gap-2">
+                  <Sparkles className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                  <span>{helplineNotice}</span>
+                </div>
+
+                <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3 flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <PhoneCall className="w-4 h-4 text-emerald-600" />
+                    <span className="font-mono font-black text-sm text-slate-900">{helplinePhone}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleCopy(helplinePhone, 'helpline')}
+                    className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-xl text-[10.5px] font-black flex items-center gap-1 cursor-pointer"
+                  >
+                    {copiedKey === 'helpline' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{copiedKey === 'helpline' ? 'কপি হয়েছে' : 'কপি'}</span>
+                  </button>
+                </div>
+
+                <div className="space-y-3 border-t border-slate-100 pt-3">
+                  <div>
+                    <label className="block text-[10.5px] font-black text-slate-600 mb-1">হেল্পলাইন / WhatsApp নম্বর</label>
+                    <input
+                      type="text"
+                      required
+                      value={helplinePhone}
+                      onChange={(e) => setHelplinePhone(e.target.value)}
+                      className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-mono font-black"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10.5px] font-black text-slate-600 mb-1">ফেসবুক পেজ লিংক</label>
+                    <input
+                      type="text"
+                      value={helplineFacebook}
+                      onChange={(e) => setHelplineFacebook(e.target.value)}
+                      className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-bold"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10.5px] font-black text-slate-600 mb-1">হেল্পলাইন নোটিশ মেসেজ</label>
+                    <textarea
+                      rows={3}
+                      value={helplineNotice}
+                      onChange={(e) => setHelplineNotice(e.target.value)}
+                      className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-bold"
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-black rounded-xl shadow-md cursor-pointer"
+                >
+                  {saving ? 'সেভ হচ্ছে...' : 'হেল্পলাইন আপডেট করুন'}
+                </button>
+              </form>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* ================================================================= */}
+      {/* MODAL 6: NETWORK OPERATORS MANAGER                                */}
+      {/* ================================================================= */}
+      <AnimatePresence>
+        {activeModal === 'operators' && (
+          <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+            <motion.div
+              initial={{ y: '100%' }}
+              animate={{ y: 0 }}
+              exit={{ y: '100%' }}
+              className="w-full max-w-md bg-white rounded-t-3xl sm:rounded-3xl overflow-hidden shadow-2xl max-h-[88vh] flex flex-col text-left"
+            >
+              <div className="bg-indigo-900 text-white p-4 flex items-center justify-between shrink-0">
+                <div>
+                  <h3 className="text-sm font-black">নেটওয়ার্ক অপারেটর ক্যাটাগরি ম্যানেজার</h3>
+                  <p className="text-[10px] text-indigo-200 font-bold">নতুন অপারেটর যোগ বা বাদ দিন</p>
+                </div>
+                <button type="button" onClick={() => setActiveModal(null)} className="p-1.5 bg-white/15 rounded-full cursor-pointer">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="p-4 overflow-y-auto flex-1 space-y-4 text-xs">
+                <form onSubmit={handleAddOperator} className="bg-slate-50 border border-slate-200 p-3 rounded-2xl space-y-2.5">
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      value={newOperatorId}
+                      onChange={(e) => setNewOperatorId(e.target.value)}
+                      placeholder="আইডি (যেমন: Skitto)"
+                      className="p-2.5 bg-white border border-slate-200 rounded-xl font-bold"
+                    />
+                    <input
+                      type="text"
+                      required
+                      value={newOperatorLabel}
+                      onChange={(e) => setNewOperatorLabel(e.target.value)}
+                      placeholder="প্রদর্শিত নাম (SKITTO)"
+                      className="p-2.5 bg-white border border-slate-200 rounded-xl font-bold uppercase"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={saving}
+                    className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-black rounded-xl cursor-pointer"
+                  >
+                    + নতুন অপারেটর যোগ করুন
+                  </button>
+                </form>
+
+                <div className="space-y-2">
+                  {categoriesList.map((op) => (
+                    <div
+                      key={op.id}
+                      className="flex items-center justify-between bg-white border border-slate-200 px-3.5 py-2.5 rounded-2xl"
+                    >
+                      <div className="flex items-center gap-2">
+                        <span className={`text-[9px] font-black px-2 py-0.5 rounded-md uppercase ${OPERATOR_BADGE_CLASS(op.id)}`}>
+                          {op.label}
+                        </span>
+                        <span className="text-[10.5px] font-mono text-slate-400">({op.id})</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteOperator(op.id)}
+                        className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* ================================================================= */}
+      {/* MODAL 7: TICKER & NOTICES MANAGER                                 */}
+      {/* ================================================================= */}
+      <AnimatePresence>
+        {activeModal === 'notices_ticker' && (
+          <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+            <motion.div
+              initial={{ y: '100%' }}
+              animate={{ y: 0 }}
+              exit={{ y: '100%' }}
+              className="w-full max-w-md bg-white rounded-t-3xl sm:rounded-3xl overflow-hidden shadow-2xl max-h-[90vh] flex flex-col text-left"
+            >
+              <div className="bg-gradient-to-r from-[#0b6623] to-[#004d1a] text-white p-4 flex items-center justify-between shrink-0">
+                <div>
+                  <h3 className="text-sm font-black">📢 ঘোষণা (টিকার) ও লাইভ নোটিশ</h3>
+                  <p className="text-[10px] text-emerald-200 font-bold">টেলিকম স্ক্রিনের উপরের ঘোষণা ও নোটিশ পরিচালনা করুন</p>
+                </div>
+                <button type="button" onClick={() => setActiveModal(null)} className="p-1.5 bg-white/15 rounded-full cursor-pointer">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="p-4 overflow-y-auto flex-1 space-y-5 text-xs">
+                <form onSubmit={handleSaveTicker} className="space-y-2.5 bg-emerald-50 border border-emerald-200 p-3.5 rounded-2xl">
+                  <label className="block text-[10.5px] font-black text-emerald-900">স্ক্রলিং ঘোষণা টেক্সট (ঘোষণা বার)</label>
+                  <textarea
+                    rows={3}
+                    value={tickerText}
+                    onChange={(e) => setTickerText(e.target.value)}
+                    className="w-full p-2.5 bg-white border border-emerald-200 rounded-xl font-bold"
+                  />
+                  <button
+                    type="submit"
+                    disabled={saving}
+                    className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-black rounded-xl cursor-pointer"
+                  >
+                    ঘোষণা সেভ করুন
+                  </button>
+                </form>
+
+                <form onSubmit={handleAddNotice} className="space-y-2.5 bg-purple-50 border border-purple-200 p-3.5 rounded-2xl">
+                  <label className="block text-[10.5px] font-black text-purple-900">নতুন টেলিকম নোটিশ পোস্ট করুন</label>
+                  <input
+                    type="text"
+                    required
+                    value={newNoticeTitle}
+                    onChange={(e) => setNewNoticeTitle(e.target.value)}
+                    placeholder="নোটিশের শিরোনাম"
+                    className="w-full p-2.5 bg-white border border-purple-200 rounded-xl font-bold"
+                  />
+                  <textarea
+                    rows={2}
+                    required
+                    value={newNoticeBody}
+                    onChange={(e) => setNewNoticeBody(e.target.value)}
+                    placeholder="নোটিশের বিস্তারিত লেখা..."
+                    className="w-full p-2.5 bg-white border border-purple-200 rounded-xl font-bold"
+                  />
+                  <button
+                    type="submit"
+                    disabled={saving}
+                    className="w-full py-2.5 bg-purple-700 hover:bg-purple-800 text-white font-black rounded-xl cursor-pointer"
+                  >
+                    + নোটিশ পাবলিশ করুন
+                  </button>
+                </form>
+
+                {localNotices.length > 0 && (
+                  <div className="space-y-2">
+                    <h4 className="font-black text-slate-700">বর্তমান নোটিশ ({localNotices.length}টি)</h4>
+                    {localNotices.map((n) => (
+                      <div key={n.docId || n.id} className="flex items-start justify-between gap-2 bg-slate-50 border border-slate-200 p-3 rounded-2xl">
+                        <div>
+                          <p className="font-black text-slate-800">{n.title}</p>
+                          <p className="text-[11px] text-slate-600 font-medium">{n.content || n.body}</p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteNotice(n.docId || n.id)}
+                          className="p-1.5 text-rose-600 hover:bg-rose-100 rounded-lg cursor-pointer shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* ================================================================= */}
+      {/* MODAL 8: PENDING ORDERS & AUTOMATED SALES REPORT                  */}
+      {/* ================================================================= */}
+      <AnimatePresence>
+        {activeModal === 'pending' && (
+          <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+            <motion.div
+              initial={{ y: '100%' }}
+              animate={{ y: 0 }}
+              exit={{ y: '100%' }}
+              className="w-full max-w-3xl bg-white rounded-t-3xl sm:rounded-3xl overflow-hidden shadow-2xl max-h-[94vh] flex flex-col text-left"
+            >
+              <div className="bg-slate-900 text-white p-4 flex items-center justify-between shrink-0">
+                <div>
+                  <h3 className="text-sm font-black flex items-center gap-2">
+                    <Clock className="w-4 h-4 text-amber-400" />
+                    পেন্ডিং টেলিকম অর্ডার ও সেলস রিপোর্ট ({allTelecomPending.length}টি)
+                  </h3>
+                  <p className="text-[10px] text-slate-300 font-bold">ফ্লেক্সিলোড, ড্রাইভ প্যাক ও রিচার্জ অর্ডার অনুমোদন/বাতিল করুন</p>
+                </div>
+                <button type="button" onClick={() => setActiveModal(null)} className="p-1.5 bg-white/15 rounded-full cursor-pointer">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-4 overflow-y-auto flex-1 space-y-4 text-xs">
+                {/* Category Filter Tabs */}
+                <div className="flex flex-wrap gap-1.5 p-1 bg-slate-100 rounded-2xl border border-slate-200">
+                  {[
+                    { id: 'all', label: 'সকল', count: allTelecomPending.length },
+                    { id: 'flexiload', label: '📱 ফ্লেক্সিলোড', count: pendingFlexiRequests.length },
+                    { id: 'drive', label: '🎁 ড্রাইভ অফার', count: pendingDriveRequests.length },
+                    { id: 'add_money', label: '💰 ব্যালেন্স এড', count: pendingAddMoneyRequests.length },
+                    { id: 'bill', label: '⚡ বিল', count: pendingBillRequests.length }
+                  ].map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setPendingSubTab(tab.id as any)}
+                      className={`px-3 py-1.5 rounded-xl font-black transition cursor-pointer flex items-center gap-1 ${
+                        pendingSubTab === tab.id ? 'bg-indigo-600 text-white shadow-xs' : 'text-slate-600 hover:bg-slate-200'
+                      }`}
+                    >
+                      <span>{tab.label}</span>
+                      <span className="font-mono text-[10px] opacity-80">({tab.count})</span>
+                    </button>
+                  ))}
+                </div>
+
+                {/* Automated Sales Summary Box */}
+                <div className="bg-gradient-to-br from-slate-900 via-indigo-950 to-slate-900 text-white rounded-2xl p-3.5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-black flex items-center gap-1.5 text-xs">
+                      <BarChart3 className="w-4 h-4 text-amber-400" />
+                      সেলস রিপোর্ট সামারি
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
                       <button
                         type="button"
                         onClick={handleResetReportToZero}
-                        className="flex items-center justify-center gap-1.5 px-3 py-2 bg-gradient-to-r from-rose-600 to-amber-600 hover:from-rose-500 hover:to-amber-500 text-white font-black text-xs rounded-xl shadow-md border border-rose-400/40 active:scale-95 transition-all shrink-0 cursor-pointer"
-                        title="বর্তমান সব সেলস রিপোর্ট জিরো (০) করুন"
+                        className="px-2.5 py-1 bg-rose-600 hover:bg-rose-500 text-white rounded-lg font-black flex items-center gap-1 cursor-pointer"
                       >
-                        <RotateCcw className="w-3.5 h-3.5" />
-                        🧹 জিরো ব্যালেন্স (০) করুন
+                        <RotateCcw className="w-3 h-3" /> জিরো (০)
                       </button>
-
-                      <div className="flex items-center gap-1 bg-slate-950/90 p-1 rounded-xl border border-indigo-800/60 text-[10px] shrink-0">
+                      {resetTimeStr && (
                         <button
                           type="button"
-                          onClick={() => setReportFilterMode('since_reset')}
-                          className={`px-2.5 py-1 rounded-lg font-bold transition-all ${
-                            reportFilterMode === 'since_reset' 
-                              ? 'bg-indigo-600 text-white shadow' 
-                              : 'text-slate-400 hover:text-white'
-                          }`}
+                          onClick={handleRestoreFullReport}
+                          className="px-2.5 py-1 bg-amber-500 text-slate-950 rounded-lg font-black cursor-pointer"
                         >
-                          ⚡ রিসেট পয়েন্ট
+                          রিস্টোর
                         </button>
+                      )}
+                      {(['since_reset', 'today', 'all'] as const).map((mode) => (
                         <button
+                          key={mode}
                           type="button"
-                          onClick={() => setReportFilterMode('today')}
-                          className={`px-2.5 py-1 rounded-lg font-bold transition-all ${
-                            reportFilterMode === 'today' 
-                              ? 'bg-indigo-600 text-white shadow' 
-                              : 'text-slate-400 hover:text-white'
+                          onClick={() => setReportFilterMode(mode)}
+                          className={`px-2 py-1 rounded-lg font-bold cursor-pointer ${
+                            reportFilterMode === mode ? 'bg-indigo-600 text-white' : 'bg-white/10 text-slate-300'
                           }`}
                         >
-                          📅 আজকের হিসাব
+                          {mode === 'since_reset' ? 'রিসেট থেকে' : mode === 'today' ? 'আজকে' : 'সব সময়'}
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => setReportFilterMode('all')}
-                          className={`px-2.5 py-1 rounded-lg font-bold transition-all ${
-                            reportFilterMode === 'all' 
-                              ? 'bg-indigo-600 text-white shadow' 
-                              : 'text-slate-400 hover:text-white'
-                          }`}
-                        >
-                          🌐 সব সময়
-                        </button>
-                      </div>
+                      ))}
                     </div>
                   </div>
 
-                  {/* Reset Timestamp status bar if active */}
-                  {resetTimeStr && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-indigo-950/80 border border-indigo-700/50 rounded-xl text-[11px] text-indigo-200 font-medium shadow-inner">
-                      <span className="flex items-center gap-1.5">
-                        <span className="w-2 h-2 rounded-full bg-amber-400 animate-ping"></span>
-                        ⚡ হিসাব রিসেট পয়েন্ট: <span className="font-bold text-amber-300 font-mono">{new Date(resetTimeStr).toLocaleString('bn-BD')}</span>
-                      </span>
-                      <button
-                        type="button"
-                        onClick={handleRestoreFullReport}
-                        className="text-amber-400 hover:text-amber-300 hover:underline font-black flex items-center gap-1 text-[10.5px] cursor-pointer"
-                      >
-                        ↺ রিসেট তুলে দিয়ে সব সময় (All) এর ইতিহাস দেখুন
-                      </button>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    <div className="bg-emerald-950/60 border border-emerald-500/30 rounded-xl p-2.5">
+                      <span className="text-[9.5px] text-emerald-300 font-bold block">সফল রিচার্জ</span>
+                      <span className="text-sm font-black font-mono text-white">৳{reportSummary.successFlexiAmt.toLocaleString('bn-BD')}</span>
+                      <span className="text-[9.5px] text-emerald-200 block">{reportSummary.successFlexiCount} টি</span>
                     </div>
-                  )}
-
-                  {/* 4 Core Summary Metric Cards */}
-                  <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-                    {/* Card 1: Successful Recharges */}
-                    <div className="bg-emerald-950/40 border border-emerald-500/30 rounded-xl p-3 flex flex-col justify-between space-y-1.5 shadow-inner">
-                      <div className="flex items-center justify-between text-emerald-400">
-                        <span className="text-[10px] font-black uppercase tracking-wider">📱 সফল রিচার্জ</span>
-                        <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                      </div>
-                      <div>
-                        <div className="text-lg md:text-xl font-black text-emerald-300 font-mono">
-                          ৳{successFlexiTotalAmount.toLocaleString('bn-BD')}
-                        </div>
-                        <div className="text-[10px] font-bold text-emerald-200/80 mt-0.5">
-                          মোট সফল: <span className="text-white font-extrabold">{successFlexiCount} টি</span>
-                        </div>
-                      </div>
+                    <div className="bg-rose-950/60 border border-rose-500/30 rounded-xl p-2.5">
+                      <span className="text-[9.5px] text-rose-300 font-bold block">বাতিল রিচার্জ</span>
+                      <span className="text-sm font-black font-mono text-white">৳{reportSummary.rejectedFlexiAmt.toLocaleString('bn-BD')}</span>
+                      <span className="text-[9.5px] text-rose-200 block">{reportSummary.rejectedFlexiCount} টি</span>
                     </div>
-
-                    {/* Card 2: Cancelled Recharges */}
-                    <div className="bg-rose-950/40 border border-rose-500/30 rounded-xl p-3 flex flex-col justify-between space-y-1.5 shadow-inner">
-                      <div className="flex items-center justify-between text-rose-400">
-                        <span className="text-[10px] font-black uppercase tracking-wider">🚫 ক্যানসেল রিচার্জ</span>
-                        <XCircle className="w-4 h-4 text-rose-400" />
-                      </div>
-                      <div>
-                        <div className="text-lg md:text-xl font-black text-rose-300 font-mono">
-                          ৳{rejectedFlexiTotalAmount.toLocaleString('bn-BD')}
-                        </div>
-                        <div className="text-[10px] font-bold text-rose-200/80 mt-0.5">
-                          মোট বাতিল: <span className="text-white font-extrabold">{rejectedFlexiCount} টি</span>
-                        </div>
-                      </div>
+                    <div className="bg-sky-950/60 border border-sky-500/30 rounded-xl p-2.5">
+                      <span className="text-[9.5px] text-sky-300 font-bold block">সফল ড্রাইভ</span>
+                      <span className="text-sm font-black font-mono text-white">৳{reportSummary.successDriveAmt.toLocaleString('bn-BD')}</span>
+                      <span className="text-[9.5px] text-sky-200 block">{reportSummary.successDriveCount} টি</span>
                     </div>
-
-                    {/* Card 3: Successful Drive Offers */}
-                    <div className="bg-sky-950/40 border border-sky-500/30 rounded-xl p-3 flex flex-col justify-between space-y-1.5 shadow-inner">
-                      <div className="flex items-center justify-between text-sky-400">
-                        <span className="text-[10px] font-black uppercase tracking-wider">🎁 সফল ড্রাইভ অফার</span>
-                        <Smartphone className="w-4 h-4 text-sky-400" />
-                      </div>
-                      <div>
-                        <div className="text-lg md:text-xl font-black text-sky-300 font-mono">
-                          ৳{successDriveTotalAmount.toLocaleString('bn-BD')}
-                        </div>
-                        <div className="text-[10px] font-bold text-sky-200/80 mt-0.5">
-                          মোট সফল: <span className="text-white font-extrabold">{successDriveCount} টি</span> (এমবি/মিনিট)
-                        </div>
-                      </div>
+                    <div className="bg-amber-950/60 border border-amber-500/30 rounded-xl p-2.5">
+                      <span className="text-[9.5px] text-amber-300 font-bold block">বাতিল ড্রাইভ</span>
+                      <span className="text-sm font-black font-mono text-white">৳{reportSummary.rejectedDriveAmt.toLocaleString('bn-BD')}</span>
+                      <span className="text-[9.5px] text-amber-200 block">{reportSummary.rejectedDriveCount} টি</span>
                     </div>
-
-                    {/* Card 4: Cancelled Drive Offers */}
-                    <div className="bg-amber-950/40 border border-amber-500/30 rounded-xl p-3 flex flex-col justify-between space-y-1.5 shadow-inner">
-                      <div className="flex items-center justify-between text-amber-400">
-                        <span className="text-[10px] font-black uppercase tracking-wider">❌ বাতিল ড্রাইভ অফার</span>
-                        <XCircle className="w-4 h-4 text-amber-400" />
-                      </div>
-                      <div>
-                        <div className="text-lg md:text-xl font-black text-amber-300 font-mono">
-                          ৳{rejectedDriveTotalAmount.toLocaleString('bn-BD')}
-                        </div>
-                        <div className="text-[10px] font-bold text-amber-200/80 mt-0.5">
-                          মোট বাতিল: <span className="text-white font-extrabold">{rejectedDriveCount} টি</span> (এমবি/মিনিট)
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* 📅 Date-wise Sales Breakdown (তারিখ অনুযায়ী অফার বিক্রির হিসাব) */}
-                  <div className="bg-slate-950/80 border border-indigo-900/60 rounded-xl p-3.5 space-y-3">
-                    <div className="flex items-center justify-between border-b border-indigo-900/40 pb-2">
-                      <h4 className="text-xs font-black text-indigo-200 flex items-center gap-1.5">
-                        <Calendar className="w-3.5 h-3.5 text-indigo-400" />
-                        তারিখ ভিত্তিক অফার ও রিচার্জ বিক্রির হিসাব ({salesByDateList.length} দিন)
-                      </h4>
-                      <span className="text-[10px] text-slate-400 font-medium">অটোমেটেড হিসাব</span>
-                    </div>
-
-                    {salesByDateList.length === 0 ? (
-                      <p className="text-center py-4 text-xs text-slate-400 font-bold">এখনো কোনো বিক্রির রেখা তৈরি হয়নি!</p>
-                    ) : (
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-left text-[11px] font-sans">
-                          <thead>
-                            <tr className="border-b border-indigo-900/50 text-indigo-300 font-bold uppercase text-[9.5px]">
-                              <th className="py-2 px-2">📅 তারিখ</th>
-                              <th className="py-2 px-2 text-center">📱 সফল রিচার্জ</th>
-                              <th className="py-2 px-2 text-center">🎁 সফল ড্রাইভ অফার</th>
-                              <th className="py-2 px-2 text-center">🚫 বাতিল রিচার্জ/অফার</th>
-                              <th className="py-2 px-2 text-right">💰 মোট বিক্রি</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-indigo-900/30 text-slate-200">
-                            {salesByDateList.map((row, idx) => (
-                              <tr key={row.dateStr} className="hover:bg-indigo-900/20 transition-colors">
-                                <td className="py-2.5 px-2 font-bold text-indigo-200">
-                                  {row.formattedDate}
-                                </td>
-                                <td className="py-2.5 px-2 text-center">
-                                  <span className="font-extrabold text-emerald-400">{row.flexiCount} টি</span>
-                                  <span className="text-[9.5px] text-slate-400 block font-mono">৳{row.flexiAmount.toLocaleString('bn-BD')}</span>
-                                </td>
-                                <td className="py-2.5 px-2 text-center">
-                                  <span className="font-extrabold text-sky-400">{row.driveCount} টি</span>
-                                  <span className="text-[9.5px] text-slate-400 block font-mono">৳{row.driveAmount.toLocaleString('bn-BD')}</span>
-                                </td>
-                                <td className="py-2.5 px-2 text-center">
-                                  <span className="font-extrabold text-rose-400">{row.rejectedFlexiCount + row.rejectedDriveCount} টি</span>
-                                  <span className="text-[9.5px] text-slate-400 block font-mono">৳{(row.rejectedFlexiAmount + row.rejectedDriveAmount).toLocaleString('bn-BD')}</span>
-                                </td>
-                                <td className="py-2.5 px-2 text-right">
-                                  <span className="text-xs font-black text-amber-300 font-mono">
-                                    ৳{row.totalSalesAmount.toLocaleString('bn-BD')}
-                                  </span>
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
                   </div>
                 </div>
 
+                {/* Pending Requests List */}
                 {pendingRequests.length === 0 ? (
-                  <div className="text-center py-16 text-slate-400 font-bold space-y-2">
-                    <CheckCircle2 className="w-12 h-12 text-slate-300 mx-auto" />
-                    <p className="text-sm text-slate-500 font-extrabold">কোনো পেন্ডিং রিচার্জ বা বিল পেমেন্ট আবেদন নেই!</p>
-                    <p className="text-xs text-slate-400 font-medium">সব আবেদন সফলভাবে প্রসেস করা হয়েছে।</p>
+                  <div className="text-center py-12 text-slate-400 font-bold space-y-2">
+                    <CheckCircle2 className="w-10 h-10 text-emerald-400 mx-auto" />
+                    <p className="text-slate-600">বর্তমানে কোনো পেন্ডিং টেলিকম অর্ডার নেই!</p>
                   </div>
                 ) : (
-                  <div className="space-y-4">
+                  <div className="space-y-3">
                     {pendingRequests.map((tx, idx) => {
-                      const initialSuggestedCb = getSuggestedCashback(tx.amount, tx.paymentMethod || '');
-                      const extraComm = txCommissionMap[tx.id] ?? 0;
-                      const appCb = txCashbackMap[tx.id] ?? initialSuggestedCb;
-
                       const targetPhone = extractTargetPhone(tx);
-                      const fullPostText = getFormattedFullPostText(tx, targetPhone);
-                      const phoneCopyKey = `phone_${tx.id}`;
-                      const postCopyKey = `post_${tx.id}`;
-                      const isPhoneCopied = copiedStateKey === phoneCopyKey;
-                      const isPostCopied = copiedStateKey === postCopyKey;
+                      const opStr = tx.paymentMethod || tx.operator || 'অপারেটর';
+                      const fullPost = `${targetPhone || 'নম্বর নেই'} - ৳${tx.amount} [${opStr}] ${tx.description || ''}`.slice(0, 140);
+                      const extraComm = txCommissionMap[tx.id] ?? 0;
+                      const appCb = txCashbackMap[tx.id] ?? getSuggestedCashback(tx.amount, opStr);
 
                       return (
-                        <div key={`${tx.id}-${idx}`} className="bg-white hover:bg-slate-50/80 border border-slate-200 rounded-2xl p-4 transition-all flex flex-col lg:flex-row justify-between items-stretch gap-4 relative shadow-2xs">
-                          
-                          {/* Info & Copy Panel */}
-                          <div className="space-y-3 text-left flex-1 min-w-0">
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <span className="px-2.5 py-0.5 bg-indigo-100 text-indigo-800 text-[10px] font-black rounded-md uppercase tracking-wider">
-                                {tx.type === 'telecom_recharge' ? '📶 মোবাইল রিচার্জ / ড্রাইভ' : '⚡ ইউটিলিটি বিল'}
-                              </span>
-                              <span className="px-2.5 py-0.5 bg-emerald-100 text-emerald-800 text-[10px] font-black rounded-md uppercase tracking-wider">
-                                {tx.paymentMethod || tx.operator || 'অপারেটর'}
-                              </span>
-                              <span className="text-[11px] text-slate-500 font-bold font-sans">
-                                🕒 {tx.createdAt ? new Date(tx.createdAt).toLocaleString('bn-BD') : 'N/A'}
-                              </span>
-                            </div>
-
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
-                              <div>
-                                <span className="text-slate-400 font-medium block text-[10.5px]">আবেদনকারী গ্রাহকঃ</span>
-                                <span className="font-extrabold text-slate-800">{tx.userName}</span>{' '}
-                                <span className="text-[10px] text-slate-500 font-mono font-semibold">(আইডি: {tx.memberId || 'N/A'})</span>
+                        <div
+                          key={`${tx.docId || tx.id}-${idx}`}
+                          className="bg-slate-50 border border-slate-200 rounded-2xl p-3.5 space-y-3"
+                        >
+                          <div className="flex items-start justify-between gap-2 flex-wrap">
+                            <div>
+                              <div className="flex items-center gap-1.5 flex-wrap mb-1">
+                                <span className={`text-[9px] font-black px-2 py-0.5 rounded-md uppercase ${OPERATOR_BADGE_CLASS(opStr)}`}>
+                                  {opStr}
+                                </span>
+                                <span className="text-[10px] font-bold text-slate-500">
+                                  {tx.createdAt ? new Date(tx.createdAt).toLocaleString('bn-BD') : ''}
+                                </span>
                               </div>
-                              <div>
-                                <span className="text-slate-400 font-medium block text-[10.5px]">টাকার পরিমাণ / রিচার্জঃ</span>
-                                <span className="text-base font-black text-indigo-700 font-mono">৳{tx.amount} BDT</span>
-                              </div>
-                            </div>
-
-                            {/* 📱 Phone Number & Copy Control Box */}
-                            <div className="bg-slate-50 border border-slate-200 p-3 rounded-xl space-y-2.5">
-                              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                                <div>
-                                  <span className="text-[10px] font-black text-slate-500 uppercase tracking-wide block">
-                                    🎯 টার্গেট ফোন নম্বর (ম্যানুয়াল রিচার্জের জন্য):
-                                  </span>
-                                  <span className="text-base sm:text-lg font-mono font-black text-emerald-700 tracking-wider select-all block">
-                                    {targetPhone || 'ফোন নম্বর পাওয়া যায়নি'}
-                                  </span>
-                                </div>
-
-                                {/* Copy Action Buttons */}
-                                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleCopyToClipboard(targetPhone, phoneCopyKey)}
-                                    className={`px-3 py-1.5 rounded-lg text-xs font-black transition-all cursor-pointer flex items-center gap-1.5 active:scale-95 border ${
-                                      isPhoneCopied
-                                        ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
-                                        : 'bg-white hover:bg-emerald-50 text-emerald-700 border-emerald-300 shadow-2xs'
-                                    }`}
-                                    title="শুধুমাত্র ১১ ডিজিটের ফোন নম্বর কপি করুন"
-                                  >
-                                    <span>{isPhoneCopied ? '✅ নম্বর কপি হয়েছে!' : '📋 শুধু নম্বর কপি'}</span>
-                                  </button>
-
-                                  <button
-                                    type="button"
-                                    onClick={() => handleCopyToClipboard(fullPostText, postCopyKey)}
-                                    className={`px-3 py-1.5 rounded-lg text-xs font-black transition-all cursor-pointer flex items-center gap-1.5 active:scale-95 border ${
-                                      isPostCopied
-                                        ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
-                                        : 'bg-white hover:bg-indigo-50 text-indigo-700 border-indigo-300 shadow-2xs'
-                                    }`}
-                                    title="নাম্বার সহ সম্পূর্ণ অফার ও পোস্ট বিবরণ কপি করুন"
-                                  >
-                                    <span>{isPostCopied ? '✅ ফুল পোস্ট কপি হয়েছে!' : '📄 ফুল পোস্ট কপি'}</span>
-                                  </button>
-                                </div>
-                              </div>
-
-                              {/* Full Post Preview Box */}
-                              <div className="bg-white border border-slate-200/80 rounded-lg p-2 text-[11px] font-mono text-slate-700 font-semibold leading-relaxed flex items-center justify-between gap-2">
-                                <div className="truncate">
-                                  <span className="text-[9.5px] text-slate-400 font-bold block uppercase tracking-wider font-sans">কপিকৃত পোস্ট প্রিভিউঃ</span>
-                                  <span className="text-slate-800 font-extrabold select-all">{fullPostText}</span>
-                                </div>
-                              </div>
-                            </div>
-
-                            {tx.description && (
-                              <p className="text-[11px] bg-slate-50/80 border border-slate-200/60 rounded-lg p-2 text-slate-600 font-medium leading-relaxed">
-                                📦 প্যাক/অফার বিবরণঃ {tx.description}
+                              <p className="font-black text-slate-900">
+                                {tx.userName} <span className="text-[10px] font-mono text-slate-500">({tx.memberId})</span>
                               </p>
-                            )}
+                            </div>
+                            <span className="text-base font-black font-mono text-indigo-700">৳{tx.amount}</span>
                           </div>
 
-                          {/* Quick Admin action panel */}
-                          <div className="bg-slate-50/90 border border-slate-200 rounded-xl p-3.5 flex flex-col sm:flex-row lg:flex-col justify-center items-center gap-3 shrink-0 lg:w-[220px]">
-                            <div className="grid grid-cols-2 gap-2 w-full text-[10px] font-bold text-left">
-                              <div className="space-y-1">
-                                <label className="text-slate-500 block">কমিশন (৳)</label>
-                                <input 
-                                  type="number"
-                                  className="w-full bg-white border border-slate-200 focus:border-indigo-500 rounded-lg p-1.5 text-xs font-black outline-none font-mono"
-                                  value={extraComm}
-                                  onChange={(e) => setTxCommissionMap({
-                                    ...txCommissionMap,
-                                    [tx.id]: Number(e.target.value) || 0
-                                  })}
-                                />
-                              </div>
-                              <div className="space-y-1">
-                                <label className="text-slate-500 block">ক্যাশব্যাক (৳)</label>
-                                <input 
-                                  type="number"
-                                  className="w-full bg-white border border-slate-200 focus:border-indigo-500 rounded-lg p-1.5 text-xs font-black outline-none font-mono"
-                                  value={appCb}
-                                  onChange={(e) => setTxCashbackMap({
-                                    ...txCashbackMap,
-                                    [tx.id]: Number(e.target.value) || 0
-                                  })}
-                                />
-                              </div>
+                          <div className="bg-white border border-slate-200 rounded-xl p-2.5 flex items-center justify-between gap-2 flex-wrap">
+                            <div>
+                              <span className="text-[9.5px] font-bold text-slate-400 block">টার্গেট নম্বর</span>
+                              <span className="font-mono font-black text-emerald-700 text-sm select-all">
+                                {targetPhone || 'পাওয়া যায়নি'}
+                              </span>
                             </div>
-
-                            <div className="flex gap-2 w-full shrink-0 font-sans">
+                            <div className="flex gap-1.5">
                               <button
                                 type="button"
-                                onClick={async () => {
-                                  if (handleApproveTransaction) {
-                                    const modifiedTx = {
-                                      ...tx,
-                                      receiptNo: tx.receiptNo || `REC-${Math.floor(100000 + Math.random() * 900000)}`
-                                    };
-                                    await handleApproveTransaction(modifiedTx);
-                                    fetchData();
-                                  } else {
-                                    alert('অনুমোদন সিস্টেম সংযোগ ত্রুটি!');
-                                  }
-                                }}
-                                className="flex-1 px-3 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black flex items-center justify-center gap-1 transition shadow-sm active:scale-95 cursor-pointer"
+                                onClick={() => handleCopy(targetPhone, `ph-${tx.id}`)}
+                                className="px-2.5 py-1 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-lg text-[10px] font-black cursor-pointer"
                               >
-                                <Check className="w-3.5 h-3.5" /> অনুমোদন
+                                {copiedKey === `ph-${tx.id}` ? '✅ কপি হয়েছে' : '📋 নম্বর কপি'}
                               </button>
                               <button
                                 type="button"
-                                onClick={async () => {
-                                  if (handleRejectTransaction) {
-                                    await handleRejectTransaction(tx.docId || tx.id);
-                                    fetchData();
-                                  } else {
-                                    alert('বাতিলকরণ সিস্টেম সংযোগ ত্রুটি!');
-                                  }
-                                }}
-                                className="px-3 py-2.5 bg-rose-50 hover:bg-rose-100 text-rose-600 border border-rose-200 rounded-xl text-xs font-black flex items-center justify-center gap-1 transition active:scale-95 cursor-pointer"
+                                onClick={() => handleCopy(fullPost, `post-${tx.id}`)}
+                                className="px-2.5 py-1 bg-indigo-50 text-indigo-700 border border-indigo-200 rounded-lg text-[10px] font-black cursor-pointer"
                               >
-                                <X className="w-3.5 h-3.5" /> বাতিল
+                                {copiedKey === `post-${tx.id}` ? '✅ কপি হয়েছে' : '📄 ফুল কপি'}
                               </button>
                             </div>
                           </div>
 
+                          {tx.description && (
+                            <p className="text-[11px] text-slate-600 font-medium bg-white p-2 rounded-xl border border-slate-100">
+                              {tx.description}
+                            </p>
+                          )}
+
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 items-end">
+                            <div>
+                              <label className="text-[9.5px] text-slate-500 font-bold block">কমিশন (৳)</label>
+                              <input
+                                type="number"
+                                value={extraComm}
+                                onChange={(e) => setTxCommissionMap({ ...txCommissionMap, [tx.id]: Number(e.target.value) || 0 })}
+                                className="w-full p-1.5 bg-white border border-slate-200 rounded-lg font-mono font-black"
+                              />
+                            </div>
+                            <div>
+                              <label className="text-[9.5px] text-slate-500 font-bold block">ক্যাশব্যাক (৳)</label>
+                              <input
+                                type="number"
+                                value={appCb}
+                                onChange={(e) => setTxCashbackMap({ ...txCashbackMap, [tx.id]: Number(e.target.value) || 0 })}
+                                className="w-full p-1.5 bg-white border border-slate-200 rounded-lg font-mono font-black"
+                              />
+                            </div>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                if (handleApproveTransaction) {
+                                  await handleApproveTransaction({
+                                    ...tx,
+                                    extraCommission: extraComm,
+                                    approvedCashback: appCb,
+                                    receiptNo: tx.receiptNo || `REC-${Math.floor(100000 + Math.random() * 900000)}`
+                                  });
+                                  showToast('অর্ডার অনুমোদন সম্পন্ন হয়েছে!');
+                                } else {
+                                  showToast('অনুমোদন সিস্টেম সংযুক্ত নেই।', 'error');
+                                }
+                              }}
+                              className="py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-black rounded-xl flex items-center justify-center gap-1 cursor-pointer"
+                            >
+                              <Check className="w-3.5 h-3.5" /> অনুমোদন
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                if (handleRejectTransaction) {
+                                  await handleRejectTransaction(tx.docId || tx.id);
+                                  showToast('অর্ডার বাতিল করা হয়েছে!', 'info');
+                                } else {
+                                  showToast('বাতিল সিস্টেম সংযুক্ত নেই।', 'error');
+                                }
+                              }}
+                              className="py-2 bg-rose-50 hover:bg-rose-100 text-rose-600 border border-rose-200 font-black rounded-xl flex items-center justify-center gap-1 cursor-pointer"
+                            >
+                              <X className="w-3.5 h-3.5" /> বাতিল
+                            </button>
+                          </div>
                         </div>
                       );
                     })}
                   </div>
                 )}
               </div>
-            )}
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
 
-            {/* SECTION 9: TELECOM BANNERS SLIDER */}
-            {activeSection === 'banners' && (
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 text-left">
-                {/* Form to Add Banner */}
-                <form onSubmit={handleAddBanner} className="lg:col-span-5 bg-slate-50 border border-slate-200 p-5 rounded-2xl space-y-4 text-xs">
-                  <div className="border-b border-slate-200 pb-2 mb-2">
-                    <h4 className="text-xs font-black text-slate-750 uppercase tracking-wider font-sans">নতুন ব্যানার স্লাইড এড করুন</h4>
-                    <p className="text-[10px] text-slate-500 font-medium">ব্যবহারকারীদের টেলিকম স্ক্রিনের স্লাইডারে এটি প্রদর্শিত হবে।</p>
-                  </div>
-                  
-                  <div className="space-y-1">
-                    <label className="block text-[10px] font-black text-slate-500 uppercase font-mono">ব্যানার ক্যাটাগরি / ট্যাগ</label>
-                    <input
-                      type="text"
-                      className="w-full bg-white border border-slate-200 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs font-bold outline-none"
-                      placeholder="যেমন: স্পেশাল অফার বা ধামাকা অফার"
-                      value={newBannerTag}
-                      onChange={(e) => setNewBannerTag(e.target.value)}
-                    />
-                  </div>
-
-                  <div className="space-y-1">
-                    <label className="block text-[10px] font-black text-slate-500 uppercase font-mono">ব্যানার টাইটেল (Title)</label>
-                    <input
-                      type="text"
-                      className="w-full bg-white border border-slate-200 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs font-bold outline-none"
-                      placeholder="যেমন: বিএনবি টেলিকম ধামাকা অফার"
-                      value={newBannerTitle}
-                      onChange={(e) => setNewBannerTitle(e.target.value)}
-                      required
-                    />
-                  </div>
-
-                  <div className="space-y-1">
-                    <label className="block text-[10px] font-black text-slate-500 uppercase font-mono">ব্যানার বিবরণ (Description)</label>
-                    <input
-                      type="text"
-                      className="w-full bg-white border border-slate-200 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs font-bold outline-none"
-                      placeholder="যেমন: আজীবন মেয়াদসহ সুপার ক্যাশব্যাক ফ্লেক্সিলোড ড্রাইভ!"
-                      value={newBannerDesc}
-                      onChange={(e) => setNewBannerDesc(e.target.value)}
-                      required
-                    />
-                  </div>
-
-                  <div className="space-y-1">
-                    <label className="block text-[10px] font-black text-slate-500 uppercase font-mono">ব্যানার ব্যাকগ্রাউন্ড গ্রাডিয়েন্ট (Tailwind Classes)</label>
-                    <input
-                      type="text"
-                      className="w-full bg-white border border-slate-200 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs font-bold outline-none font-mono"
-                      placeholder="যেমন: from-slate-950 via-cyan-950 to-emerald-950"
-                      value={newBannerGradient}
-                      onChange={(e) => setNewBannerGradient(e.target.value)}
-                    />
-                  </div>
-
-                  <div className="space-y-1">
-                    <label className="block text-[10px] font-black text-slate-500 uppercase font-mono">ব্যানার ইমেজ লিংক (Image URL)</label>
-                    <input
-                      type="text"
-                      className="w-full bg-white border border-slate-200 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs font-bold outline-none"
-                      placeholder="ইমেজ URL দিন"
-                      value={newBannerImage}
-                      onChange={(e) => setNewBannerImage(e.target.value)}
-                    />
-                  </div>
-
-                  <button
-                    type="submit"
-                    className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black transition shadow-sm active:scale-95 cursor-pointer"
-                  >
-                    নতুন স্লাইড সংরক্ষণ করুন 🚀
-                  </button>
-                </form>
-
-                {/* List of active banners */}
-                <div className="lg:col-span-7 space-y-4">
-                  <div className="border-b border-slate-100 pb-2">
-                    <h4 className="text-xs font-black text-slate-750 uppercase tracking-wider font-sans">সচল টেলিকম স্লাইডার ব্যানার সমূহ ({bannersList.length})</h4>
-                  </div>
-                  
-                  <div className="space-y-3 max-h-[380px] overflow-y-auto pr-1">
-                    {bannersList.length === 0 ? (
-                      <div className="text-center py-16 text-slate-400 text-xs font-bold bg-slate-50 border border-dashed border-slate-200 rounded-xl">
-                        টেলিকম সেকশনে বর্তমানে কোনো সচল স্লাইডার ব্যানার নেই।
-                      </div>
-                    ) : (
-                      bannersList.map((banner, idx) => (
-                        <div key={idx} className="bg-slate-50 border border-slate-200 p-3 rounded-xl flex items-center justify-between gap-3 text-xs text-left">
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="text-[8px] bg-slate-200 text-slate-700 font-black px-1.5 py-0.5 rounded uppercase">
-                                {banner.tag}
-                              </span>
-                              <span className="text-[8px] bg-indigo-50 text-indigo-700 font-extrabold px-1.5 py-0.5 rounded font-mono truncate max-w-[120px]">
-                                ID: {banner.id}
-                              </span>
-                            </div>
-                            <h4 className="text-[11px] font-extrabold text-slate-800 mt-1">{banner.title}</h4>
-                            <p className="text-[10px] text-slate-550 leading-relaxed line-clamp-1 mt-0.5">{banner.description}</p>
-                            {banner.image && (
-                              <img src={banner.image} alt="preview" className="h-10 w-24 object-cover rounded-md border border-slate-200 mt-1" referrerPolicy="no-referrer" />
-                            )}
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteBanner(banner.id)}
-                            className="text-rose-500 hover:text-rose-700 p-2 bg-white hover:bg-rose-50 border border-slate-150 rounded-lg transition shrink-0"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      ))
-                    )}
+      {/* ================================================================= */}
+      {/* MODAL 9: TELECOM HISTORY & MEMBER BALANCE ADJUST                  */}
+      {/* ================================================================= */}
+      <AnimatePresence>
+        {activeModal === 'history_balance' && (
+          <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+            <motion.div
+              initial={{ y: '100%' }}
+              animate={{ y: 0 }}
+              exit={{ y: '100%' }}
+              className="w-full max-w-lg bg-white rounded-t-3xl sm:rounded-3xl overflow-hidden shadow-2xl max-h-[92vh] flex flex-col text-left"
+            >
+              <div className="bg-gradient-to-r from-indigo-700 via-indigo-800 to-slate-900 text-white px-4 py-4 flex items-center justify-between shrink-0">
+                <div className="flex items-center gap-2">
+                  <ClipboardList className="w-5 h-5 text-indigo-200" />
+                  <div>
+                    <h3 className="text-sm font-black">টেলিকম খতিয়ান ও ব্যালেন্স সমন্বয়</h3>
+                    <p className="text-[10px] text-indigo-200 font-medium">সব লেনদেন দেখুন ও সদস্যের ব্যালেন্স যোগ/কর্তন করুন</p>
                   </div>
                 </div>
-              </div>
-            )}
-
-            {/* SECTION 10: SCROLLING TICKER */}
-            {activeSection === 'ticker' && (
-              <div className="space-y-5 text-left max-w-xl mx-auto bg-slate-50 border border-slate-200 p-6 rounded-2xl">
-                <div className="border-b border-slate-200 pb-3">
-                  <h4 className="text-xs font-black text-indigo-950 uppercase tracking-wider font-sans">রানিং এনাউন্সমেন্ট ও স্ক্রলিং টিক্কার টেক্সট</h4>
-                  <p className="text-[10px] text-slate-550 font-semibold leading-relaxed mt-1">
-                    টেলিকম স্ক্রিনের নোটিশ ঘোষণা (ticker) এডিট করতে পারেন যা লাইভ স্ক্রলিং টেক্সট হিসেবে অনবরত চলতে থাকে।
-                  </p>
-                </div>
-
-                <div className="space-y-1 text-xs">
-                  <label className="block text-[10px] font-black text-slate-500 uppercase font-mono">স্ক্রলিং ঘোষণা টেক্সট</label>
-                  <textarea
-                    className="w-full bg-white border border-slate-200 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs font-bold outline-none transition min-h-[110px] leading-relaxed"
-                    placeholder="টেলিকম ফ্লেক্সিলোড ও সুপার ফাস্ট ড্রাইভ অফার গাইড..."
-                    value={tickerText}
-                    onChange={(e) => setTickerText(e.target.value)}
-                    required
-                  />
-                </div>
-
-                <div className="bg-emerald-50 border border-emerald-150 rounded-xl p-3 flex items-start gap-2 text-emerald-800 text-[10px] font-bold">
-                  <span>💡</span>
-                  <p className="leading-normal">এটি সরাসরি সদস্যদের BNB টেলিকম স্ক্রিনের সবুজ রানিং নোটিশ স্ক্রলিং বারে রিয়েল-টাইমে আপডেট হবে।</p>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={handleSaveTicker}
-                  className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black transition shadow-sm active:scale-95 cursor-pointer"
-                >
-                  ঘোষণা টেক্সট লাইভ আপডেট করুন 🚀
+                <button type="button" onClick={() => setActiveModal(null)} className="p-1.5 bg-white/15 rounded-full cursor-pointer">
+                  <X className="w-4 h-4" />
                 </button>
               </div>
-            )}
 
-            {/* SECTION 11: OPERATORS & CATEGORIES MANAGER */}
-            {activeSection === 'categories' && (
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 text-left">
-                {/* Add Category Form */}
-                <form onSubmit={handleAddCategory} className="lg:col-span-5 bg-slate-50 border border-slate-200 p-5 rounded-2xl space-y-4 text-xs">
-                  <div className="border-b border-slate-200 pb-2 mb-2">
-                    <h4 className="text-xs font-black text-slate-750 uppercase tracking-wider font-sans">নতুন অপারেটর / ক্যাটাগরি যোগ করুন</h4>
-                    <p className="text-[10px] text-slate-500 font-medium">টেলিকম স্ক্রিনের নেটওয়ার্ক অপারেটর ফিল্টার বাটন সমূহে এটি যুক্ত হবে।</p>
-                  </div>
-                  
-                  <div className="space-y-1">
-                    <label className="block text-[10px] font-black text-slate-500 uppercase font-mono">অপারেটর আইডি (Operator ID)</label>
-                    <input
-                      type="text"
-                      className="w-full bg-white border border-slate-200 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs font-bold outline-none font-mono"
-                      placeholder="যেমন: Grameenphone বা Robi বা Skitto"
-                      value={newCategoryId}
-                      onChange={(e) => setNewCategoryId(e.target.value)}
-                      required
-                    />
-                  </div>
-
-                  <div className="space-y-1">
-                    <label className="block text-[10px] font-black text-slate-500 uppercase font-mono">অপারেটর লেবেল / নাম (Label Name)</label>
-                    <input
-                      type="text"
-                      className="w-full bg-white border border-slate-200 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs font-bold outline-none"
-                      placeholder="যেমন: GP বা Robi বা Skitto"
-                      value={newCategoryLabel}
-                      onChange={(e) => setNewCategoryLabel(e.target.value)}
-                      required
-                    />
-                  </div>
-
-                  <button
-                    type="submit"
-                    className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black transition shadow-sm active:scale-95 cursor-pointer"
-                  >
-                    অপারেটর ক্যাটাগরি সংরক্ষণ করুন 🚀
-                  </button>
-                </form>
-
-                {/* List of active categories */}
-                <div className="lg:col-span-7 space-y-4">
-                  <div className="border-b border-slate-100 pb-2">
-                    <h4 className="text-xs font-black text-slate-750 uppercase tracking-wider font-sans">সক্রিয় নেটওয়ার্ক অপারেটর তালিকা ({categoriesList.length})</h4>
-                  </div>
-                  
-                  <div className="space-y-2.5 max-h-[380px] overflow-y-auto pr-1">
-                    {categoriesList.length === 0 ? (
-                      <div className="text-center py-16 text-slate-400 text-xs font-bold bg-slate-50 border border-dashed border-slate-200 rounded-xl">
-                        টেলিকম সেকশনে বর্তমানে কোনো কাস্টম অপারেটর সেট করা নেই। (সিস্টেমের ডিফল্ট ৮টি অপারেটর সচল আছে)।
-                      </div>
-                    ) : (
-                      categoriesList.map((cat, idx) => (
-                        <div key={idx} className="bg-slate-50 border border-slate-200 p-3 rounded-xl flex items-center justify-between gap-3 text-xs text-left">
-                          <div className="min-w-0">
-                            <p className="text-xs font-black text-slate-800">{cat.label}</p>
-                            <p className="text-[10px] text-slate-550 font-mono mt-0.5">ID Key: {cat.id}</p>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteCategory(cat.id)}
-                            className="text-rose-500 hover:text-rose-700 p-1.5 bg-white hover:bg-rose-50 border border-slate-150 rounded-lg transition"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* SECTION 12: COMMISSION RATES & DEFAULT PERCENT */}
-            {activeSection === 'rates' && (
-              <div className="space-y-6 text-left max-w-xl mx-auto bg-slate-50 border border-slate-200 p-6 rounded-2xl">
-                <div className="border-b border-slate-200 pb-3">
-                  <h4 className="text-xs font-black text-indigo-950 uppercase tracking-wider font-sans">রিচার্জ ও ডিক্লেয়ার্ড কমিশন লাভ পার্সেন্টেজ হার</h4>
-                  <p className="text-[10px] text-slate-550 font-semibold leading-relaxed mt-1">
-                    গ্রাহকদের রিচার্জ আবেদনের পর স্বয়ংক্রিয়ভাবে প্রদানকৃত লাভ কমিশন পার্সেন্টেজ হার (%) এখানে কনফিগার করুন।
-                  </p>
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs font-bold">
-                  <div className="space-y-1">
-                    <label className="block text-[10px] font-black text-slate-500 uppercase font-mono">মোবাইল রিচার্জ কমিশন (%)</label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      className="w-full bg-white border border-slate-200 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs font-black font-mono outline-none"
-                      value={mobRechargePct}
-                      onChange={(e) => setMobRechargePct(Number(e.target.value) || 0)}
-                    />
-                  </div>
-
-                  <div className="space-y-1">
-                    <label className="block text-[10px] font-black text-slate-500 uppercase font-mono">আলাপ রিচার্জ কমিশন (%)</label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      className="w-full bg-white border border-slate-200 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs font-black font-mono outline-none"
-                      value={alaapRechargePct}
-                      onChange={(e) => setAlaapRechargePct(Number(e.target.value) || 0)}
-                    />
-                  </div>
-
-                  <div className="space-y-1">
-                    <label className="block text-[10px] font-black text-slate-500 uppercase font-mono">ব্রিলিয়ান্ট কমিশন (%)</label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      className="w-full bg-white border border-slate-200 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs font-black font-mono outline-none"
-                      value={brilliantRechargePct}
-                      onChange={(e) => setBrilliantRechargePct(Number(e.target.value) || 0)}
-                    />
-                  </div>
-                </div>
-
-                <div className="bg-amber-50 border border-amber-150 rounded-xl p-3 flex items-start gap-2 text-amber-800 text-[10px] font-bold">
-                  <span>⚠️</span>
-                  <p className="leading-normal">
-                    যদি কোনো ইউজারের প্রোফাইলে স্পেশাল কাস্টম পার্সেন্টেজ সেট করা থাকে (customTelecomPercent), তবে সিস্টেম সেই ইউজারের ক্ষেত্রে ডিফল্ট হারের পরিবর্তে কাস্টম হারটি অগ্রাধিকার দেবে।
-                  </p>
-                </div>
-
+              <div className="flex gap-2 p-2 bg-slate-100 border-b border-slate-200 shrink-0 text-xs font-black">
                 <button
                   type="button"
-                  onClick={handleSaveRates}
-                  className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black transition shadow-sm active:scale-95 cursor-pointer"
+                  onClick={() => setHistoryModalTab('logs')}
+                  className={`flex-1 py-2 rounded-xl cursor-pointer ${
+                    historyModalTab === 'logs' ? 'bg-indigo-700 text-white' : 'text-slate-600'
+                  }`}
                 >
-                  কমিশন রেট সংরক্ষণ করুন 🚀
+                  📜 লেনদেনের ইতিহাস ({telecomLogs.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHistoryModalTab('balance')}
+                  className={`flex-1 py-2 rounded-xl cursor-pointer ${
+                    historyModalTab === 'balance' ? 'bg-indigo-700 text-white' : 'text-slate-600'
+                  }`}
+                >
+                  💸 ব্যালেন্স যোগ / কর্তন
                 </button>
               </div>
-            )}
 
-            {/* SECTION 2: ACTIVE OFFERS & PRESETS */}
-            {activeSection === 'offers' && (
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 text-left">
-                
-                {/* Custom offer publisher form */}
-                <div className="lg:col-span-5 bg-white border border-slate-200 p-5 rounded-2xl space-y-4 shadow-xs">
-                  <div className="border-b border-slate-200 pb-2 mb-2 flex justify-between items-center">
-                    <div>
-                      <h4 className="text-xs font-black text-slate-800 uppercase tracking-wider font-sans">
-                        {editingOfferId ? 'অফার প্যাকেজ এডিট করুন ✏️' : 'নতুন ইন্টারনেট/মিনিট প্যাক এড করুন'}
-                      </h4>
-                      <p className="text-[10px] text-slate-500 font-medium">সদস্যরা এই নতুন প্যাকটি রিচার্জ করার সুযোগ পাবেন।</p>
-                    </div>
-                    {editingOfferId && (
-                      <button
-                        type="button"
-                        onClick={handleCancelEditOffer}
-                        className="text-[10px] bg-slate-100 hover:bg-slate-200 text-slate-700 px-2.5 py-1 rounded-lg font-bold transition cursor-pointer"
-                      >
-                        বাতিল
-                      </button>
-                    )}
-                  </div>
-
-                  <form onSubmit={handlePostOffer} className="space-y-3.5 text-xs">
-                    {offerSuccess && (
-                      <div className="bg-emerald-50 border border-emerald-100 text-emerald-800 text-xs p-2.5 rounded-xl font-bold">
-                        সফল! অফারটি সফলভাবে সংরক্ষণ করা হয়েছে।
-                      </div>
-                    )}
-
-                    <div>
-                      <label className="block text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1 font-mono">
-                        অফার প্যাকেজ নাম
-                      </label>
-                      <input
-                        type="text"
-                        className="w-full bg-slate-50 border border-slate-200 text-slate-800 rounded-xl px-3.5 py-2.5 text-xs focus:ring-1 focus:ring-emerald-500 outline-none font-bold"
-                        placeholder="যেমন: জিপি ৫০ জিবি ইন্টারনেট স্পেশাল ডিল"
-                        value={offerTitle}
-                        onChange={(e) => setOfferTitle(e.target.value)}
-                        required
-                      />
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-3">
-                      <div>
-                        <label className="block text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1 font-mono">
-                          রেগুলার দাম REGULAR PRICE ৳
-                        </label>
-                        <input
-                          type="number"
-                          className="w-full bg-slate-50 border border-slate-200 text-slate-800 rounded-xl px-3.5 py-2.5 text-xs focus:ring-1 focus:ring-emerald-500 outline-none font-black font-mono"
-                          placeholder="যেমন: ৳৫১০"
-                          value={offerCommission}
-                          onChange={(e) => setOfferCommission(e.target.value)}
-                        />
-                      </div>
-
-                      <div>
-                        <label className="block text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1 font-mono">
-                          ক্যাটাগরি
-                        </label>
-                        <select
-                          className="w-full bg-slate-50 border border-slate-200 text-slate-800 rounded-xl px-3 py-2.5 text-xs focus:ring-1 focus:ring-emerald-500 outline-none font-bold cursor-pointer"
-                          value={offerCategory}
-                          onChange={(e) => setOfferCategory(e.target.value as any)}
-                        >
-                          <option value="internet">ডাটা (Internet)</option>
-                          <option value="minute">মিনিট (Minutes)</option>
-                          <option value="bundle">বান্ডেল (Core Combo)</option>
-                        </select>
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-3 font-sans">
-                      <div>
-                        <label className="block text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1 font-mono">
-                          মেয়াদ (VALIDITY)
-                        </label>
-                        <input
-                          type="text"
-                          className="w-full bg-slate-50 border border-slate-200 text-slate-800 rounded-xl px-3 py-2.5 text-xs focus:ring-1 focus:ring-emerald-500 outline-none font-bold"
-                          placeholder="যেমন: ৩০ দিন"
-                          value={offerValidity}
-                          onChange={(e) => setOfferValidity(e.target.value)}
-                          required
-                        />
-                      </div>
-
-                      <div>
-                        <label className="block text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1 font-mono">
-                          মূল্য (PRICE ৳)
-                        </label>
-                        <input
-                          type="number"
-                          className="w-full bg-slate-50 border border-slate-200 text-slate-800 rounded-xl px-3 py-2.5 text-xs focus:ring-1 focus:ring-emerald-500 outline-none font-black font-mono"
-                          placeholder="৳ BDT"
-                          value={offerPrice}
-                          onChange={(e) => setOfferPrice(e.target.value)}
-                          required
-                        />
-                      </div>
-                    </div>
-
-                    <div>
-                      <label className="block text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1 font-mono">
-                        অপারেটর
-                      </label>
-                      <select
-                        className="w-full bg-slate-50 border border-slate-200 text-slate-800 rounded-xl px-3 py-2.5 text-xs focus:ring-1 focus:ring-emerald-500 outline-none font-bold cursor-pointer"
-                        value={offerOperator}
-                        onChange={(e) => setOfferOperator(e.target.value)}
-                      >
-                        <option value="Grameenphone">Grameenphone</option>
-                        <option value="Robi">Robi</option>
-                        <option value="Airtel">Airtel</option>
-                        <option value="Banglalink">Banglalink</option>
-                        <option value="Teletalk">Teletalk</option>
-                        <option value="Skitto">Skitto</option>
-                        <option value="Alaap">Alaap (IPSP)</option>
-                      </select>
-                    </div>
-
-                    <div className="flex items-center gap-2 pt-1 font-sans">
-                      <input
-                        type="checkbox"
-                        id="telecom-hot-offer"
-                        className="rounded text-emerald-600 focus:ring-emerald-500 bg-white border-slate-200 cursor-pointer"
-                        checked={offerIsHot}
-                        onChange={(e) => setOfferIsHot(e.target.checked)}
-                      />
-                      <label htmlFor="telecom-hot-offer" className="text-[11px] text-slate-650 font-bold select-none cursor-pointer">
-                        এই অফারটি হট ড্রাইভ হিসেবে হাইলাইট করুন
-                      </label>
-                    </div>
-
+              <div className="p-4 overflow-y-auto flex-1 space-y-3 text-xs">
+                {historyModalTab === 'logs' ? (
+                  <>
                     <div className="flex gap-2">
-                      <button
-                        type="submit"
-                        className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold rounded-xl text-xs transition cursor-pointer font-sans shadow-xs"
-                      >
-                        {editingOfferId ? 'প্যাকেজ আপডেট করুন ✏️' : 'নতুন প্যাকেজ প্রকাশ করুন 🚀'}
-                      </button>
-                      {editingOfferId && (
-                        <button
-                          type="button"
-                          onClick={handleCancelEditOffer}
-                          className="px-4 py-2.5 bg-slate-200 hover:bg-slate-300 text-slate-800 font-bold rounded-xl text-xs transition cursor-pointer"
-                        >
-                          বাতিল
-                        </button>
-                      )}
-                    </div>
-                  </form>
-                </div>
-
-                {/* Offer list and filters */}
-                <div className="lg:col-span-7 space-y-4">
-                  <div className="flex justify-between items-center border-b border-slate-200 pb-2">
-                    <h4 className="text-xs font-black text-slate-700 uppercase tracking-wider font-sans">
-                      সচল ব্রডব্যান্ড ও টেলিকম অফার সমূহ ({filteredAdminOffers.length})
-                    </h4>
-                    {offers.length === 0 && (
-                      <button
-                        onClick={handleSeedDefaultOffers}
-                        className="text-[10px] bg-emerald-950/90 hover:bg-emerald-900 text-emerald-400 font-extrabold px-3 py-1.5 rounded-lg border border-emerald-900/50 transition-all cursor-pointer"
-                      >
-                        ডিফল্ট ৩জি/৪জি প্যাক লোড দিন
-                      </button>
-                    )}
-                  </div>
-
-                  {/* Network Operator Category Tabs (নেটওয়ার্ক অপারেটর ক্যাটাগরি) */}
-                  <div className="space-y-1.5">
-                    <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">নেটওয়ার্ক অপারেটর ক্যাটাগরি</span>
-                    <div className="flex gap-1.5 overflow-x-auto pb-1 scrollbar-thin">
-                      {[
-                        { id: 'all', label: 'সব অপারেটর' },
-                        { id: 'Grameenphone', label: 'GRAMEENPHONE' },
-                        { id: 'Robi', label: 'ROBI' },
-                        { id: 'Airtel', label: 'AIRTEL' },
-                        { id: 'Banglalink', label: 'BANGLALINK' },
-                        { id: 'Teletalk', label: 'TELETALK' },
-                        { id: 'Skitto', label: 'SKITTO' },
-                        { id: 'Alaap', label: 'ALAAP' }
-                      ].map((opTab, idx) => (
-                        <button
-                          key={`${opTab.id}-${idx}`}
-                          type="button"
-                          onClick={() => setAdminOfferOperatorFilter(opTab.id)}
-                          className={`px-3 py-1 text-[10.5px] font-black rounded-lg transition shrink-0 uppercase cursor-pointer ${
-                            adminOfferOperatorFilter.toLowerCase() === opTab.id.toLowerCase()
-                              ? 'bg-indigo-600 text-white shadow-xs'
-                              : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                          }`}
-                        >
-                          {opTab.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  {/* Offer Sub-tabs & Search Input */}
-                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
-                    <div className="sm:col-span-7 flex bg-slate-100 p-0.5 rounded-xl border border-slate-200">
-                      {[
-                        { id: 'all', label: 'সকল অফার' },
-                        { id: 'internet', label: 'ডাটা প্যাক' },
-                        { id: 'minute', label: 'মিনিট প্যাক' },
-                        { id: 'bundle', label: 'বান্ডেল অফার' }
-                      ].map((catTab, idx) => (
-                        <button
-                          key={`${catTab.id}-${idx}`}
-                          type="button"
-                          onClick={() => setAdminOfferCategoryFilter(catTab.id)}
-                          className={`flex-1 py-1 text-[10px] font-black rounded-lg transition cursor-pointer ${
-                            adminOfferCategoryFilter === catTab.id ? 'bg-white text-indigo-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'
-                          }`}
-                        >
-                          {catTab.label}
-                        </button>
-                      ))}
-                    </div>
-                    <div className="sm:col-span-5 relative">
-                      <input
-                        type="text"
-                        placeholder="অপারেশন বা ধামাকা প্যাক খুঁজুন..."
-                        value={adminOfferSearchQuery}
-                        onChange={(e) => setAdminOfferSearchQuery(e.target.value)}
-                        className="w-full bg-white border border-slate-200 rounded-xl pl-8 pr-3 py-1.5 text-xs font-bold text-slate-800 placeholder-slate-400 outline-none focus:ring-1 focus:ring-indigo-500"
-                      />
-                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2.5" />
-                    </div>
-                  </div>
-
-                  {/* Offers Cards Grid */}
-                  <div className="space-y-2.5 max-h-[460px] overflow-y-auto pr-1">
-                    {filteredAdminOffers.length === 0 ? (
-                      <div className="text-center py-12 text-slate-400 text-xs font-bold bg-slate-50 border border-dashed border-slate-200 rounded-2xl">
-                        কোনো অফার পাওয়া যায়নি।
-                      </div>
-                    ) : (
-                      filteredAdminOffers.map((op, idx) => {
-                        let brandColor = 'bg-blue-600 text-white';
-                        if (op.operator.toLowerCase() === 'robi') brandColor = 'bg-red-600 text-white';
-                        if (op.operator.toLowerCase() === 'airtel') brandColor = 'bg-rose-600 text-white';
-                        if (op.operator.toLowerCase() === 'banglalink') brandColor = 'bg-orange-500 text-white';
-                        if (op.operator.toLowerCase() === 'teletalk') brandColor = 'bg-emerald-600 text-white';
-                        if (op.operator.toLowerCase() === 'skitto') brandColor = 'bg-yellow-400 text-slate-950';
-                        if (op.operator.toLowerCase() === 'alaap') brandColor = 'bg-purple-600 text-white';
-
-                        return (
-                          <div key={`${op.id}-${idx}`} className="bg-white border border-slate-200 p-3.5 rounded-2xl flex items-center justify-between gap-3 hover:border-slate-300 transition shadow-2xs">
-                            <div className="space-y-1 min-w-0 flex-1">
-                              <div className="flex items-center gap-1.5 flex-wrap">
-                                <span className={`text-[8.5px] font-black px-2 py-0.5 rounded-md uppercase tracking-wide ${brandColor}`}>
-                                  {op.operator}
-                                </span>
-                                {op.isHot && (
-                                  <span className="text-[8.5px] bg-rose-50 text-rose-600 font-black px-1.5 py-0.5 rounded-md border border-rose-100 flex items-center gap-0.5">
-                                    🔥 HOT
-                                  </span>
-                                )}
-                                <span className="text-[8.5px] bg-slate-100 text-slate-600 font-bold px-1.5 py-0.5 rounded-md border border-slate-200">
-                                  {op.validity}
-                                </span>
-                              </div>
-                              <h4 className="text-[12px] font-black text-slate-800 line-clamp-1">{op.title}</h4>
-                            </div>
-
-                            <div className="flex items-center gap-3 shrink-0">
-                              {((op.commission !== undefined && Number(op.commission) > 0) || (op.regularPrice !== undefined && Number(op.regularPrice) > 0)) && (
-                                <div className="text-right">
-                                  <span className="text-[9.5px] text-slate-500 font-bold block">রেগুলার</span>
-                                  <span className="text-xs font-black font-mono text-slate-800 line-through decoration-rose-500">৳{op.regularPrice || (Number(op.price) + Number(op.commission || 0))}</span>
-                                </div>
-                              )}
-                              <div className="text-right">
-                                <span className="text-[9.5px] text-slate-500 font-bold block">অফারে কিনুন</span>
-                                <span className="text-xs font-black font-mono text-emerald-600">৳{op.price}</span>
-                              </div>
-
-                              <div className="flex items-center gap-1">
-                                <button
-                                  type="button"
-                                  onClick={() => handleStartEditOffer(op)}
-                                  className="text-indigo-600 hover:text-indigo-800 p-1.5 bg-indigo-50 hover:bg-indigo-100 rounded-lg border border-indigo-100 transition cursor-pointer"
-                                  title="এডিট করুন"
-                                >
-                                  ✏️
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleDeleteOffer(op.id, op.docId)}
-                                  className="text-red-500 hover:text-red-700 p-1.5 bg-red-50 hover:bg-red-100 rounded-lg border border-red-100 transition cursor-pointer"
-                                  title="ডিলিট করুন"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
-                            </div>
-                          </div>
-                        );
-                      })
-                    )}
-                  </div>
-                </div>
-
-              </div>
-            )}
-
-            {/* SECTION 3: RECHARGE SLABS */}
-            {activeSection === 'slabs' && (
-              <div className="space-y-4 text-left">
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                  
-                  {/* Slab 1 */}
-                  <div className="bg-slate-50 border border-slate-200 p-4.5 rounded-2xl space-y-3.5 text-xs">
-                    <span className="text-[9px] bg-emerald-50 text-emerald-700 border border-emerald-200 font-black px-2.5 py-0.5 rounded-lg uppercase tracking-wide">স্ল্যাব ১ (বাটন)</span>
-                    <div className="space-y-1">
-                      <label className="block text-[10px] font-bold text-slate-500">রিচার্জের পরিমাণ (৳)</label>
-                      <input
-                        type="number"
-                        className="w-full bg-white border border-slate-200 focus:border-emerald-500 rounded-xl px-3 py-2 text-xs font-bold outline-none font-mono"
-                        value={cfgSlab1Amt}
-                        onChange={(e) => setCfgSlab1Amt(Number(e.target.value))}
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="block text-[10px] font-bold text-slate-500">বিশেষ ক্যাশব্যাক (৳)</label>
-                      <input
-                        type="number"
-                        className="w-full bg-white border border-slate-200 focus:border-emerald-500 rounded-xl px-3 py-2 text-xs font-bold outline-none font-mono"
-                        value={cfgSlab1Cb}
-                        onChange={(e) => setCfgSlab1Cb(Number(e.target.value))}
-                      />
-                    </div>
-                  </div>
-
-                  {/* Slab 2 */}
-                  <div className="bg-slate-50 border border-slate-200 p-4.5 rounded-2xl space-y-3.5 text-xs">
-                    <span className="text-[9px] bg-emerald-50 text-emerald-700 border border-emerald-200 font-black px-2.5 py-0.5 rounded-lg uppercase tracking-wide">স্ল্যাব ২ (বাটন)</span>
-                    <div className="space-y-1">
-                      <label className="block text-[10px] font-bold text-slate-500">রিচার্জের পরিমাণ (৳)</label>
-                      <input
-                        type="number"
-                        className="w-full bg-white border border-slate-200 focus:border-emerald-500 rounded-xl px-3 py-2 text-xs font-bold outline-none font-mono"
-                        value={cfgSlab2Amt}
-                        onChange={(e) => setCfgSlab2Amt(Number(e.target.value))}
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="block text-[10px] font-bold text-slate-500">বিশেষ ক্যাশব্যাক (৳)</label>
-                      <input
-                        type="number"
-                        className="w-full bg-white border border-slate-200 focus:border-emerald-500 rounded-xl px-3 py-2 text-xs font-bold outline-none font-mono"
-                        value={cfgSlab2Cb}
-                        onChange={(e) => setCfgSlab2Cb(Number(e.target.value))}
-                      />
-                    </div>
-                  </div>
-
-                  {/* Slab 3 */}
-                  <div className="bg-slate-50 border border-slate-200 p-4.5 rounded-2xl space-y-3.5 text-xs">
-                    <span className="text-[9px] bg-emerald-50 text-emerald-700 border border-emerald-200 font-black px-2.5 py-0.5 rounded-lg uppercase tracking-wide">স্ল্যাব ৩ (বাটন)</span>
-                    <div className="space-y-1">
-                      <label className="block text-[10px] font-bold text-slate-500">রিচার্জের পরিমাণ (৳)</label>
-                      <input
-                        type="number"
-                        className="w-full bg-white border border-slate-200 focus:border-emerald-500 rounded-xl px-3 py-2 text-xs font-bold outline-none font-mono"
-                        value={cfgSlab3Amt}
-                        onChange={(e) => setCfgSlab3Amt(Number(e.target.value))}
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="block text-[10px] font-bold text-slate-500">বিশেষ ক্যাশব্যাক (৳)</label>
-                      <input
-                        type="number"
-                        className="w-full bg-white border border-slate-200 focus:border-emerald-500 rounded-xl px-3 py-2 text-xs font-bold outline-none font-mono"
-                        value={cfgSlab3Cb}
-                        onChange={(e) => setCfgSlab3Cb(Number(e.target.value))}
-                      />
-                    </div>
-                  </div>
-
-                  {/* Slab 4 */}
-                  <div className="bg-slate-50 border border-slate-200 p-4.5 rounded-2xl space-y-3.5 text-xs">
-                    <span className="text-[9px] bg-emerald-50 text-emerald-700 border border-emerald-200 font-black px-2.5 py-0.5 rounded-lg uppercase tracking-wide">স্ল্যাব ৪ (বাটন)</span>
-                    <div className="space-y-1">
-                      <label className="block text-[10px] font-bold text-slate-500">রিচার্জের পরিমাণ (৳)</label>
-                      <input
-                        type="number"
-                        className="w-full bg-white border border-slate-200 focus:border-emerald-500 rounded-xl px-3 py-2 text-xs font-bold outline-none font-mono"
-                        value={cfgSlab4Amt}
-                        onChange={(e) => setCfgSlab4Amt(Number(e.target.value))}
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="block text-[10px] font-bold text-slate-500">বিশেষ ক্যাশব্যাক (৳)</label>
-                      <input
-                        type="number"
-                        className="w-full bg-white border border-slate-200 focus:border-emerald-500 rounded-xl px-3 py-2 text-xs font-bold outline-none font-mono"
-                        value={cfgSlab4Cb}
-                        onChange={(e) => setCfgSlab4Cb(Number(e.target.value))}
-                      />
-                    </div>
-                  </div>
-
-                </div>
-
-                <div className="flex justify-end pt-3">
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      try {
-                        const updatedSlabs = [
-                          { amount: Number(cfgSlab1Amt) || 20, cashback: Number(cfgSlab1Cb) || 0 },
-                          { amount: Number(cfgSlab2Amt) || 50, cashback: Number(cfgSlab2Cb) || 5 },
-                          { amount: Number(cfgSlab3Amt) || 100, cashback: Number(cfgSlab3Cb) || 0 },
-                          { amount: Number(cfgSlab4Amt) || 500, cashback: Number(cfgSlab4Cb) || 0 }
-                        ];
-                        
-                        const configRef = doc(db, 'system_settings', 'app_config');
-                        await setDoc(configRef, { telecomDefaultSlabs: updatedSlabs }, { merge: true });
-                        alert("৪টি ডিফল্ট রিচার্জ স্ল্যাব ও ক্যাশব্যাক সেটিংস সফলভাবে সংরক্ষণ করা হয়েছে!");
-                      } catch (err: any) {
-                        console.error("Error saving default slabs:", err);
-                        alert("স্ল্যাব সেটিংস সেভ করতে সমস্যা হয়েছেঃ " + err.message);
-                      }
-                    }}
-                    className="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black transition-all hover:scale-101 active:scale-95 shadow-sm cursor-pointer flex items-center gap-1.5 font-sans"
-                  >
-                    <CheckCircle2 className="w-4 h-4" /> স্ল্যাব সেটিংস সংরক্ষণ করুন
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* SECTION 4: OPERATOR CASHBACKS */}
-            {activeSection === 'operators' && (
-              <div className="space-y-4 text-left">
-                
-                {/* Editable Slab Amounts Customizer */}
-                <div className="bg-indigo-50/80 border border-indigo-200/80 p-4 rounded-2xl space-y-3">
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <h4 className="text-xs font-black text-indigo-950 flex items-center gap-1.5 font-sans">
-                        <span>✏️</span> রিচার্জ স্ল্যাব টাকার পরিমাণ এডিটর (Custom Slab Amounts)
-                      </h4>
-                      <p className="text-[10.5px] text-indigo-700/80 font-medium mt-0.5">
-                        নিচে স্ল্যাব ১, স্ল্যাব ২, স্ল্যাব ৩ ও স্ল্যাব ৪ এর রিচার্জ টাকার পরিমাণগুলো (যেমন: ২০, ৫০, ১০০, ২০০, ৫০০) নিজের ইচ্ছামতো টাইপ করে চেঞ্জ বা এডিট করতে পারেন।
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-                    <div className="bg-white p-2.5 rounded-xl border border-indigo-150 shadow-2xs space-y-1">
-                      <label className="block text-[10px] font-bold text-slate-600">স্ল্যাব ১ পরিমাণ (৳)</label>
-                      <input
-                        type="number"
-                        className="w-full bg-slate-50 border border-slate-200 focus:border-indigo-500 focus:bg-white rounded-lg px-2.5 py-1.5 text-xs font-black font-mono text-indigo-900 outline-none"
-                        value={cfgSlab1Amt}
-                        onChange={(e) => setCfgSlab1Amt(Number(e.target.value) || 0)}
-                        placeholder="20"
-                      />
-                    </div>
-                    <div className="bg-white p-2.5 rounded-xl border border-indigo-150 shadow-2xs space-y-1">
-                      <label className="block text-[10px] font-bold text-slate-600">স্ল্যাব ২ পরিমাণ (৳)</label>
-                      <input
-                        type="number"
-                        className="w-full bg-slate-50 border border-slate-200 focus:border-indigo-500 focus:bg-white rounded-lg px-2.5 py-1.5 text-xs font-black font-mono text-indigo-900 outline-none"
-                        value={cfgSlab2Amt}
-                        onChange={(e) => setCfgSlab2Amt(Number(e.target.value) || 0)}
-                        placeholder="50"
-                      />
-                    </div>
-                    <div className="bg-white p-2.5 rounded-xl border border-indigo-150 shadow-2xs space-y-1">
-                      <label className="block text-[10px] font-bold text-slate-600">স্ল্যাব ৩ পরিমাণ (৳)</label>
-                      <input
-                        type="number"
-                        className="w-full bg-slate-50 border border-slate-200 focus:border-indigo-500 focus:bg-white rounded-lg px-2.5 py-1.5 text-xs font-black font-mono text-indigo-900 outline-none"
-                        value={cfgSlab3Amt}
-                        onChange={(e) => setCfgSlab3Amt(Number(e.target.value) || 0)}
-                        placeholder="100"
-                      />
-                    </div>
-                    <div className="bg-white p-2.5 rounded-xl border border-indigo-150 shadow-2xs space-y-1">
-                      <label className="block text-[10px] font-bold text-slate-600">স্ল্যাব ৪ পরিমাণ (৳)</label>
-                      <input
-                        type="number"
-                        className="w-full bg-slate-50 border border-slate-200 focus:border-indigo-500 focus:bg-white rounded-lg px-2.5 py-1.5 text-xs font-black font-mono text-indigo-900 outline-none"
-                        value={cfgSlab4Amt}
-                        onChange={(e) => setCfgSlab4Amt(Number(e.target.value) || 0)}
-                        placeholder="500"
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                  {['Grameenphone', 'Robi', 'Airtel', 'Banglalink', 'Teletalk', 'Skitto'].map((operator) => {
-                    const cbData = cfgOperatorCashbacks[operator] || { slab1: 0, slab2: 0, slab3: 0, slab4: 0 };
-                    return (
-                      <div key={operator} className="bg-slate-50 border border-slate-200 p-4 rounded-2xl space-y-3 text-xs shadow-2xs">
-                        <div className="flex items-center justify-between border-b border-slate-200/60 pb-2">
-                          <div className="flex items-center gap-2">
-                            <div className={`w-6 h-6 rounded-full flex items-center justify-center text-[9px] font-black ${
-                              operator === 'Grameenphone' ? 'bg-blue-500 text-white' :
-                              operator === 'Robi' ? 'bg-red-500 text-white' :
-                              operator === 'Airtel' ? 'bg-rose-600 text-white' :
-                              operator === 'Banglalink' ? 'bg-orange-500 text-white' :
-                              operator === 'Teletalk' ? 'bg-emerald-600 text-white' :
-                              'bg-yellow-450 text-slate-900'
-                            }`}>
-                              {operator === 'Grameenphone' ? 'GP' : operator === 'Banglalink' ? 'BL' : operator.substring(0, 4)}
-                            </div>
-                            <span className="text-xs font-black text-slate-800">{operator}</span>
-                          </div>
-                          <span className="text-[9px] font-bold text-slate-500 bg-white border border-slate-200 px-2 py-0.5 rounded-full">ক্যাশব্যাক (৳)</span>
-                        </div>
-
-                        <div className="grid grid-cols-2 gap-3 text-[10px]">
-                          <div>
-                            <div className="flex items-center justify-between mb-1 bg-white border border-slate-200 px-2 py-1 rounded-lg">
-                              <div className="flex items-center gap-1">
-                                <span className="text-slate-500 font-extrabold text-[10px]">৳</span>
-                                <input
-                                  type="number"
-                                  className="w-12 font-mono font-black text-[11px] text-indigo-900 bg-slate-50 border border-slate-200 rounded px-1 py-0.2 focus:bg-white focus:border-indigo-500 outline-none"
-                                  value={cfgSlab1Amt}
-                                  onChange={(e) => setCfgSlab1Amt(Number(e.target.value) || 0)}
-                                  title="স্ল্যাব ১ টাকার পরিমাণ পরিবর্তন করুন"
-                                />
-                              </div>
-                              <span className="text-[9px] text-slate-400 font-bold">(স্ল্যাব ১)</span>
-                            </div>
-                            <input
-                              type="number"
-                              className="w-full bg-white border border-slate-200 focus:border-indigo-500 rounded-lg px-2.5 py-1.5 text-xs font-bold outline-none font-mono"
-                              value={cbData.slab1}
-                              onChange={(e) => {
-                                const val = Number(e.target.value) || 0;
-                                setCfgOperatorCashbacks({
-                                  ...cfgOperatorCashbacks,
-                                  [operator]: { ...cbData, slab1: val }
-                                });
-                              }}
-                              placeholder="0"
-                            />
-                          </div>
-                          <div>
-                            <div className="flex items-center justify-between mb-1 bg-white border border-slate-200 px-2 py-1 rounded-lg">
-                              <div className="flex items-center gap-1">
-                                <span className="text-slate-500 font-extrabold text-[10px]">৳</span>
-                                <input
-                                  type="number"
-                                  className="w-12 font-mono font-black text-[11px] text-indigo-900 bg-slate-50 border border-slate-200 rounded px-1 py-0.2 focus:bg-white focus:border-indigo-500 outline-none"
-                                  value={cfgSlab2Amt}
-                                  onChange={(e) => setCfgSlab2Amt(Number(e.target.value) || 0)}
-                                  title="স্ল্যাব ২ টাকার পরিমাণ পরিবর্তন করুন"
-                                />
-                              </div>
-                              <span className="text-[9px] text-slate-400 font-bold">(স্ল্যাব ২)</span>
-                            </div>
-                            <input
-                              type="number"
-                              className="w-full bg-white border border-slate-200 focus:border-indigo-500 rounded-lg px-2.5 py-1.5 text-xs font-bold outline-none font-mono"
-                              value={cbData.slab2}
-                              onChange={(e) => {
-                                const val = Number(e.target.value) || 0;
-                                setCfgOperatorCashbacks({
-                                  ...cfgOperatorCashbacks,
-                                  [operator]: { ...cbData, slab2: val }
-                                });
-                              }}
-                              placeholder="0"
-                            />
-                          </div>
-                          <div>
-                            <div className="flex items-center justify-between mb-1 bg-white border border-slate-200 px-2 py-1 rounded-lg">
-                              <div className="flex items-center gap-1">
-                                <span className="text-slate-500 font-extrabold text-[10px]">৳</span>
-                                <input
-                                  type="number"
-                                  className="w-12 font-mono font-black text-[11px] text-indigo-900 bg-slate-50 border border-slate-200 rounded px-1 py-0.2 focus:bg-white focus:border-indigo-500 outline-none"
-                                  value={cfgSlab3Amt}
-                                  onChange={(e) => setCfgSlab3Amt(Number(e.target.value) || 0)}
-                                  title="স্ল্যাব ৩ টাকার পরিমাণ পরিবর্তন করুন"
-                                />
-                              </div>
-                              <span className="text-[9px] text-slate-400 font-bold">(স্ল্যাব ৩)</span>
-                            </div>
-                            <input
-                              type="number"
-                              className="w-full bg-white border border-slate-200 focus:border-indigo-500 rounded-lg px-2.5 py-1.5 text-xs font-bold outline-none font-mono"
-                              value={cbData.slab3}
-                              onChange={(e) => {
-                                const val = Number(e.target.value) || 0;
-                                setCfgOperatorCashbacks({
-                                  ...cfgOperatorCashbacks,
-                                  [operator]: { ...cbData, slab3: val }
-                                });
-                              }}
-                              placeholder="0"
-                            />
-                          </div>
-                          <div>
-                            <div className="flex items-center justify-between mb-1 bg-white border border-slate-200 px-2 py-1 rounded-lg">
-                              <div className="flex items-center gap-1">
-                                <span className="text-slate-500 font-extrabold text-[10px]">৳</span>
-                                <input
-                                  type="number"
-                                  className="w-12 font-mono font-black text-[11px] text-indigo-900 bg-slate-50 border border-slate-200 rounded px-1 py-0.2 focus:bg-white focus:border-indigo-500 outline-none"
-                                  value={cfgSlab4Amt}
-                                  onChange={(e) => setCfgSlab4Amt(Number(e.target.value) || 0)}
-                                  title="স্ল্যাব ৪ টাকার পরিমাণ পরিবর্তন করুন"
-                                />
-                              </div>
-                              <span className="text-[9px] text-slate-400 font-bold">(স্ল্যাব ৪)</span>
-                            </div>
-                            <input
-                              type="number"
-                              className="w-full bg-white border border-slate-200 focus:border-indigo-500 rounded-lg px-2.5 py-1.5 text-xs font-bold outline-none font-mono"
-                              value={cbData.slab4}
-                              onChange={(e) => {
-                                const val = Number(e.target.value) || 0;
-                                setCfgOperatorCashbacks({
-                                  ...cfgOperatorCashbacks,
-                                  [operator]: { ...cbData, slab4: val }
-                                });
-                              }}
-                              placeholder="0"
-                            />
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-
-                <div className="flex justify-end pt-3">
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      try {
-                        const updatedSlabs = [
-                          { amount: Number(cfgSlab1Amt) || 20, cashback: Number(cfgSlab1Cb) || 0 },
-                          { amount: Number(cfgSlab2Amt) || 50, cashback: Number(cfgSlab2Cb) || 0 },
-                          { amount: Number(cfgSlab3Amt) || 100, cashback: Number(cfgSlab3Cb) || 0 },
-                          { amount: Number(cfgSlab4Amt) || 500, cashback: Number(cfgSlab4Cb) || 0 }
-                        ];
-                        const configRef = doc(db, 'system_settings', 'app_config');
-                        await setDoc(configRef, { 
-                          telecomOperatorCashbacks: cfgOperatorCashbacks,
-                          telecomDefaultSlabs: updatedSlabs
-                        }, { merge: true });
-                        alert("অপারেটর ক্যাশব্যাক ও স্ল্যাব পরিমাণ সফলভাবে সংরক্ষণ করা হয়েছে!");
-                      } catch (err: any) {
-                        console.error("Error saving operator cashbacks:", err);
-                        alert("অপারেটর ক্যাশব্যাক সেভ করতে ত্রুটি ঘটেছে: " + err.message);
-                      }
-                    }}
-                    className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black transition shadow-sm cursor-pointer flex items-center gap-1.5"
-                  >
-                    <CheckCircle2 className="w-4 h-4" /> অপারেটর ক্যাশব্যাক ও স্ল্যাব সংরক্ষণ করুন
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* SECTION 5: CASHBACK TRIGGER RULES */}
-            {activeSection === 'cashback_rules' && (
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 text-left">
-                
-                {/* Form to Add / Edit Rule */}
-                <form onSubmit={handleAddCashbackRule} className="lg:col-span-5 bg-slate-50 border border-slate-200 p-5 rounded-2xl space-y-4">
-                  <div className="border-b border-slate-200/60 pb-2 mb-2 flex items-center justify-between">
-                    <div>
-                      <h4 className="text-xs font-black text-slate-700 uppercase tracking-wider font-sans flex items-center gap-1.5">
-                        {editingCbRuleId ? (
-                          <>
-                            <span className="p-1 bg-amber-100 text-amber-800 rounded-md">✏️</span>
-                            ক্যাশব্যাক রুল এডিট করুন
-                          </>
-                        ) : (
-                          <>
-                            <span className="p-1 bg-purple-100 text-purple-800 rounded-md">➕</span>
-                            নতুন ক্যাশব্যাক রুল যোগ করুন
-                          </>
-                        )}
-                      </h4>
-                      <p className="text-[10px] text-slate-500 font-medium mt-0.5">
-                        {editingCbRuleId ? 'বিদ্যমান ক্যাশব্যাক রুলের তথ্য পরিবর্তন করে সেভ করুন।' : 'গ্রাহকরা নির্দিষ্ট পরিমাণ রিচার্জে ও নির্দিষ্ট অপারেটরে কাস্টম বোনাস টাকা পাবেন।'}
-                      </p>
-                    </div>
-                    {editingCbRuleId && (
-                      <button
-                        type="button"
-                        onClick={handleCancelEditCashbackRule}
-                        className="px-2 py-1 bg-rose-100 hover:bg-rose-200 text-rose-800 text-[10px] font-black rounded-lg transition"
-                      >
-                        বাতিল ✕
-                      </button>
-                    )}
-                  </div>
-                  
-                  {/* Operator Selection */}
-                  <div className="space-y-1">
-                    <label className="block text-[10px] font-black text-slate-600 uppercase tracking-wider font-sans">
-                      প্রযোজ্য সিম অপারেটর (Target SIM Operator)
-                    </label>
-                    <select
-                      className="w-full bg-white border border-slate-200 focus:border-purple-500 rounded-xl px-3 py-2 text-xs font-extrabold text-slate-800 outline-none font-sans cursor-pointer shadow-2xs"
-                      value={cbOperatorRule}
-                      onChange={(e) => setCbOperatorRule(e.target.value)}
-                    >
-                      <option value="all">🌐 সকল অপারেটর (All Operators)</option>
-                      <option value="Grameenphone">💙 গ্রামীনফোন (Grameenphone)</option>
-                      <option value="Robi">🔴 রবি (Robi)</option>
-                      <option value="Airtel">🔴 এয়ারটেল (Airtel)</option>
-                      <option value="Banglalink">🟠 বাংলালিংক (Banglalink)</option>
-                      <option value="Teletalk">🟢 টেলিটক (Teletalk)</option>
-                      <option value="Skitto">🟡 স্কিটো (Skitto)</option>
-                      <option value="Alaap">🟣 আলাপ (Alaap)</option>
-                      <option value="Brilliant">🔵 ব্রিলিয়ান্ট (Brilliant)</option>
-                      <option value="custom">✍️ কাস্টম অপারেটর/নাম টাইপ করুন (Custom Operator)</option>
-                    </select>
-
-                    {/* Custom Operator Name Input */}
-                    {cbOperatorRule === 'custom' && (
-                      <div className="pt-2">
-                        <label className="block text-[9.5px] font-bold text-purple-700 mb-1">
-                          অপারেটর / অফারের নাম টাইপ করুন (যেমনঃ গ্রামীন ৫০ টাকা রিচার্জ)
-                        </label>
+                      <div className="relative flex-1">
+                        <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
                         <input
                           type="text"
-                          className="w-full bg-white border border-purple-200 focus:border-purple-500 rounded-xl px-3 py-2 text-xs font-bold text-slate-800 outline-none"
-                          placeholder="যেমনঃ গ্রামীনফোন ৫০ টাকা অফার"
-                          value={cbCustomOperator}
-                          onChange={(e) => setCbCustomOperator(e.target.value)}
-                          required={cbOperatorRule === 'custom'}
-                        />
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-3 text-xs">
-                    <div className="space-y-1">
-                      <label className="block text-[10px] font-black text-slate-500 uppercase tracking-widest font-mono">রিচার্জের পরিমাণ (৳)</label>
-                      <input
-                        type="number"
-                        className="w-full bg-white border border-slate-200 focus:border-purple-500 rounded-xl px-3 py-2 text-xs font-bold outline-none font-mono"
-                        placeholder="যেমন: ৫০ বা ১০০"
-                        value={cbAmountRule}
-                        onChange={(e) => setCbAmountRule(e.target.value)}
-                        required
-                        min="1"
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="block text-[10px] font-black text-slate-500 uppercase tracking-widest font-mono">ক্যাশব্যাক বোনাস (৳)</label>
-                      <input
-                        type="number"
-                        className="w-full bg-white border border-slate-200 focus:border-purple-500 rounded-xl px-3 py-2 text-xs font-bold outline-none font-mono"
-                        placeholder="যেমন: ৫"
-                        value={cbCashbackRule}
-                        onChange={(e) => setCbCashbackRule(e.target.value)}
-                        required
-                        min="0"
-                      />
-                    </div>
-                  </div>
-
-                  <button
-                    type="submit"
-                    disabled={cbSaving}
-                    className="w-full py-2.5 bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-700 hover:to-indigo-700 text-white rounded-xl text-xs font-black transition-all hover:scale-101 cursor-pointer flex items-center justify-center gap-1.5 shadow-sm active:scale-98 disabled:opacity-50"
-                  >
-                    {cbSaving ? "সেভ হচ্ছে..." : editingCbRuleId ? "ক্যাশব্যাক রুল আপডেট করুন 🔄" : "ক্যাশব্যাক রুল সংরক্ষণ করুন 🚀"}
-                  </button>
-                </form>
-
-                {/* List of Rules */}
-                <div className="lg:col-span-7 space-y-4">
-                  <div className="border-b border-slate-100 pb-2 flex items-center justify-between">
-                    <h4 className="text-xs font-black text-slate-700 uppercase tracking-wider font-sans">বিদ্যমান ক্যাশব্যাক রুলস সমূহের তালিকা</h4>
-                    <span className="text-[10px] font-extrabold bg-purple-100 text-purple-800 px-2 py-0.5 rounded-full">
-                      মোট: {appConfig?.rechargeCashbackRules?.length || 0}টি
-                    </span>
-                  </div>
-                  
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[380px] overflow-y-auto pr-1">
-                    {(!appConfig?.rechargeCashbackRules || appConfig.rechargeCashbackRules.length === 0) ? (
-                      <div className="col-span-2 text-center py-16 text-slate-400 text-xs font-bold bg-slate-50 border border-dashed border-slate-200 rounded-xl">
-                        কোনো সচল ক্যাশব্যাক রুল সেট করা নেই। গ্রাহকরা শুধু সাধারণ রিচার্জ কমিশন পাবেন।
-                      </div>
-                    ) : (
-                      appConfig?.rechargeCashbackRules?.map((rule, idx) => {
-                        const ruleOp = rule.operator || 'all';
-                        const opLabel = ruleOp === 'Grameenphone' ? 'GRAMEENPHONE' :
-                                        ruleOp === 'Robi' ? 'ROBI' :
-                                        ruleOp === 'Airtel' ? 'AIRTEL' :
-                                        ruleOp === 'Banglalink' ? 'BANGLALINK' :
-                                        ruleOp === 'Teletalk' ? 'TELETALK' :
-                                        ruleOp === 'Skitto' ? 'SKITTO' :
-                                        ruleOp === 'Alaap' ? 'ALAAP' :
-                                        ruleOp === 'Brilliant' ? 'BRILLIANT' :
-                                        ruleOp === 'all' ? 'সকল অপারেটর' : ruleOp;
-
-                        const opBadgeStyle = ruleOp === 'Grameenphone' ? 'bg-blue-100 text-blue-800 border-blue-200' :
-                                             ruleOp === 'Robi' ? 'bg-red-100 text-red-800 border-red-200' :
-                                             ruleOp === 'Airtel' ? 'bg-rose-100 text-rose-800 border-rose-200' :
-                                             ruleOp === 'Banglalink' ? 'bg-orange-100 text-orange-800 border-orange-200' :
-                                             ruleOp === 'Teletalk' ? 'bg-emerald-100 text-emerald-800 border-emerald-200' :
-                                             ruleOp === 'Skitto' ? 'bg-yellow-100 text-yellow-900 border-yellow-200' :
-                                             ruleOp === 'Alaap' ? 'bg-purple-100 text-purple-800 border-purple-200' :
-                                             ruleOp === 'Brilliant' ? 'bg-indigo-100 text-indigo-800 border-indigo-200' :
-                                             'bg-purple-100 text-purple-900 border-purple-200';
-
-                        const isBeingEdited = editingCbRuleId && (rule.id === editingCbRuleId || `cb_${rule.amount}_${rule.operator || 'all'}` === editingCbRuleId);
-
-                        return (
-                          <div key={rule.id ? `${rule.id}-${idx}` : `cb_${rule.amount}_${rule.operator || 'all'}_${idx}`} className={`p-3 rounded-xl flex items-center justify-between gap-3 text-xs transition ${isBeingEdited ? 'bg-amber-50 border-2 border-amber-400 shadow-md ring-2 ring-amber-200' : 'bg-purple-50/50 border border-purple-100 shadow-2xs hover:bg-purple-50'}`}>
-                            <div className="flex items-center gap-2.5 min-w-0">
-                              <span className={`p-2 rounded-xl shrink-0 ${isBeingEdited ? 'bg-amber-200 text-amber-900' : 'bg-purple-100 text-purple-700'}`}>
-                                <Gift className="w-4 h-4" />
-                              </span>
-                              <div className="text-left space-y-0.5 min-w-0">
-                                <div className="flex items-center gap-1.5 flex-wrap">
-                                  <span className={`text-[8.5px] font-black px-1.5 py-0.2 rounded border font-mono ${opBadgeStyle}`}>
-                                    {opLabel}
-                                  </span>
-                                  <p className="text-[11px] font-black text-slate-800">৳{rule.amount} রিচার্জে</p>
-                                </div>
-                                <p className="text-[10.5px] text-purple-700 font-extrabold font-sans">৳{rule.cashback} ইনস্ট্যান্ট ক্যাশব্যাক</p>
-                              </div>
-                            </div>
-                            <div className="flex items-center gap-1 shrink-0">
-                              <button
-                                type="button"
-                                onClick={() => handleStartEditCashbackRule(rule)}
-                                className="text-purple-600 hover:text-purple-800 p-1.5 bg-white hover:bg-purple-100 border border-purple-200 rounded-xl transition cursor-pointer shadow-2xs active:scale-95"
-                                title="এই ক্যাশব্যাক অফারটি এডিট করুন"
-                              >
-                                <Pencil className="w-3.5 h-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteCashbackRule(rule)}
-                                className="text-rose-500 hover:text-rose-700 p-1.5 bg-white hover:bg-rose-50 border border-slate-200 rounded-xl transition cursor-pointer shadow-2xs active:scale-95"
-                                title="এই ক্যাশব্যাক অফারটি মুছে ফেলুন"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-                          </div>
-                        );
-                      })
-                    )}
-                  </div>
-                </div>
-
-              </div>
-            )}
-
-            {/* SECTION 6: MEMBER BALANCE ADJUSTMENTS */}
-            {activeSection === 'adjust_balance' && (
-              <div className="space-y-4 text-left">
-                <form onSubmit={handleAdjustSubmit} className="space-y-4 text-xs">
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                    
-                    {/* Search and select member */}
-                    <div className="bg-slate-50 border border-slate-200 p-4 rounded-2xl space-y-3.5">
-                      <h4 className="text-[10px] uppercase font-black text-indigo-950 font-mono tracking-wider border-b border-slate-200/60 pb-1.5">১. মেম্বার নির্বাচন করুন</h4>
-                      
-                      <div className="space-y-1">
-                        <label className="text-[10px] font-bold text-slate-500">মেম্বার খুঁজুন (নাম বা ফোন বা আইডি)</label>
-                        <input 
-                          type="text" 
-                          placeholder="মেম্বার ডাটা সার্চ..."
-                          className="w-full bg-white border border-slate-200 text-xs p-2.5 rounded-xl outline-none font-bold placeholder-slate-400 focus:border-indigo-500"
-                          value={searchMemberQuery}
-                          onChange={(e) => setSearchMemberQuery(e.target.value)}
-                        />
-                      </div>
-
-                      <div className="space-y-1">
-                        <label className="text-[10px] font-bold text-slate-500">মেম্বার সিলেক্ট করুন</label>
-                        <select 
-                          required 
-                          className="w-full bg-white border border-slate-200 text-xs p-2.5 rounded-xl outline-none font-bold cursor-pointer focus:border-indigo-500"
-                          value={adjustTargetUid}
-                          onChange={(e) => setAdjustTargetUid(e.target.value)}
-                        >
-                          <option value="">-- মেম্বার সিলেক্ট করুন ({filteredUsers.length} জন) --</option>
-                          {filteredUsers.map((u, idx) => (
-                            <option key={`${u.uid}-${idx}`} value={u.uid}>
-                              {u.name || 'N/A'} - {u.phone || 'N/A'} [৳{(u.telecomBalance || 0).toLocaleString()}] ({u.memberId || 'N/A'})
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    </div>
-
-                    {/* Action types and Wallets */}
-                    <div className="bg-slate-50 border border-slate-200 p-4 rounded-2xl space-y-4">
-                      <h4 className="text-[10px] uppercase font-black text-indigo-950 font-mono tracking-wider border-b border-slate-200/60 pb-1.5">২. সমন্বয় কনফিগারেশন</h4>
-                      
-                      <div className="space-y-1">
-                        <label className="text-[10px] font-bold text-slate-500">ওয়ালেট নির্বাচন</label>
-                        <select 
-                          required 
-                          className="w-full bg-white border border-slate-200 text-xs p-2.5 rounded-xl outline-none font-bold cursor-pointer focus:border-indigo-500" 
-                          value={adjustWalletType}
-                          onChange={(e) => setAdjustWalletType(e.target.value)}
-                        >
-                          <option value="telecomBalance">📱 রিচার্জ ব্যালেন্স (২% বোনাস ওয়ালেট)</option>
-                          <option value="balance">💰 মেইন ওয়ালেট ব্যালেন্স (টেলিকম ড্রাইভ ও সকল সেবা)</option>
-                        </select>
-                      </div>
-
-                      <div className="space-y-1">
-                        <label className="text-[10px] font-bold text-slate-500">অ্যাকশন টাইপ</label>
-                        <div className="grid grid-cols-2 gap-2 font-sans">
-                          <button
-                            type="button"
-                            onClick={() => setAdjustActionType('bonus')}
-                            className={`py-2 rounded-xl text-xs font-black transition cursor-pointer ${
-                              adjustActionType === 'bonus' 
-                                ? 'bg-emerald-600 text-white border border-emerald-500' 
-                                : 'bg-white text-slate-500 border border-slate-250 hover:bg-slate-100'
-                            }`}
-                          >
-                            🎉 বোনাস জমা দিন
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setAdjustActionType('deduct')}
-                            className={`py-2 rounded-xl text-xs font-black transition cursor-pointer ${
-                              adjustActionType === 'deduct' 
-                                ? 'bg-rose-600 text-white border border-rose-500' 
-                                : 'bg-white text-slate-500 border border-slate-250 hover:bg-slate-100'
-                            }`}
-                          >
-                            ⚠️ ব্যালেন্স কর্তন করুন
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Amount & Description */}
-                    <div className="md:col-span-2 bg-slate-50 border border-slate-200 p-4 rounded-2xl grid grid-cols-1 md:grid-cols-2 gap-4">
-                      <div className="space-y-1">
-                        <label className="text-[10px] font-black text-slate-500 uppercase font-mono">টাকার পরিমাণ (৳ Amount)</label>
-                        <input 
-                          type="number" 
-                          placeholder="যেমন: ৫০০" 
-                          required 
-                          className="w-full bg-white border border-slate-200 text-xs p-2.5 rounded-xl outline-none font-mono font-black text-slate-800" 
-                          value={adjustAmount}
-                          onChange={(e) => setAdjustAmount(e.target.value)}
-                        />
-                      </div>
-
-                      <div className="space-y-1">
-                        <label className="text-[10px] font-black text-slate-500 uppercase font-mono">পরিবর্তনের কারণ বা নোট</label>
-                        <input 
-                          type="text" 
-                          placeholder="যেমন: ভুল রিচার্জ রিফান্ড বা অফার বোনাস" 
-                          required 
-                          className="w-full bg-white border border-slate-200 text-xs p-2.5 rounded-xl outline-none font-bold text-slate-800" 
-                          value={adjustReason}
-                          onChange={(e) => setAdjustReason(e.target.value)}
-                        />
-                      </div>
-                    </div>
-
-                  </div>
-
-                  <button
-                    type="submit"
-                    disabled={isAdjusting}
-                    className={`w-full py-3 text-xs font-black rounded-xl transition cursor-pointer shadow-md ${
-                      adjustActionType === 'deduct' 
-                        ? 'bg-gradient-to-r from-rose-600 to-red-700 hover:from-rose-700 hover:to-red-800' 
-                        : 'bg-gradient-to-r from-emerald-600 to-teal-700 hover:from-emerald-700 hover:to-teal-800'
-                    } text-white disabled:opacity-50 font-sans`}
-                  >
-                    {isAdjusting ? "প্রসেস হচ্ছে..." : "ওয়ালেট লেজার আপডেট করুন ও মেম্বারকে নোটিফাই করুন 🚀"}
-                  </button>
-                </form>
-              </div>
-            )}
-
-            {/* SECTION 7: TELECOM NOTICES */}
-            {activeSection === 'notices' && (
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 text-left">
-                {/* New Notice Form */}
-                <form onSubmit={handleSendNotice} className="lg:col-span-5 bg-slate-50 border border-slate-200 p-5 rounded-2xl space-y-4 text-xs">
-                  <div className="border-b border-slate-200 pb-2 mb-2">
-                    <h4 className="text-xs font-black text-indigo-950 uppercase tracking-wider font-sans">নতুন টেলিকম নোটিশ বোর্ড লিখুন</h4>
-                    <p className="text-[10px] text-slate-500 font-medium">গ্রাহকরা তাদের টেলিকম অফার স্ক্রিনে এই নোটিশটি রিয়েল টাইমে দেখতে পাবেন।</p>
-                  </div>
-                  
-                  <div className="space-y-1">
-                    <label className="block text-[10px] font-black text-slate-500 uppercase font-mono">নোটিশের টাইটেল</label>
-                    <input
-                      type="text"
-                      className="w-full bg-white border border-slate-200 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs font-bold outline-none transition"
-                      placeholder="যেমন: আজ রাত ১০টায় সার্ভার রক্ষণাবেক্ষণ"
-                      value={newNoticeTitle}
-                      onChange={(e) => setNewNoticeTitle(e.target.value)}
-                      required
-                    />
-                  </div>
-
-                  <div className="space-y-1">
-                    <label className="block text-[10px] font-black text-slate-500 uppercase font-mono">বিস্তারিত নোটিশ মেসেজ</label>
-                    <textarea
-                      className="w-full bg-white border border-slate-200 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs font-bold outline-none transition min-h-[100px]"
-                      placeholder="প্রিয় গ্রাহক, বিশেষ আপগ্রেডের জন্য আজ রাত ১০টা থেকে টেলিকম সাময়িকভাবে বন্ধ থাকবে..."
-                      value={newNoticeBody}
-                      onChange={(e) => setNewNoticeBody(e.target.value)}
-                      required
-                    />
-                  </div>
-
-                  <button
-                    type="submit"
-                    disabled={isSendingNotice}
-                    className="w-full py-2.5 bg-gradient-to-r from-indigo-600 to-indigo-700 hover:from-indigo-700 hover:to-indigo-800 text-white rounded-xl text-xs font-black transition shadow-sm active:scale-95 disabled:opacity-50 cursor-pointer"
-                  >
-                    {isSendingNotice ? "পাঠানো হচ্ছে..." : "টেলিকম নোটিশ প্রকাশ করুন 🚀"}
-                  </button>
-                </form>
-
-                {/* List of active telecom notices */}
-                <div className="lg:col-span-7 space-y-4">
-                  <div className="border-b border-slate-100 pb-2">
-                    <h4 className="text-xs font-black text-slate-700 uppercase tracking-wider font-sans">বিদ্যমান টেলিকম নোটিশ তালিকা ({localNotices.length})</h4>
-                  </div>
-                  
-                  <div className="space-y-3 max-h-[340px] overflow-y-auto pr-1">
-                    {localNotices.length === 0 ? (
-                      <div className="text-center py-16 text-slate-400 text-xs font-bold bg-slate-50 border border-dashed border-slate-200 rounded-xl">
-                        টেলিকম সেকশনে বর্তমানে কোনো সচল নোটিশ নেই।
-                      </div>
-                    ) : (
-                      localNotices.map((n, idx) => (
-                        <div key={idx} className="bg-indigo-50/40 border border-indigo-100 p-3.5 rounded-xl flex items-start justify-between gap-3 text-xs">
-                          <div className="flex items-start gap-2.5 text-left min-w-0 flex-1">
-                            <span className="p-2 bg-indigo-100 text-indigo-700 rounded-xl mt-0.5 shrink-0">
-                              <Bell className="w-4 h-4" />
-                            </span>
-                            <div className="min-w-0">
-                              <p className="font-black text-slate-850 leading-tight truncate">{n.title}</p>
-                              <p className="text-[10.5px] text-slate-550 leading-relaxed mt-1.5 whitespace-pre-wrap">{n.body}</p>
-                              <p className="text-[9px] text-slate-400 font-bold tracking-tight font-sans mt-2">
-                                {n.createdAt ? new Date(n.createdAt).toLocaleString('bn-BD') : 'N/A'}
-                              </p>
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteNotice(n.id, n.id)}
-                            className="text-rose-500 hover:text-rose-700 p-2 bg-white hover:bg-rose-50 border border-slate-150 rounded-xl transition shrink-0 cursor-pointer animate-pulse"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* SECTION 8: TRANSACTION LOGS / HISTORY */}
-            {activeSection === 'history' && (
-              <div className="space-y-4">
-                
-                {/* Search and Filters */}
-                <div className="bg-slate-50 border border-slate-200/80 p-4 rounded-2xl space-y-3.5 text-xs text-slate-700">
-                  <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5">
-                    
-                    {/* Query Input */}
-                    <div className="md:col-span-5 relative">
-                      <label className="text-[9px] font-black text-slate-500 uppercase tracking-widest block mb-1">গ্রাহকের নাম, আইডি বা ফোন</label>
-                      <div className="relative">
-                        <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-3" />
-                        <input
-                          type="text"
-                          className="w-full bg-white border border-slate-200 focus:border-indigo-500 rounded-xl pl-9 pr-3.5 py-2 text-xs font-bold outline-none"
-                          placeholder="মেম্বার আইডি বা ফোন লিখে সার্চ..."
                           value={searchTxQuery}
                           onChange={(e) => setSearchTxQuery(e.target.value)}
+                          placeholder="নাম, আইডি, নম্বর বা পরিমাণ খুঁজুন..."
+                          className="w-full pl-8 pr-3 py-2 bg-slate-50 border border-slate-200 rounded-xl font-bold"
+                        />
+                      </div>
+                      <select
+                        value={filterTxStatus}
+                        onChange={(e) => setFilterTxStatus(e.target.value as any)}
+                        className="px-2.5 py-2 bg-slate-50 border border-slate-200 rounded-xl font-bold"
+                      >
+                        <option value="all">সব</option>
+                        <option value="success">সফল</option>
+                        <option value="pending">পেন্ডিং</option>
+                        <option value="failed">ব্যর্থ</option>
+                      </select>
+                    </div>
+
+                    {telecomLogs.length === 0 ? (
+                      <p className="text-center py-12 text-slate-400 font-bold">কোনো লেনদেন পাওয়া যায়নি।</p>
+                    ) : (
+                      <div className="space-y-2.5">
+                        {telecomLogs.slice(0, 80).map((tx, idx) => (
+                          <div
+                            key={`${tx.docId || tx.id}-${idx}`}
+                            className="p-3 bg-white border border-slate-200 rounded-2xl flex justify-between items-start gap-3"
+                          >
+                            <div className="space-y-1 min-w-0">
+                              <span className="font-black text-slate-900 block truncate">
+                                {tx.typeLabel || 'মোবাইল রিচার্জ'} • {tx.userName}
+                              </span>
+                              <span className="text-[10px] text-slate-400 font-mono block">
+                                {tx.createdAt ? new Date(tx.createdAt).toLocaleString('bn-BD') : ''}
+                              </span>
+                              <p className="text-[11px] text-slate-600 font-medium">{tx.description}</p>
+                            </div>
+                            <div className="text-right shrink-0">
+                              <span className="font-mono font-black text-sm text-indigo-700 block">৳{tx.amount}</span>
+                              <span
+                                className={`inline-block text-[9px] font-black px-2 py-0.5 mt-1 rounded-md border ${
+                                  tx.status === 'success' || tx.status === 'approved'
+                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                    : tx.status === 'pending'
+                                    ? 'bg-amber-50 text-amber-700 border-amber-200'
+                                    : 'bg-rose-50 text-rose-700 border-rose-200'
+                                }`}
+                              >
+                                {tx.status === 'success' || tx.status === 'approved'
+                                  ? 'সফল'
+                                  : tx.status === 'pending'
+                                  ? 'অপেক্ষমাণ'
+                                  : 'বাতিল'}
+                              </span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <form onSubmit={handleAdjustBalanceSubmit} className="space-y-3.5">
+                    <div>
+                      <label className="block text-[10.5px] font-black text-slate-600 mb-1">সদস্য খুঁজুন (নাম / ফোন / আইডি)</label>
+                      <input
+                        type="text"
+                        value={searchMemberQuery}
+                        onChange={(e) => setSearchMemberQuery(e.target.value)}
+                        placeholder="সদস্য সার্চ করুন..."
+                        className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-bold mb-2"
+                      />
+                      <select
+                        required
+                        value={adjustTargetUid}
+                        onChange={(e) => setAdjustTargetUid(e.target.value)}
+                        className="w-full p-2.5 bg-white border border-slate-300 rounded-xl font-bold"
+                      >
+                        <option value="">-- সদস্য নির্বাচন করুন --</option>
+                        {filteredMembers.map((m) => (
+                          <option key={m.uid} value={m.uid}>
+                            {m.name} ({m.memberId || m.phone}) — মেইন: ৳{getEffectiveBalance(m)}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setAdjustActionType('bonus')}
+                        className={`py-2.5 rounded-xl font-black border cursor-pointer ${
+                          adjustActionType === 'bonus' ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-slate-50 text-slate-600 border-slate-200'
+                        }`}
+                      >
+                        ➕ টাকা যোগ (বোনাস)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAdjustActionType('deduct')}
+                        className={`py-2.5 rounded-xl font-black border cursor-pointer ${
+                          adjustActionType === 'deduct' ? 'bg-rose-600 text-white border-rose-600' : 'bg-slate-50 text-slate-600 border-slate-200'
+                        }`}
+                      >
+                        ➖ টাকা কর্তন
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="block text-[10px] font-black text-slate-600 mb-1">ওয়ালেট</label>
+                        <select
+                          value={adjustWalletType}
+                          onChange={(e) => setAdjustWalletType(e.target.value as any)}
+                          className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-bold"
+                        >
+                          <option value="balance">মেইন ওয়ালেট</option>
+                          <option value="telecomBalance">টেলিকম ব্যালেন্স</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-black text-slate-600 mb-1">পরিমাণ (৳)</label>
+                        <input
+                          type="number"
+                          required
+                          min={1}
+                          value={adjustAmount}
+                          onChange={(e) => setAdjustAmount(e.target.value)}
+                          placeholder="100"
+                          className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-mono font-black"
                         />
                       </div>
                     </div>
 
-                    {/* Status Filter */}
-                    <div className="md:col-span-3">
-                      <label className="text-[9px] font-black text-slate-500 uppercase tracking-widest block mb-1">অবস্থা (Status)</label>
-                      <select
-                        className="w-full bg-white border border-slate-200 rounded-xl px-3 py-2 text-xs font-bold cursor-pointer focus:border-indigo-500 outline-none"
-                        value={filterTxStatus}
-                        onChange={(e) => setFilterTxStatus(e.target.value as any)}
-                      >
-                        <option value="all">সব লেনদেন (All)</option>
-                        <option value="pending">পেন্ডিং আবেদন (Pending)</option>
-                        <option value="success">সফল রিচার্জ (Success)</option>
-                        <option value="failed">বাতিল আবেদন (Failed)</option>
-                      </select>
-                    </div>
-
-                    {/* Operator Filter */}
-                    <div className="md:col-span-4">
-                      <label className="text-[9px] font-black text-slate-500 uppercase tracking-widest block mb-1">অপারেটর (Operator)</label>
-                      <select
-                        className="w-full bg-white border border-slate-200 rounded-xl px-3 py-2 text-xs font-bold cursor-pointer focus:border-indigo-500 outline-none"
-                        value={filterTxOperator}
-                        onChange={(e) => setFilterTxOperator(e.target.value)}
-                      >
-                        <option value="all">সব মোবাইল অপারেটর (All Operators)</option>
-                        <option value="Grameenphone">Grameenphone (GP)</option>
-                        <option value="Robi">Robi</option>
-                        <option value="Airtel">Airtel</option>
-                        <option value="Banglalink">Banglalink (BL)</option>
-                        <option value="Teletalk">Teletalk</option>
-                        <option value="Skitto">Skitto</option>
-                        <option value="Alaap">Alaap (IPSP)</option>
-                      </select>
-                    </div>
-
-                  </div>
-                </div>
-
-                {/* Table or logs list */}
-                <div className="space-y-2 max-h-[380px] overflow-y-auto pr-1">
-                  {telecomLogs.length === 0 ? (
-                    <div className="text-center py-16 text-slate-400 font-bold bg-slate-50 border border-dashed border-slate-200 rounded-2xl text-xs">
-                      সার্চ শর্ত অনুযায়ী কোনো রিচার্জ বা বিল লেনদেনের ইতিহাস খুঁজে পাওয়া যায়নি।
-                    </div>
-                  ) : (
-                    telecomLogs.map((tx, idx) => {
-                      const targetPhone = extractTargetPhone(tx);
-                      const fullPostText = getFormattedFullPostText(tx, targetPhone);
-                      const phoneCopyKey = `hist_phone_${tx.id}`;
-                      const postCopyKey = `hist_post_${tx.id}`;
-                      const isPhoneCopied = copiedStateKey === phoneCopyKey;
-                      const isPostCopied = copiedStateKey === postCopyKey;
-
-                      return (
-                        <div key={`${tx.id}-${idx}`} className="bg-slate-50/50 border border-slate-200 rounded-xl p-3 flex flex-col md:flex-row justify-between items-start md:items-center gap-3 text-xs hover:bg-slate-50 transition">
-                          <div className="text-left space-y-1 min-w-0 flex-1">
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <span className="font-extrabold text-slate-800">{tx.userName || 'N/A'}</span>
-                              <span className="text-[9px] bg-slate-200 text-slate-600 font-bold px-1.5 py-0.2 rounded font-sans">{tx.memberId || 'N/A'}</span>
-                              <span className="text-[9px] font-bold text-slate-400 font-sans">{tx.createdAt ? new Date(tx.createdAt).toLocaleString('bn-BD') : 'N/A'}</span>
-                            </div>
-                            <p className="text-[10.5px] text-slate-600 leading-relaxed font-medium">
-                              📱 {tx.description || `${tx.paymentMethod || 'রিচার্জ'} ৳${tx.amount}`}
-                            </p>
-                            {targetPhone && (
-                              <div className="flex flex-wrap items-center gap-2 pt-1">
-                                <span className="text-[10px] font-mono font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
-                                  📞 {targetPhone}
-                                </span>
-                                <button
-                                  type="button"
-                                  onClick={() => handleCopyToClipboard(targetPhone, phoneCopyKey)}
-                                  className={`text-[10px] font-bold px-2 py-0.5 rounded border transition cursor-pointer ${
-                                    isPhoneCopied
-                                      ? 'bg-emerald-600 text-white border-emerald-600'
-                                      : 'bg-white hover:bg-emerald-50 text-emerald-700 border-emerald-300'
-                                  }`}
-                                >
-                                  {isPhoneCopied ? '✅ নম্বর কপিড' : '📋 নম্বর কপি'}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleCopyToClipboard(fullPostText, postCopyKey)}
-                                  className={`text-[10px] font-bold px-2 py-0.5 rounded border transition cursor-pointer ${
-                                    isPostCopied
-                                      ? 'bg-indigo-600 text-white border-indigo-600'
-                                      : 'bg-white hover:bg-indigo-50 text-indigo-700 border-indigo-300'
-                                  }`}
-                                >
-                                  {isPostCopied ? '✅ পোস্ট কপিড' : '📄 ফুল পোস্ট কপি'}
-                                </button>
-                              </div>
-                            )}
-                          </div>
-
-                          <div className="text-right shrink-0 font-sans">
-                            <p className="font-black text-indigo-950 text-sm">৳{tx.amount}</p>
-                            <span className={`inline-block px-2 py-0.5 rounded text-[9px] font-black uppercase mt-1 ${
-                              tx.status === 'success' ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' :
-                              tx.status === 'pending' ? 'bg-amber-50 text-amber-700 border border-amber-200' :
-                              'bg-rose-50 text-rose-700 border border-rose-200'
-                            }`}>
-                              {tx.status === 'success' ? 'সফল' : tx.status === 'pending' ? 'পেন্ডিং' : 'বাতিল'}
-                            </span>
-                          </div>
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
-
-              </div>
-            )}
-
-            {/* SECTION 13: TELECOM SERVICES & BUTTONS TITLES/LOGOS MANAGER */}
-            {activeSection === 'services' && (
-              <div className="space-y-6 text-left">
-                <div className="bg-slate-50 border border-slate-200 p-5 rounded-2xl flex justify-between items-center flex-wrap gap-3">
-                  <div>
-                    <h4 className="text-xs font-black text-indigo-950 uppercase tracking-wider font-sans">টেলিকম ৮টি কাস্টম সার্ভিস বাটন কন্ট্রোল প্যানেল</h4>
-                    <p className="text-[10px] text-slate-550 font-semibold leading-relaxed mt-1">
-                      মোবাইল রিচার্জ, আলাপ, ব্রিলিয়ান্ট, মানি এক্সচেঞ্জ, ডাটা প্যাক, মিনিট প্যাক, প্যাক বিল্ডার ও ব্যালেন্স এড বাটনগুলোর নাম, আইকন/ইমেজ লোগো ও সচল অবস্থা পরিবর্তন করতে পারবেন।
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleSaveServicesConfig}
-                    disabled={loading}
-                    className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black transition shadow-sm active:scale-95 cursor-pointer"
-                  >
-                    সেটিংস সেভ করুন 🚀
-                  </button>
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  {[
-                    { key: 'mobile_recharge', defaultTitle: 'মোবাইল রিচার্জ', defaultIcon: '📱', label: '১. প্রথম হেডার বাটন (মোবাইল রিচার্জ)' },
-                    { key: 'alaap_recharge', defaultTitle: 'আলাপ রিচার্জ', defaultIcon: '📞', label: '২. দ্বিতীয় হেডার বাটন (আলাপ রিচার্জ)' },
-                    { key: 'brilliant_recharge', defaultTitle: 'ব্রিলিয়ান্ট রিচার্জ', defaultIcon: '🌐', label: '৩. তৃতীয় হেডার বাটন (ব্রিলিয়ান্ট রিচার্জ)' },
-                    { key: 'money_exchange', defaultTitle: 'মানি এক্সচেঞ্জ', defaultIcon: '💸', label: '৪. চতুর্থ হেডার বাটন (মানি এক্সচেঞ্জ)' },
-                    { key: 'data_pack', defaultTitle: 'ডাটা প্যাক', defaultIcon: '🌐', label: '৫. কুইক অ্যাকশন ১ (ডাটা প্যাক)' },
-                    { key: 'minute_pack', defaultTitle: 'মিনিট প্যাক', defaultIcon: '📞', label: '৬. কুইক অ্যাকশন ২ (মিনিট প্যাক)' },
-                    { key: 'pack_builder', defaultTitle: 'প্যাক বিল্ডার', defaultIcon: '🎁', label: '৭. কুইক অ্যাকশন ৩ (প্যাক বিল্ডার)' },
-                    { key: 'balance_add', defaultTitle: 'হেল্পলাইন', defaultIcon: '🎧', label: '৮. কুইক অ্যাকশন ৪ (হেল্পলাইন বাটন)' }
-                  ].map((item, idx) => {
-                    const conf = servicesConfig[item.key] || { title: item.defaultTitle, icon: item.defaultIcon, isActive: true };
-                    return (
-                      <div key={item.key} className="bg-slate-50 border border-slate-200/80 p-4 rounded-2xl space-y-3 text-xs">
-                        <div className="flex justify-between items-center border-b border-slate-200/60 pb-2">
-                          <span className="font-black text-slate-800 text-[11px]">{item.label}</span>
-                          <label className="flex items-center gap-1.5 cursor-pointer text-[10px] font-bold text-slate-600">
-                            <input
-                              type="checkbox"
-                              checked={conf.isActive !== false}
-                              onChange={(e) => setServicesConfig({
-                                ...servicesConfig,
-                                [item.key]: { ...conf, isActive: e.target.checked }
-                              })}
-                              className="w-3.5 h-3.5 accent-indigo-600 rounded"
-                            />
-                            <span>সচল রাখুন</span>
-                          </label>
-                        </div>
-
-                        <div className="grid grid-cols-2 gap-2">
-                          <div>
-                            <label className="block text-[9.5px] font-black text-slate-500 uppercase font-mono mb-1">বাটন টাইটেল</label>
-                            <input
-                              type="text"
-                              className="w-full bg-white border border-slate-200 rounded-xl px-2.5 py-1.5 font-bold outline-none text-xs"
-                              value={conf.title || item.defaultTitle}
-                              onChange={(e) => setServicesConfig({
-                                ...servicesConfig,
-                                [item.key]: { ...conf, title: e.target.value }
-                              })}
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-[9.5px] font-black text-slate-500 uppercase font-mono mb-1">আইকন বা ইমেজ URL</label>
-                            <input
-                              type="text"
-                              className="w-full bg-white border border-slate-200 rounded-xl px-2.5 py-1.5 font-bold outline-none text-xs font-mono"
-                              placeholder="📱 বা https://..."
-                              value={conf.icon || item.defaultIcon}
-                              onChange={(e) => setServicesConfig({
-                                ...servicesConfig,
-                                [item.key]: { ...conf, icon: e.target.value }
-                              })}
-                            />
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-
-                {/* HELPLINE DETAILED CONFIGURATION PANEL */}
-                <div className="bg-emerald-50/60 border border-emerald-200/80 p-5 rounded-2xl space-y-4 text-xs">
-                  <div className="border-b border-emerald-200/80 pb-2">
-                    <h4 className="text-xs font-black text-emerald-950 uppercase tracking-wider flex items-center gap-2 font-sans">
-                      🎧 হেল্পলাইন ওয়াটসঅ্যাপ, কল নম্বর ও ফেসবুক আইডি লিংক কনফিগারেশন
-                    </h4>
-                    <p className="text-[10.5px] text-emerald-800 font-bold mt-0.5">
-                      এখান থেকে দেওয়া হেল্পলাইন ওয়াটসঅ্যাপ নম্বর ও ফেসবুক আইডি লিংকে ইউজাররা কুইক অ্যাকশন ৪ (হেল্পলাইন) বাটন চেপে সরাসরি যোগাযোগ ও মেসেজ করতে পারবে।
-                    </p>
-                  </div>
-
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                     <div>
-                      <label className="block text-[10px] font-black text-emerald-900 uppercase font-mono mb-1">
-                        ১. হেল্পলাইন ওয়াটসঅ্যাপ / ফোন নম্বর
-                      </label>
+                      <label className="block text-[10px] font-black text-slate-600 mb-1">কারণ / নোট (সদস্যের নোটিফিকেশনে যাবে) *</label>
                       <input
                         type="text"
-                        className="w-full bg-white border border-emerald-300 rounded-xl px-3 py-2 font-mono font-bold text-xs text-slate-800 outline-none focus:border-emerald-600 shadow-2xs"
-                        placeholder="01865911728"
-                        value={helplinePhone}
-                        onChange={(e) => setHelplinePhone(e.target.value)}
-                      />
-                      <span className="text-[9px] text-emerald-700 font-bold mt-1 block">ডিফল্ট: 01865911728 (WhatsApp এবং ডায়াল অপশন)</span>
-                    </div>
-
-                    <div>
-                      <label className="block text-[10px] font-black text-emerald-900 uppercase font-mono mb-1">
-                        ২. ফেসবুক আইডি / পেজ লিংক
-                      </label>
-                      <input
-                        type="text"
-                        className="w-full bg-white border border-emerald-300 rounded-xl px-3 py-2 font-mono font-bold text-xs text-slate-800 outline-none focus:border-emerald-600 shadow-2xs"
-                        placeholder="https://facebook.com/..."
-                        value={helplineFacebook}
-                        onChange={(e) => setHelplineFacebook(e.target.value)}
-                      />
-                      <span className="text-[9px] text-emerald-700 font-bold mt-1 block">ইউজার পেজের বাটনে চাপ দিলে সরাসরি এই লিংক খুলবে।</span>
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="block text-[10px] font-black text-emerald-900 uppercase font-mono mb-1">
-                      ৩. হেল্পলাইন পপআপ নোটিশ বার্তা
-                    </label>
-                    <input
-                      type="text"
-                      className="w-full bg-white border border-emerald-300 rounded-xl px-3 py-2 font-bold text-xs text-slate-800 outline-none focus:border-emerald-600 shadow-2xs"
-                      placeholder="যেকোনো বিষয় জানতে বা সমস্যার সমাধানের জন্য আমাদের হেল্পলাইন ওয়াটসঅ্যাপে মেসেজ অথবা সরাসরি কল করুন।"
-                      value={helplineNotice}
-                      onChange={(e) => setHelplineNotice(e.target.value)}
-                    />
-                  </div>
-                </div>
-
-                <div className="flex justify-end">
-                  <button
-                    type="button"
-                    onClick={handleSaveServicesConfig}
-                    disabled={loading}
-                    className="px-6 py-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black transition shadow-md active:scale-95 cursor-pointer"
-                  >
-                    সার্ভিস কনফিগারেশন সেভ করুন 🚀
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* SECTION 14: MONEY EXCHANGE ADMIN CONTROL PANEL */}
-            {activeSection === 'money_exchange_admin' && (
-              <div className="space-y-6 text-left">
-                <div className="bg-slate-50 border border-slate-200 p-5 rounded-2xl flex justify-between items-center flex-wrap gap-3">
-                  <div>
-                    <h4 className="text-xs font-black text-indigo-950 uppercase tracking-wider font-sans">মানি এক্সচেঞ্জ ও বৈশ্বিক কারেন্সি রেট কনফিগারেশন</h4>
-                    <p className="text-[10px] text-slate-550 font-semibold leading-relaxed mt-1">
-                      আন্তর্জাতিক রেমিট্যান্স ও মানি এক্সচেঞ্জের রেট (মালয়েশিয়া MYR, সৌদি SAR, ইউএই AED, কাতার, কুয়েত, ওমান, ইউএসডি সহ) এবং সার্ভিস চার্জ এখান থেকে সম্পূর্ণ নিয়ন্ত্রণ করুন।
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleSaveMoneyExchangeConfig}
-                    disabled={loading}
-                    className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black transition shadow-sm active:scale-95 cursor-pointer"
-                  >
-                    মানি এক্সচেঞ্জ সেভ করুন 🚀
-                  </button>
-                </div>
-
-                {/* Top General Settings */}
-                <div className="bg-[#FFFFFF] border border-slate-200 p-4.5 rounded-2xl space-y-4 text-xs font-bold">
-                  <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-                    <div>
-                      <span className="text-xs font-black text-slate-800">মানি এক্সচেঞ্জ মডিউল স্ট্যাটাস</span>
-                      <p className="text-[10px] text-slate-500 font-normal">ইউজার অ্যাপে মানি এক্সচেঞ্জ ফিচার চালু বা বন্ধ রাখার টগল</p>
-                    </div>
-                    <label className="flex items-center gap-2 cursor-pointer bg-slate-50 px-3 py-1.5 rounded-xl border border-slate-200">
-                      <input
-                        type="checkbox"
-                        checked={exchangeEnabled}
-                        onChange={(e) => setExchangeEnabled(e.target.checked)}
-                        className="w-4 h-4 accent-emerald-600 rounded"
-                      />
-                      <span className={exchangeEnabled ? 'text-emerald-700 font-black' : 'text-slate-400'}>
-                        {exchangeEnabled ? 'ফিচার সচল আছে' : 'ফিচার বন্ধ আছে'}
-                      </span>
-                    </label>
-                  </div>
-
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    <div>
-                      <label className="block text-[10px] font-black text-slate-500 uppercase font-mono mb-1">মানি এক্সচেঞ্জ ঘোষণা টিপস নোটিশ</label>
-                      <input
-                        type="text"
-                        className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-bold outline-none focus:bg-white"
-                        value={exchangeNotice}
-                        onChange={(e) => setExchangeNotice(e.target.value)}
-                        placeholder="নোটিশ টেক্সট লিখুন..."
+                        required
+                        value={adjustReason}
+                        onChange={(e) => setAdjustReason(e.target.value)}
+                        placeholder="যেমন: রিচার্জ ক্যাশব্যাক বোনাস / ভুল রিচার্জ সমন্বয়"
+                        className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-bold"
                       />
                     </div>
-                    <div>
-                      <label className="block text-[10px] font-black text-slate-500 uppercase font-mono mb-1">ফ্ল্যাট প্রসেসিং সার্ভিস চার্জ (৳ BDT)</label>
-                      <input
-                        type="number"
-                        className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-black font-mono outline-none focus:bg-white"
-                        value={exchangeFlatFee}
-                        onChange={(e) => setExchangeFlatFee(Number(e.target.value) || 0)}
-                        placeholder="0 (ফ্রি হলে 0 লিখুন)"
-                      />
-                    </div>
-                  </div>
-                </div>
 
-                {/* Country Exchange Rates Table / Grid */}
-                <div className="space-y-3">
-                  <div className="flex justify-between items-center">
-                    <h5 className="text-xs font-black text-slate-700 uppercase tracking-wide">দেশভিত্তিক এক্সচেঞ্জ রেট তালিকা ({exchangeRatesList.length} টি দেশ)</h5>
                     <button
-                      type="button"
-                      onClick={() => {
-                        const newRate = {
-                          countryCode: 'USD',
-                          countryName: 'নতুন দেশ (USD)',
-                          currencyCode: 'USD',
-                          flagEmoji: '🌐',
-                          bdtRate: 100,
-                          minAmount: 10,
-                          maxAmount: 10000,
-                          cashback: 0
-                        };
-                        setExchangeRatesList([...exchangeRatesList, newRate]);
-                      }}
-                      className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-[10.5px] font-bold rounded-xl transition cursor-pointer"
+                      type="submit"
+                      disabled={saving}
+                      className="w-full py-3 bg-indigo-700 hover:bg-indigo-800 text-white font-black rounded-xl shadow-md cursor-pointer"
                     >
-                      + নতুন দেশ যোগ করুন
+                      {saving ? 'প্রসেস হচ্ছে...' : 'ব্যালেন্স আপডেট ও নোটিফিকেশন পাঠান'}
                     </button>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                    {exchangeRatesList.map((rateItem, idx) => (
-                      <div key={idx} className="bg-slate-50 border border-slate-200 p-3.5 rounded-2xl space-y-2.5 text-xs">
-                        <div className="flex justify-between items-center pb-2 border-b border-slate-200/60">
-                          <div className="flex items-center gap-1.5">
-                            <input
-                              type="text"
-                              className="w-8 text-center bg-white border border-slate-200 rounded-lg p-1 font-mono text-sm"
-                              value={rateItem.flagEmoji || '🏳️'}
-                              onChange={(e) => {
-                                const updated = [...exchangeRatesList];
-                                updated[idx].flagEmoji = e.target.value;
-                                setExchangeRatesList(updated);
-                              }}
-                            />
-                            <input
-                              type="text"
-                              className="font-black text-slate-800 bg-white border border-slate-200 rounded-lg px-2 py-1 text-xs w-36 outline-none"
-                              value={rateItem.countryName || ''}
-                              onChange={(e) => {
-                                const updated = [...exchangeRatesList];
-                                updated[idx].countryName = e.target.value;
-                                setExchangeRatesList(updated);
-                              }}
-                            />
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const updated = exchangeRatesList.filter((_, i) => i !== idx);
-                              setExchangeRatesList(updated);
-                            }}
-                            className="text-rose-500 hover:text-rose-700 p-1 bg-white rounded-lg border border-slate-200"
-                            title="দেশটি মুছে ফেলুন"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-
-                        <div className="grid grid-cols-2 gap-2 text-[10px] font-bold">
-                          <div>
-                            <label className="block text-slate-500 font-mono mb-0.5">কারেন্সি কোড</label>
-                            <input
-                              type="text"
-                              className="w-full bg-white border border-slate-200 rounded-lg p-1.5 font-mono text-xs font-black uppercase outline-none"
-                              value={rateItem.currencyCode || ''}
-                              onChange={(e) => {
-                                const updated = [...exchangeRatesList];
-                                updated[idx].currencyCode = e.target.value;
-                                setExchangeRatesList(updated);
-                              }}
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-slate-500 font-mono mb-0.5">১ {rateItem.currencyCode || 'কোড'} = ৳ BDT রেট</label>
-                            <input
-                              type="number"
-                              step="0.01"
-                              className="w-full bg-white border border-emerald-300 rounded-lg p-1.5 font-mono text-xs font-black text-emerald-700 outline-none"
-                              value={rateItem.bdtRate || 0}
-                              onChange={(e) => {
-                                const updated = [...exchangeRatesList];
-                                updated[idx].bdtRate = Number(e.target.value) || 0;
-                                setExchangeRatesList(updated);
-                              }}
-                            />
-                          </div>
-                        </div>
-
-                        <div className="grid grid-cols-2 gap-2 text-[10px] font-bold">
-                          <div>
-                            <label className="block text-slate-500 font-mono mb-0.5">মিনিমাম এক্সচেঞ্জ</label>
-                            <input
-                              type="number"
-                              className="w-full bg-white border border-slate-200 rounded-lg p-1.5 font-mono text-xs outline-none"
-                              value={rateItem.minAmount || 0}
-                              onChange={(e) => {
-                                const updated = [...exchangeRatesList];
-                                updated[idx].minAmount = Number(e.target.value) || 0;
-                                setExchangeRatesList(updated);
-                              }}
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-slate-500 font-mono mb-0.5">ক্যাশব্যাক/বোনাস (৳)</label>
-                            <input
-                              type="number"
-                              className="w-full bg-white border border-purple-200 rounded-lg p-1.5 font-mono text-xs font-black text-purple-700 outline-none"
-                              value={rateItem.cashback || 0}
-                              onChange={(e) => {
-                                const updated = [...exchangeRatesList];
-                                updated[idx].cashback = Number(e.target.value) || 0;
-                                setExchangeRatesList(updated);
-                              }}
-                            />
-                          </div>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="flex justify-end">
-                  <button
-                    type="button"
-                    onClick={handleSaveMoneyExchangeConfig}
-                    disabled={loading}
-                    className="px-6 py-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black transition shadow-md active:scale-95 cursor-pointer"
-                  >
-                    মানি এক্সচেঞ্জ কন্ট্রোল সেভ করুন 🚀
-                  </button>
-                </div>
+                  </form>
+                )}
               </div>
-            )}
-
+            </motion.div>
           </div>
+        )}
+      </AnimatePresence>
 
-        </div>
-      )}
-
+      {/* ================================================================= */}
+      {/* IN-APP CONFIRMATION DIALOG (ZERO window.confirm)                  */}
+      {/* ================================================================= */}
+      <AnimatePresence>
+        {confirmState && (
+          <div className="fixed inset-0 z-[110] bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+            <motion.div
+              initial={{ scale: 0.92, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.92, opacity: 0 }}
+              className="w-full max-w-sm bg-white rounded-3xl p-5 space-y-4 shadow-2xl text-left"
+            >
+              <h4 className="text-sm font-black text-slate-900">{confirmState.title}</h4>
+              <p className="text-xs font-bold text-slate-600 leading-relaxed">{confirmState.message}</p>
+              <div className="flex gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setConfirmState(null)}
+                  className="flex-1 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-black rounded-xl text-xs cursor-pointer"
+                >
+                  না, বাতিল
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const fn = confirmState.onConfirm;
+                    setConfirmState(null);
+                    await fn();
+                  }}
+                  className={`flex-1 py-2.5 text-white font-black rounded-xl text-xs cursor-pointer ${
+                    confirmState.danger ? 'bg-rose-600 hover:bg-rose-700' : 'bg-indigo-600 hover:bg-indigo-700'
+                  }`}
+                >
+                  {confirmState.confirmLabel || 'নিশ্চিত করুন'}
+                </button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

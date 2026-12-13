@@ -288,6 +288,7 @@ export const BNBTelecomScreen = React.memo(function BNBTelecomScreen({
   const filteredOffers = React.useMemo(() => {
     const q = searchQuery.toLowerCase().trim();
     return finalOffersList.filter((off) => {
+      if (off.isActive === false) return false;
       const matchesOp = selectedOperator === 'all' || off.operator.toLowerCase() === selectedOperator.toLowerCase();
       const matchesCat = selectedCategory === 'all' || off.category === selectedCategory;
       if (!matchesOp || !matchesCat) return false;
@@ -354,6 +355,11 @@ export const BNBTelecomScreen = React.memo(function BNBTelecomScreen({
     setPurchaseError('');
     
     if (!selectedOffer) return;
+
+    if (appConfig?.telecomEnabled === false) {
+      setPurchaseError('টেলিকম সার্ভিস বর্তমানে সাময়িকভাবে বন্ধ রয়েছে। অনুগ্রহ করে পরে চেষ্টা করুন।');
+      return;
+    }
 
     const cleanNumber = recipientNumber.trim();
     const isNumeric = /^\d+$/.test(cleanNumber);
@@ -449,9 +455,20 @@ export const BNBTelecomScreen = React.memo(function BNBTelecomScreen({
       return;
     }
 
+    if (appConfig?.telecomEnabled === false) {
+      setPurchaseError('টেলিকম সার্ভিস বর্তমানে সাময়িকভাবে বন্ধ রয়েছে। অনুগ্রহ করে পরে চেষ্টা করুন।');
+      return;
+    }
+
+    const minAmt = Math.max(1, Number(appConfig?.telecomMinRecharge) || 10);
+    const maxAmt = Number(appConfig?.telecomMaxRecharge) || 0;
     const reloadAmt = Number(cashRechargeAmount);
-    if (!reloadAmt || reloadAmt < 10) {
-      setPurchaseError('সর্বনিম্ন ক্যাশ রিচার্জ 10 টাকা হতে হবে।');
+    if (!reloadAmt || reloadAmt < minAmt) {
+      setPurchaseError(`সর্বনিম্ন ক্যাশ রিচার্জ ${minAmt} টাকা হতে হবে।`);
+      return;
+    }
+    if (maxAmt > 0 && reloadAmt > maxAmt) {
+      setPurchaseError(`সর্বোচ্চ ক্যাশ রিচার্জ ${maxAmt} টাকা পর্যন্ত অনুমোদিত।`);
       return;
     }
 
@@ -703,7 +720,7 @@ export const BNBTelecomScreen = React.memo(function BNBTelecomScreen({
                     <span className="w-6 h-6 rounded-full bg-purple-100 flex items-center justify-center text-xs shrink-0 mt-0.5">📢</span>
                     <div className="space-y-0.5">
                       <h4 className="text-xs font-black text-purple-900 leading-snug">{n.title}</h4>
-                      <p className="text-[11px] text-purple-800 font-bold leading-normal">{n.content}</p>
+                      <p className="text-[11px] text-purple-800 font-bold leading-normal">{n.content || n.body}</p>
                       <span className="text-[8.5px] text-purple-400 font-mono block pt-0.5">{new Date(n.createdAt).toLocaleDateString('bn-BD')}</span>
                     </div>
                   </div>
@@ -1124,6 +1141,12 @@ export const BNBTelecomScreen = React.memo(function BNBTelecomScreen({
                       <span className="text-base font-black text-emerald-700 shrink-0">৳ {selectedOffer.price}</span>
                     </div>
 
+                    {(selectedOffer.note || appConfig?.telecomRules) && (
+                      <div className="bg-amber-50 border border-amber-200 p-2.5 rounded-xl text-[10.5px] font-bold text-amber-900 leading-relaxed whitespace-pre-line">
+                        {selectedOffer.note || appConfig?.telecomRules}
+                      </div>
+                    )}
+
                     {(() => {
                       const matchedCashback = getMatchedCashbackForRule(appConfig?.rechargeCashbackRules || [], selectedOffer.price, selectedOffer.operator);
                       if (matchedCashback > 0) {
@@ -1376,13 +1399,19 @@ export const BNBTelecomScreen = React.memo(function BNBTelecomScreen({
                       <input
                         type="number"
                         required
-                        min={10}
+                        min={Math.max(1, Number(appConfig?.telecomMinRecharge) || 10)}
+                        max={appConfig?.telecomMaxRecharge || undefined}
                         value={cashRechargeAmount}
                         onChange={(e) => setCashRechargeAmount(e.target.value)}
-                        placeholder="10 - 1000 টাকা"
+                        placeholder={`${Math.max(1, Number(appConfig?.telecomMinRecharge) || 10)} - ${appConfig?.telecomMaxRecharge || 5000} টাকা`}
                         className="w-full p-3 bg-slate-50 border border-slate-205 rounded-xl font-mono text-sm focus:outline-none"
                       />
                     </div>
+                    {appConfig?.telecomRules && (
+                      <div className="bg-amber-50 border border-amber-200 p-2.5 rounded-xl text-[10.5px] font-bold text-amber-900 leading-relaxed whitespace-pre-line">
+                        {appConfig.telecomRules}
+                      </div>
+                    )}
 
                     <div>
                       <div className="flex justify-between items-center mb-1">

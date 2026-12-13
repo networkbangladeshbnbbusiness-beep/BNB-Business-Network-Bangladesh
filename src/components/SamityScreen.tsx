@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { User, Transaction, AppConfig, SAMITY_MONTHS, SAMITY_YEARS, SAMITY_QUARTERLY_MONTHS, MemberNominee, getUniquePaidMonthsCount, normalizePaidMonthsArray, getEffectiveBalance, getEffectivePaidMonthsList } from '../types';
-import { processUserSamitySavingsAutoDeduction, getUnpaidSamityMonths, isUserMonthPaid, calculateSamityFine, calculateOverdueDaysAndFine, getMemberSamitySummary, memberPaySamityDueFine, getUserMonthlyInstallmentRate, getUserQuarterlyInstallmentRate, isUserQuarterlyPaid, processQuarterlyInstallmentPayment, processMultipleQuarterlyInstallmentsPayment } from '../lib/samitySavingsEngine';
+import { User, Transaction, AppConfig, SAMITY_MONTHS, SAMITY_YEARS, SAMITY_QUARTERLY_MONTHS, MemberNominee, getUniquePaidMonthsCount, normalizePaidMonthsArray, getEffectiveBalance, getEffectivePaidMonthsList, getCurrentSamityMonthKey } from '../types';
+import { processUserSamitySavingsAutoDeduction, getUnpaidSamityMonths, isUserMonthPaid, calculateSamityFine, calculateOverdueDaysAndFine, getMemberSamitySummary, memberPaySamityDueFine, getUserMonthlyInstallmentRate, getUserQuarterlyInstallmentRate, isUserQuarterlyPaid, processQuarterlyInstallmentPayment, processMultipleQuarterlyInstallmentsPayment, getMemberSamityStartYearMonth } from '../lib/samitySavingsEngine';
 import { db } from '../lib/firebase';
 import SamityAdmin from './SamityAdmin';
 import SamityInvestmentsView from './SamityInvestmentsView';
@@ -8,7 +8,7 @@ import SamityRequestForm from './SamityRequestForm';
 import UnifiedBackButton from './UnifiedBackButton';
 import { isOfficialAdminUser } from '../lib/adminAccessControl';
 import { BNBPaymentReceiptModal, PaymentReceiptData } from './BNBPaymentReceiptModal';
-import { verifyUserPin } from '../lib/memberUtils';
+import { verifyUserPin, getNextSequentialMemberId } from '../lib/memberUtils';
 import { 
   collection, 
   query, 
@@ -579,22 +579,10 @@ export const SamityScreen = React.memo(function SamityScreen({
         return;
       }
 
-      // ⚡ 2. Instant Member ID generation from in-memory allUsers (< 0.1ms)
-      let maxSerial = 0;
-      if (Array.isArray(allUsers) && allUsers.length > 0) {
-        allUsers.forEach((u) => {
-          if (u.memberId && u.memberId.startsWith('BNB')) {
-            const serialPart = u.memberId.replace('BNB', '');
-            const serialNum = parseInt(serialPart, 10);
-            if (!isNaN(serialNum) && serialNum > maxSerial) {
-              maxSerial = serialNum;
-            }
-          }
-        });
-      }
-      const nextSerial = Math.max(maxSerial, (allUsers?.length || 0)) + 1;
-      const newMemberId = `BNB${String(nextSerial).padStart(8, '0')}`;
+      // ⚡ 2. Globally unique, strictly sequential atomic Member ID allocation (NEVER duplicates!)
       const userDocId = 'user_' + (normPhone || Date.now().toString());
+      const newMemberId = await getNextSequentialMemberId(userDocId);
+      const nextSerial = parseInt(newMemberId.replace(/\D/g, ''), 10) || undefined;
       const nowIso = new Date().toISOString();
 
       const newMemberDoc: User = {
@@ -926,9 +914,22 @@ export const SamityScreen = React.memo(function SamityScreen({
 
   const handleConfirmMonthPayment = async (includeFine: boolean = true) => {
     if (!selectedPayMonth) return;
+    const isAdminActor = isOfficialAdminUser(user);
+    const nowDate = new Date();
+    const curYear = nowDate.getFullYear();
+    const curMonthObj = SAMITY_MONTHS[nowDate.getMonth()];
+    const payYear = isAdminActor ? (selectedPayMonth.year || trackerSelectedYear) : curYear;
+    const payMonthObj = isAdminActor ? selectedPayMonth : { ...curMonthObj, year: curYear };
     const targetAmt = targetMonthlyRate;
-    const payYear = selectedPayMonth.year || trackerSelectedYear;
-    const yearMonthKey = `${payYear}-${selectedPayMonth.id}`;
+    const yearMonthKey = `${payYear}-${payMonthObj.id}`;
+    if (!isAdminActor && (selectedPayMonth.year !== curYear || selectedPayMonth.id !== curMonthObj.id)) {
+      setCustomAlert({
+        title: '📅 চলতি মাসের কিস্তি নিয়ম',
+        message: `সদস্য হিসেবে আপনি শুধুমাত্র চলতি মাস (${curMonthObj.name} ${curYear})-এর কিস্তি পরিশোধ করতে পারবেন। আগের বা পরের মাসের সমন্বয় শুধুমাত্র এডমিন করতে পারবেন।`
+      });
+      setSelectedPayMonth(null);
+      return;
+    }
     const alreadyPaidMonthFine = Array.isArray(effectiveUser?.samityPaidFines) &&
       effectiveUser.samityPaidFines.some((f) => String(f.monthKey || '').toLowerCase() === yearMonthKey.toLowerCase());
     const overdueEst = alreadyPaidMonthFine
@@ -2285,34 +2286,98 @@ export const SamityScreen = React.memo(function SamityScreen({
   const handleApproveSamityMember = async (targetUser: User) => {
     try {
       const userRef = doc(db, 'users', targetUser.uid);
-      const mId = targetUser.memberId || autoGenerateMemberId();
-      const heldInstallment = Number(targetUser.samityApplicationInstallmentAmount) || 0;
-      const alreadyCredited = Boolean((targetUser as any).samityFirstInstallmentCredited);
-      const currentSavings = Number(targetUser.savings) || 0;
-      const currentDps = Number(targetUser.dpsBalance !== undefined ? targetUser.dpsBalance : currentSavings) || 0;
+      const existingValidId =
+        targetUser.memberId && /^BNB\d{8}$/.test(targetUser.memberId.trim().toUpperCase()) && targetUser.memberId.trim().toUpperCase() !== 'BNB00000000'
+          ? targetUser.memberId.trim().toUpperCase()
+          : '';
+      const allocatedMemberId = existingValidId || (await getNextSequentialMemberId(targetUser.uid));
+      const nowIso = new Date().toISOString();
+      const currentMonthKey = getCurrentSamityMonthKey(new Date(nowIso));
 
-      const userUpdatePayload: Record<string, any> = {
-        memberId: mId,
-        samityStatus: 'approved',
-        samityApproved: true,
-        isSamityMember: true,
-        samityAppliedAt: targetUser.samityAppliedAt || new Date().toISOString()
-      };
+      // Pre-find pending application samity_deposit transactions so they are marked credited atomically
+      let pendingTxIds: string[] = [];
+      try {
+        const qPending = query(
+          collection(db, 'transactions'),
+          where('userId', '==', targetUser.uid),
+          where('category', '==', 'samity_deposit'),
+          where('status', '==', 'pending')
+        );
+        const snapPending = await getDocs(qPending);
+        pendingTxIds = snapPending.docs.map(d => d.id);
+      } catch (e) {}
 
-      if (heldInstallment > 0 && !alreadyCredited) {
-        userUpdatePayload.savings = currentSavings + heldInstallment;
-        userUpdatePayload.dpsBalance = currentDps + heldInstallment;
-        userUpdatePayload.samityFirstInstallmentCredited = true;
-      }
+      const result = await runTransaction(db, async (tx) => {
+        const uSnap = await tx.get(userRef);
+        const freshData: any = uSnap.exists() ? uSnap.data() : targetUser;
 
-      await updateDoc(userRef, userUpdatePayload);
+        const linkedTxId = String(freshData.samityApplicationTxId || '').trim();
+        const allTxIds = Array.from(new Set([...(linkedTxId ? [linkedTxId] : []), ...pendingTxIds]));
+        let txAlreadyCredited = false;
+        const txSnaps: Array<{ id: string; exists: boolean; data: any }> = [];
+        for (const tid of allTxIds) {
+          const tSnap = await tx.get(doc(db, 'transactions', tid));
+          const tData = tSnap.exists() ? tSnap.data() : null;
+          if (tData && (tData.creditedToSavings === true || tData.status === 'success' || tData.status === 'approved')) {
+            txAlreadyCredited = true;
+          }
+          txSnaps.push({ id: tid, exists: tSnap.exists(), data: tData });
+        }
+
+        const alreadyCredited = Boolean(freshData.samityFirstInstallmentCredited) || txAlreadyCredited;
+        const heldInstallment = Number(freshData.samityApplicationInstallmentAmount) || 0;
+        const creditAmt = alreadyCredited ? 0 : heldInstallment;
+
+        const currentSavings = Number(freshData.savings !== undefined ? freshData.savings : freshData.dpsBalance) || 0;
+        const newSavings = currentSavings + creditAmt;
+        const joinMonthKey = String(freshData.samityApplicationMonthKey || '').trim().toLowerCase() || currentMonthKey;
+        const existingPaid: string[] = Array.isArray(freshData.samityPaidMonths) ? freshData.samityPaidMonths : [];
+        const updatedPaid = normalizePaidMonthsArray(creditAmt > 0 ? [...existingPaid, joinMonthKey] : existingPaid);
+
+        const preservedId =
+          freshData.memberId && /^BNB\d{8}$/.test(String(freshData.memberId).trim().toUpperCase()) && String(freshData.memberId).trim().toUpperCase() !== 'BNB00000000'
+            ? String(freshData.memberId).trim().toUpperCase()
+            : allocatedMemberId;
+
+        const userUpdatePayload: Record<string, any> = {
+          memberId: preservedId,
+          samityStatus: 'approved',
+          samityApproved: true,
+          isSamityMember: true,
+          samityJoinedAt: freshData.samityJoinedAt || freshData.samityAppliedAt || nowIso,
+          samityApprovedAt: nowIso,
+          samityAppliedAt: freshData.samityAppliedAt || nowIso,
+          samityFirstInstallmentCredited: true,
+          samityApplicationInstallmentAmount: 0,
+          savings: newSavings,
+          dpsBalance: newSavings,
+          samityPaidMonths: updatedPaid,
+          updatedAt: nowIso
+        };
+
+        tx.set(userRef, userUpdatePayload, { merge: true });
+
+        for (const tObj of txSnaps) {
+          if (tObj.exists && tObj.data?.status === 'pending') {
+            tx.update(doc(db, 'transactions', tObj.id), {
+              status: 'success',
+              isApproved: true,
+              creditedToSavings: true,
+              targetMonthKey: tObj.data?.targetMonthKey || joinMonthKey,
+              updatedAt: nowIso
+            });
+          }
+        }
+
+        return { finalId: preservedId };
+      });
 
       try {
         await updateDoc(doc(db, 'samity_applications', targetUser.uid), {
           status: 'approved',
           samityStatus: 'approved',
           approved: true,
-          approvedAt: new Date().toISOString()
+          approvedAt: nowIso
         });
       } catch (e) {
         // ignore if doc missing
@@ -2321,13 +2386,13 @@ export const SamityScreen = React.memo(function SamityScreen({
       await addDoc(collection(db, 'user_notifications'), {
         userId: targetUser.uid,
         title: '🎉 সমবায় সদস্যপদ অনুমোদিত!',
-        message: `অভিনন্দন ${targetUser.name}! আপনার সমবায় সমিতির সদস্যপদ আবেদনটি অনুমোদিত হয়েছে। আপনার মেম্বার আইডি: ${mId}।`,
+        message: `অভিনন্দন ${targetUser.name}! আপনার সমবায় সমিতির সদস্যপদ আবেদনটি অনুমোদিত হয়েছে। আপনার মেম্বার আইডি: ${result.finalId}।`,
         type: 'samity_approved',
         read: false,
-        createdAt: new Date().toISOString()
+        createdAt: nowIso
       });
 
-      customAlertFn(`সদস্য "${targetUser.name}" এর সদস্যতা অনুমোদন করা হয়েছে। মেম্বার আইডি: ${mId}`);
+      customAlertFn(`সদস্য "${targetUser.name}" এর সদস্যতা অনুমোদন করা হয়েছে। মেম্বার আইডি: ${result.finalId}`);
     } catch (err: any) {
       customAlertFn("অনুমোদন দিতে সমস্যা হয়েছে: " + err.message);
     }
@@ -2609,24 +2674,8 @@ export const SamityScreen = React.memo(function SamityScreen({
     return false;
   };
 
-  // Automatically & permanently sync reconciled effective paid months to Firestore
-  useEffect(() => {
-    const uid = effectiveUser?.uid || effectiveUser?.id;
-    if (!uid) return;
-
-    const currentFirestoreList = Array.isArray(effectiveUser?.samityPaidMonths) ? effectiveUser.samityPaidMonths : [];
-    const hasDiscrepancy = 
-      effectivePaidMonths.length !== currentFirestoreList.length ||
-      effectivePaidMonths.some(m => !currentFirestoreList.includes(m));
-
-    if (hasDiscrepancy && effectivePaidMonths.length > 0) {
-      updateDoc(doc(db, 'users', uid), {
-        samityPaidMonths: effectivePaidMonths
-      }).catch(err => {
-        console.warn("Auto-sync samityPaidMonths to Firestore error:", err);
-      });
-    }
-  }, [effectivePaidMonths, effectiveUser?.uid, effectiveUser?.id, effectiveUser?.samityPaidMonths]);
+  // Strict Integrity Policy: NEVER auto-mutate or auto-write samityPaidMonths in the background!
+  // Paid months are recorded ONLY on explicit verified deposits or explicit Admin edits.
 
   const uniquePaidCount = effectivePaidMonths.length;
 
@@ -2872,7 +2921,12 @@ export const SamityScreen = React.memo(function SamityScreen({
         const newSavings = (Number(freshData.savings) || 0) + amountToDeposit;
         const newDpsBalance = (Number(freshData.dpsBalance) || Number(freshData.savings) || 0) + amountToDeposit;
         const targetRate = Number(freshData.monthlySavingsTarget) || 1000;
-        const updatedPaidMonths = normalizePaidMonthsArray(freshData.samityPaidMonths || [], newSavings, targetRate);
+        const curMonthKey = getCurrentSamityMonthKey();
+        const existingPaid = Array.isArray(freshData.samityPaidMonths) ? freshData.samityPaidMonths : [];
+        // Mark ONLY the current month if the member deposited at least one full installment — NEVER synthesize earlier months!
+        const updatedPaidMonths = normalizePaidMonthsArray(
+          amountToDeposit >= targetRate ? [...existingPaid, curMonthKey] : existingPaid
+        );
 
         transaction.update(userRef, {
           balance: newBalance,
@@ -4537,43 +4591,76 @@ export const SamityScreen = React.memo(function SamityScreen({
 
                 {/* 12-Month Payment Matrix Grid - Tight Height & Crisp */}
                 <div className="grid grid-cols-4 sm:grid-cols-6 gap-1">
-                  {SAMITY_MONTHS.map((m, idx) => {
-                    const targetMonthly = targetMonthlyRate;
-                    const isPaid = checkIsMonthPaid(m.id, trackerSelectedYear, idx);
+                  {(() => {
+                    const nowCal = new Date();
+                    const calYear = nowCal.getFullYear();
+                    const calMonthIdx = nowCal.getMonth();
+                    const startYM = getMemberSamityStartYearMonth(effectiveUser);
+                    const startOrd = startYM ? (startYM.year * 12 + startYM.monthIdx) : 0;
 
-                    return (
-                      <button
-                        key={m.id}
-                        type="button"
-                        onClick={() => {
-                          if (!isPaid) {
+                    return SAMITY_MONTHS.map((m, idx) => {
+                      const targetMonthly = targetMonthlyRate;
+                      const isPaid = checkIsMonthPaid(m.id, trackerSelectedYear, idx);
+                      const monthOrd = trackerSelectedYear * 12 + idx;
+                      const isBeforeJoin = Boolean(startYM && monthOrd < startOrd);
+                      const isCurrentMonth = trackerSelectedYear === calYear && idx === calMonthIdx;
+                      const isFutureMonth = trackerSelectedYear > calYear || (trackerSelectedYear === calYear && idx > calMonthIdx);
+
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => {
+                            if (isPaid) {
+                              setCustomAlert({
+                                title: `✅ ${m.name} ${trackerSelectedYear} সঞ্চয় পরিশোধিত`,
+                                message: `আপনি ইতিমধ্যে ${m.name} ${trackerSelectedYear} সালের সমবায় সঞ্চয় কিস্তি ৳${targetMonthly.toLocaleString('bn-BD')} টাকা সফলভাবে জমা দিয়েছেন।`
+                              });
+                              return;
+                            }
+                            if (!isOfficialAdminUser(user) && !isCurrentMonth) {
+                              setCustomAlert({
+                                title: '📅 চলতি মাসের কিস্তি নিয়ম',
+                                message: isBeforeJoin
+                                  ? `আপনি ${m.name} ${trackerSelectedYear} মাসে সমবায় সদস্য ছিলেন না, তাই এই মাসের কোনো কিস্তি বা বকেয়া নেই।`
+                                  : `সদস্যরা যে মাসে টাকা জমা দেবেন, সেটি শুধুমাত্র চলতি মাস (${SAMITY_MONTHS[calMonthIdx]?.name} ${calYear})-এর কিস্তি হিসেবেই গণনা হবে। আগের বা পরের মাসের সমন্বয় শুধুমাত্র এডমিন করতে পারবেন।`
+                              });
+                              return;
+                            }
                             setSelectedPayMonth({ ...m, year: trackerSelectedYear });
-                          } else {
-                            setCustomAlert({
-                              title: `✅ ${m.name} ${trackerSelectedYear} সঞ্চয় পরিশোধিত`,
-                              message: `আপনি ইতিমধ্যে ${m.name} ${trackerSelectedYear} সালের সমবায় সঞ্চয় কিস্তি ৳${targetMonthly.toLocaleString('bn-BD')} টাকা সফলভাবে জমা দিয়েছেন।`
-                            });
-                          }
-                        }}
-                        className={`p-1 rounded-lg border text-center transition cursor-pointer flex flex-col items-center justify-between min-h-[38px] ${
-                          isPaid
-                            ? 'bg-emerald-500/10 border-emerald-300 text-emerald-950 font-black shadow-3xs'
-                            : 'bg-rose-50/60 border-rose-200 hover:border-rose-400 text-slate-800 font-bold hover:shadow-2xs'
-                        }`}
-                      >
-                        <span className="text-[9px] font-extrabold truncate leading-tight">{m.name}</span>
-                        {isPaid ? (
-                          <span className="inline-flex items-center gap-0.5 text-[7.5px] bg-emerald-600 text-white px-1 py-0.2 rounded font-mono font-bold mt-0.5 shadow-3xs">
-                            <CheckCircle2 className="w-2 h-2" /> পরিশোধিত
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-0.5 text-[7.5px] bg-rose-600 hover:bg-rose-700 text-white px-1 py-0.2 rounded font-mono font-bold mt-0.5 shadow-3xs">
-                            <PlusCircle className="w-2 h-2" /> বকেয়া
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
+                          }}
+                          className={`p-1 rounded-lg border text-center transition cursor-pointer flex flex-col items-center justify-between min-h-[38px] ${
+                            isPaid
+                              ? 'bg-emerald-500/10 border-emerald-300 text-emerald-950 font-black shadow-3xs'
+                              : isBeforeJoin
+                                ? 'bg-slate-50 border-slate-200 text-slate-400 font-semibold opacity-75'
+                                : isFutureMonth
+                                  ? 'bg-slate-50/80 border-slate-200 text-slate-600 font-bold'
+                                  : 'bg-rose-50/60 border-rose-200 hover:border-rose-400 text-slate-800 font-bold hover:shadow-2xs'
+                          }`}
+                        >
+                          <span className="text-[9px] font-extrabold truncate leading-tight">{m.name}</span>
+                          {isPaid ? (
+                            <span className="inline-flex items-center gap-0.5 text-[7.5px] bg-emerald-600 text-white px-1 py-0.2 rounded font-mono font-bold mt-0.5 shadow-3xs">
+                              <CheckCircle2 className="w-2 h-2" /> পরিশোধিত
+                            </span>
+                          ) : isBeforeJoin ? (
+                            <span className="inline-flex items-center gap-0.5 text-[7px] bg-slate-200 text-slate-500 px-1 py-0.2 rounded font-bold mt-0.5">
+                              প্রযোজ্য নয়
+                            </span>
+                          ) : isFutureMonth ? (
+                            <span className="inline-flex items-center gap-0.5 text-[7px] bg-slate-300/80 text-slate-700 px-1 py-0.2 rounded font-bold mt-0.5">
+                              আসন্ন মাস
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-0.5 text-[7.5px] bg-rose-600 hover:bg-rose-700 text-white px-1 py-0.2 rounded font-mono font-bold mt-0.5 shadow-3xs">
+                              <PlusCircle className="w-2 h-2" /> {isCurrentMonth ? 'চলতি মাস' : 'বকেয়া'}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    });
+                  })()}
                 </div>
 
                 {/* 🚀 প্রজেক্ট ভিত্তিক ঐচ্ছিক ইনভেস্টমেন্ট (বছরে সর্বোচ্চ ৪ বার — যত ইচ্ছা পরিমাণ) */}

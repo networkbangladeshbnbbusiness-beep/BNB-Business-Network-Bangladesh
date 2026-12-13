@@ -3,19 +3,16 @@ import { ensureAuth, db, handleFirestoreError, OperationType, auth } from './lib
 import { signOut } from 'firebase/auth';
 import { doc, getDoc, getDocFromCache, collection, query, where, getDocs, updateDoc, setDoc, limit, onSnapshot, increment, serverTimestamp, writeBatch, runTransaction } from 'firebase/firestore';
 import { User, AppConfig, getEffectiveBalance } from './types';
-import { processUserSamitySavingsAutoDeduction, getUnpaidSamityMonths } from './lib/samitySavingsEngine';
 import { loadAppConfig, DEFAULT_CONFIG } from './lib/config';
 import { getStoredLanguage, setStoredLanguage, t as i18nT, Language } from './lib/i18n';
 import { checkLocationStatus } from './lib/nativeLocation';
 import { normalizeMemberId, findUserInFirestoreByPhone, convertBengaliToEnglishDigits, getClientDeviceId, getDeviceFingerprint, isSameDevice, getNextSequentialMemberId, getDeviceBoundUser, saveUserToLocalBackup, verifyPinUniversal } from './lib/memberUtils';
-import { restoreAndSeedDatabase } from './lib/databaseSeeder';
-import { executeHistoryRetentionCleanup } from './lib/retentionCleanup';
 import { sendEmailOtpDirect, verifyEmailOtpUniversal } from './lib/emailOtpService';
-import LoginScreen from './components/LoginScreen';
-import LockScreen from './components/LockScreen';
-import SetAppLockModal from './components/SetAppLockModal';
-import Dashboard from './components/Dashboard';
-import DrawerMenu from './components/DrawerMenu';
+const LoginScreen = React.lazy(() => import('./components/LoginScreen'));
+const LockScreen = React.lazy(() => import('./components/LockScreen'));
+const SetAppLockModal = React.lazy(() => import('./components/SetAppLockModal'));
+const Dashboard = React.lazy(() => import('./components/Dashboard'));
+const DrawerMenu = React.lazy(() => import('./components/DrawerMenu'));
 import {
   isStandaloneAdminRoute,
   isAdminBuildVariant,
@@ -45,13 +42,12 @@ export { isStandaloneAdminRoute };
 
 const AdminPanel = React.lazy(() => import('./components/AdminPanel'));
 
-import MaintenanceScreen from './components/MaintenanceScreen';
-import ForceUpdateScreen from './components/ForceUpdateScreen';
-import DeviceLockScreen from './components/DeviceLockScreen';
-import { NotificationPrompt } from './components/NotificationPrompt';
-import { NotificationBanner } from './components/NotificationBanner';
-import { LocationPermissionModal } from './components/LocationPermissionModal';
-import { MandatoryNoticeModal } from './components/MandatoryNoticeModal';
+const MaintenanceScreen = React.lazy(() => import('./components/MaintenanceScreen'));
+const ForceUpdateScreen = React.lazy(() => import('./components/ForceUpdateScreen'));
+const NotificationPrompt = React.lazy(() => import('./components/NotificationPrompt').then((m) => ({ default: m.NotificationPrompt })));
+const NotificationBanner = React.lazy(() => import('./components/NotificationBanner').then((m) => ({ default: m.NotificationBanner })));
+const LocationPermissionModal = React.lazy(() => import('./components/LocationPermissionModal').then((m) => ({ default: m.LocationPermissionModal })));
+const MandatoryNoticeModal = React.lazy(() => import('./components/MandatoryNoticeModal').then((m) => ({ default: m.MandatoryNoticeModal })));
 import { syncUserLocationNow } from './lib/locationUtils';
 import { setupFCM } from './lib/fcm';
 import { navigationManager, useBackHandler } from './lib/navigationManager';
@@ -144,12 +140,15 @@ function getStoredLocalUser(): User | null {
   const rememberedPhone = localStorage.getItem('amb_user_phone');
   if (rememberedUid && !isFakeOrTemporaryUid(rememberedUid) && rememberedPhone && rememberedPhone.trim().length >= 5) {
     const storedBal = Number(localStorage.getItem('amb_user_balance') || '0');
+    const cachedPinUid = localStorage.getItem('amb_user_pin_uid') || '';
+    const safeCachedPin = cachedPinUid === rememberedUid ? (localStorage.getItem('amb_user_pin') || '') : '';
+    const cachedMid = localStorage.getItem('bnb_user_member_id') || localStorage.getItem('amb_user_member_id') || '';
     return {
       uid: rememberedUid,
       name: localStorage.getItem('amb_user_name') || 'সদস্য',
       phone: rememberedPhone,
-      memberId: localStorage.getItem('bnb_user_member_id') || localStorage.getItem('amb_user_member_id') || 'BNB00000000',
-      pin: localStorage.getItem('amb_user_pin') || '',
+      memberId: cachedMid && cachedMid !== 'BNB00000000' ? cachedMid : '',
+      pin: safeCachedPin,
       role: 'user',
       balance: storedBal,
       mainBalance: storedBal,
@@ -174,16 +173,18 @@ function getStoredLocalUser(): User | null {
       const cookieUid = getCookieVal('bnb_active_uid');
       const cookiePhone = getCookieVal('bnb_active_phone');
       const cookieName = getCookieVal('bnb_active_name') || localStorage.getItem('amb_user_name') || 'সদস্য';
-      const cookieMemberId = getCookieVal('bnb_active_member_id') || localStorage.getItem('bnb_user_member_id') || 'BNB00000000';
+      const cookieMemberId = getCookieVal('bnb_active_member_id') || localStorage.getItem('bnb_user_member_id') || '';
 
       if (!isFakeOrTemporaryUid(cookieUid) && cookieUid && cookiePhone && cookiePhone.trim().length >= 5) {
         const storedBal = Number(localStorage.getItem('amb_user_balance') || '0');
+        const cachedPinUid = localStorage.getItem('amb_user_pin_uid') || '';
+        const safeCachedPin = cachedPinUid === cookieUid ? (localStorage.getItem('amb_user_pin') || '') : '';
         return {
           uid: cookieUid,
           name: cookieName,
           phone: cookiePhone || '',
-          memberId: cookieMemberId,
-          pin: localStorage.getItem('amb_user_pin') || '',
+          memberId: cookieMemberId && cookieMemberId !== 'BNB00000000' ? cookieMemberId : '',
+          pin: safeCachedPin,
           role: 'user',
           balance: storedBal,
           mainBalance: storedBal,
@@ -1038,7 +1039,9 @@ export default function App() {
   // Real-time synchronization of the app configuration settings
   useEffect(() => {
     if (isAdminBuildVariant()) {
-      restoreAndSeedDatabase().catch(err => console.warn(err));
+      import('./lib/databaseSeeder')
+        .then((m) => m.restoreAndSeedDatabase())
+        .catch(err => console.warn(err));
     }
     const configRef = doc(db, 'system_settings', 'app_config');
     const unsub = onSnapshot(configRef, (snap) => {
@@ -1366,13 +1369,16 @@ export default function App() {
     }
 
     if (shouldRun) {
-      executeHistoryRetentionCleanup(retentionDays).then(res => {
-        if (res.totalDeleted > 0) {
-          console.log(`[RetentionSystem] Successfully auto-purged ${res.totalDeleted} expired records older than ${retentionDays} days.`);
-        }
-      }).catch(err => {
-        console.warn("[RetentionSystem] Background retention cleanup error:", err);
-      });
+      import('./lib/retentionCleanup')
+        .then((m) => m.executeHistoryRetentionCleanup(retentionDays))
+        .then(res => {
+          if (res.totalDeleted > 0) {
+            console.log(`[RetentionSystem] Successfully auto-purged ${res.totalDeleted} expired records older than ${retentionDays} days.`);
+          }
+        })
+        .catch(err => {
+          console.warn("[RetentionSystem] Background retention cleanup error:", err);
+        });
     }
   }, [appConfig?.historyRetentionDays, adminOpen, currentUser?.email]);
 
@@ -1717,31 +1723,28 @@ export default function App() {
     const updatedUser = { ...user };
 
     // Lock & Guarantee permanent immutable memberId:
-    // ONLY the single Official Gmail account gets MAIN_ADMIN; regular users can never obtain MAIN_ADMIN
+    // ONLY the single Official Gmail account gets MAIN_ADMIN; regular users' existing valid memberId is NEVER auto-changed!
+    const existingRawId = String(updatedUser.memberId || '').trim().toUpperCase();
+    const hasExistingValidMemberId = /^BNB\d{8}$/.test(existingRawId) && existingRawId !== 'BNB00000000';
     if (isOfficialAdminUser(updatedUser)) {
       if (updatedUser.memberId !== 'MAIN_ADMIN') {
         updatedUser.memberId = 'MAIN_ADMIN';
         changed = true;
       }
+    } else if (hasExistingValidMemberId) {
+      // Strictly immutable: never alter or re-assign a valid sequential member ID automatically
+      updatedUser.memberId = existingRawId;
     } else if (
-      !updatedUser.memberId ||
-      updatedUser.memberId === 'MAIN_ADMIN' ||
-      updatedUser.memberId === 'BNB00000000' ||
-      updatedUser.memberId === 'N/A' ||
-      updatedUser.memberId === ''
+      !existingRawId ||
+      existingRawId === 'MAIN_ADMIN' ||
+      existingRawId === 'BNB00000000' ||
+      existingRawId === 'N/A'
     ) {
       try {
-        const nextId = await getNextSequentialMemberId();
+        const nextId = await getNextSequentialMemberId(updatedUser.uid);
         updatedUser.memberId = nextId;
         changed = true;
       } catch (e) {}
-    } else {
-      // Normalize padding only (e.g. BNB00000013), never alter serial numbers
-      const normalizedId = normalizeMemberId(updatedUser.memberId);
-      if (updatedUser.memberId !== normalizedId && normalizedId !== 'BNB00000000') {
-        updatedUser.memberId = normalizedId;
-        changed = true;
-      }
     }
 
     // Keep in-memory balance cleanly resolved without modifying Firestore
@@ -2013,9 +2016,9 @@ export default function App() {
     const unsub = onSnapshot(userDocRef, (snap) => {
       if (snap.exists()) {
         const uData = snap.data() as User;
-        const normalized = normalizeMemberId(uData.memberId);
-        if (uData.memberId !== normalized) {
-          uData.memberId = normalized;
+        // Preserve authoritative Firestore memberId verbatim — NEVER hash or auto-mutate it client-side!
+        if (uData.memberId && typeof uData.memberId === 'string') {
+          uData.memberId = uData.memberId.trim().toUpperCase();
         }
 
         const localToken = typeof window !== 'undefined' ? (localStorage.getItem('amb_active_session_token') || '') : '';
@@ -2059,7 +2062,11 @@ export default function App() {
         uData.savings = effectiveSav;
         uData.dpsBalance = effectiveSav;
 
-        const sessionPin = uData.pin || (typeof window !== 'undefined' ? (sessionStorage.getItem('amb_verified_pin') || localStorage.getItem('amb_user_pin') || '') : '');
+        const sameUidCachedPin =
+          typeof window !== 'undefined' && localStorage.getItem('amb_user_pin_uid') === snap.id
+            ? (localStorage.getItem('amb_user_pin') || '')
+            : '';
+        const sessionPin = uData.pin || sameUidCachedPin || '';
         if (sessionPin) {
           uData.pin = sessionPin;
         }
@@ -2424,8 +2431,9 @@ export default function App() {
       localStorage.setItem('amb_user_telecom_balance', String(currentUser.telecomBalance || 0));
       localStorage.setItem('amb_user_super_shop_balance', String(currentUser.superShopBalance || 0));
       localStorage.setItem('amb_user_due_loan', String(currentUser.dueLoan || 0));
-      if (currentUser.pin && !isAuthorizedAdminUser(currentUser)) {
-        localStorage.setItem('amb_user_pin', String(currentUser.pin));
+      if (currentUser.pin && /^\d{4}$/.test(String(currentUser.pin).trim()) && !isAuthorizedAdminUser(currentUser)) {
+        localStorage.setItem('amb_user_pin', String(currentUser.pin).trim());
+        localStorage.setItem('amb_user_pin_uid', currentUser.uid);
       }
       localStorage.setItem('amb_last_user', JSON.stringify({ ...currentUser, balance: effectiveBal, mainBalance: effectiveBal }));
       saveUserToLocalBackup({ ...currentUser, balance: effectiveBal, mainBalance: effectiveBal });
@@ -2456,9 +2464,15 @@ export default function App() {
     if (sanitizedUser.activeSessionToken) {
       localStorage.setItem('amb_active_session_token', sanitizedUser.activeSessionToken);
     }
-    if (sanitizedUser.pin && !isOfficialAdmin) {
-      localStorage.setItem('amb_user_pin', String(sanitizedUser.pin));
+    if (sanitizedUser.pin && /^\d{4}$/.test(String(sanitizedUser.pin).trim()) && !isOfficialAdmin) {
+      localStorage.setItem('amb_user_pin', String(sanitizedUser.pin).trim());
+      localStorage.setItem('amb_user_pin_uid', sanitizedUser.uid);
     } else if (isOfficialAdmin) {
+      localStorage.removeItem('amb_user_pin');
+      localStorage.removeItem('amb_user_pin_uid');
+      sessionStorage.removeItem('amb_verified_pin');
+    } else if (localStorage.getItem('amb_user_pin_uid') !== sanitizedUser.uid) {
+      // Clear any previous account's cached PIN so it can NEVER bleed into the new logged-in account
       localStorage.removeItem('amb_user_pin');
       localStorage.removeItem('amb_user_pin_uid');
       sessionStorage.removeItem('amb_verified_pin');
@@ -2690,48 +2704,50 @@ export default function App() {
           </div>
         ) : currentUser && (isLocked || (isAuthorizedAdminUser(currentUser) && !getStoredAdminToken())) ? (
           <div key="standalone-admin-lock" className="min-h-screen bg-[#06822e] flex items-center justify-center">
-            <LockScreen 
-              user={currentUser} 
-              onUnlock={(verifiedPin?: string) => {
-                if (isAuthorizedAdminUser(currentUser)) {
-                  if (!getStoredAdminToken()) {
-                    if (verifiedPin) {
-                      registerServerAdminSession(currentUser, verifiedPin, auth.currentUser?.uid, '', false).then((res) => {
-                        if (res.success && res.adminToken) {
-                          sessionStorage.setItem('amb_session_unlocked', 'true');
-                          sessionStorage.setItem('amb_admin_active_view', 'true');
-                          setAdminOpen(true);
-                          setIsLocked(false);
-                          setIsLoggingOutLock(false);
-                          recordAdminLoginSession(currentUser).catch(() => {});
-                        }
-                      }).catch(() => {});
+            <Suspense fallback={<RefreshCw className="w-7 h-7 text-white animate-spin" />}>
+              <LockScreen 
+                user={currentUser} 
+                onUnlock={(verifiedPin?: string) => {
+                  if (isAuthorizedAdminUser(currentUser)) {
+                    if (!getStoredAdminToken()) {
+                      if (verifiedPin) {
+                        registerServerAdminSession(currentUser, verifiedPin, auth.currentUser?.uid, '', false).then((res) => {
+                          if (res.success && res.adminToken) {
+                            sessionStorage.setItem('amb_session_unlocked', 'true');
+                            sessionStorage.setItem('amb_admin_active_view', 'true');
+                            setAdminOpen(true);
+                            setIsLocked(false);
+                            setIsLoggingOutLock(false);
+                            recordAdminLoginSession(currentUser).catch(() => {});
+                          }
+                        }).catch(() => {});
+                      }
+                      return;
                     }
+                    sessionStorage.setItem('amb_session_unlocked', 'true');
+                    sessionStorage.setItem('amb_admin_active_view', 'true');
+                    setAdminOpen(true);
+                    setIsLocked(false);
+                    setIsLoggingOutLock(false);
+                    recordAdminLoginSession(currentUser).catch(() => {});
                     return;
                   }
-                  sessionStorage.setItem('amb_session_unlocked', 'true');
-                  sessionStorage.setItem('amb_admin_active_view', 'true');
-                  setAdminOpen(true);
+                }} 
+                onLogout={() => {
+                  setIsLoggingOutLock(false);
+                  handleDirectLogout();
+                }} 
+                isLogoutMode={isLoggingOutLock}
+                onCancelLogout={() => {
                   setIsLocked(false);
                   setIsLoggingOutLock(false);
-                  recordAdminLoginSession(currentUser).catch(() => {});
-                  return;
-                }
-              }} 
-              onLogout={() => {
-                setIsLoggingOutLock(false);
-                handleDirectLogout();
-              }} 
-              isLogoutMode={isLoggingOutLock}
-              onCancelLogout={() => {
-                setIsLocked(false);
-                setIsLoggingOutLock(false);
-              }}
-              appConfig={appConfig}
-              appLanguage={appLanguage}
-              onLanguageChange={handleLanguageChange}
-              darkMode={false}
-            />
+                }}
+                appConfig={appConfig}
+                appLanguage={appLanguage}
+                onLanguageChange={handleLanguageChange}
+                darkMode={false}
+              />
+            </Suspense>
           </div>
         ) : (
           <AdminLoginView 
@@ -2802,13 +2818,17 @@ export default function App() {
   return (
     <div className={`min-h-screen bg-slate-50 text-slate-800 antialiased selection:bg-emerald-100 selection:text-emerald-900 ${darkMode ? 'dark bg-slate-950 text-slate-100' : ''}`}>
       {showMaintenance ? (
-        <MaintenanceScreen 
-          appConfig={appConfig} 
-        />
+        <Suspense fallback={<div className="min-h-screen bg-[#06822e] flex items-center justify-center"><RefreshCw className="w-7 h-7 text-white animate-spin" /></div>}>
+          <MaintenanceScreen 
+            appConfig={appConfig} 
+          />
+        </Suspense>
       ) : showUpdate ? (
-        <ForceUpdateScreen 
-          appConfig={appConfig} 
-        />
+        <Suspense fallback={<div className="min-h-screen bg-[#06822e] flex items-center justify-center"><RefreshCw className="w-7 h-7 text-white animate-spin" /></div>}>
+          <ForceUpdateScreen 
+            appConfig={appConfig} 
+          />
+        </Suspense>
       ) : (
         <>
           {/* Strict Official Gmail Routing: ONLY networkbangladeshbnbbusiness@gmail.com after BOTH Gmail OTP + 4-digit PIN sees AdminPanel; all other Gmails see their own Member Dashboard */}
@@ -2843,124 +2863,131 @@ export default function App() {
             </div>
           ) : currentUser && (isLocked || (isAuthorizedAdminUser(currentUser) && !getStoredAdminToken())) ? (
             <div key="locked-screen">
-              <LockScreen 
-                user={currentUser} 
-                onUnlock={(verifiedPin?: string) => {
-                  if (isAuthorizedAdminUser(currentUser)) {
-                    // Main Admin MUST hold a server-issued PIN-verified adminToken before entering AdminPanel
-                    if (!getStoredAdminToken()) {
-                      if (verifiedPin) {
-                        registerServerAdminSession(currentUser, verifiedPin, auth.currentUser?.uid, '', false).then((res) => {
-                          if (res.success && res.adminToken) {
-                            sessionStorage.setItem('amb_session_unlocked', 'true');
-                            sessionStorage.setItem('amb_admin_active_view', 'true');
-                            setAdminOpen(true);
-                            setIsLocked(false);
-                            setIsLoggingOutLock(false);
-                            recordAdminLoginSession(currentUser).catch(() => {});
-                          }
-                        }).catch(() => {});
+              <Suspense fallback={<div className="min-h-screen bg-[#06822e] flex items-center justify-center"><RefreshCw className="w-7 h-7 text-white animate-spin" /></div>}>
+                <LockScreen 
+                  user={currentUser} 
+                  onUnlock={(verifiedPin?: string) => {
+                    if (isAuthorizedAdminUser(currentUser)) {
+                      // Main Admin MUST hold a server-issued PIN-verified adminToken before entering AdminPanel
+                      if (!getStoredAdminToken()) {
+                        if (verifiedPin) {
+                          registerServerAdminSession(currentUser, verifiedPin, auth.currentUser?.uid, '', false).then((res) => {
+                            if (res.success && res.adminToken) {
+                              sessionStorage.setItem('amb_session_unlocked', 'true');
+                              sessionStorage.setItem('amb_admin_active_view', 'true');
+                              setAdminOpen(true);
+                              setIsLocked(false);
+                              setIsLoggingOutLock(false);
+                              recordAdminLoginSession(currentUser).catch(() => {});
+                            }
+                          }).catch(() => {});
+                        }
+                        return;
                       }
+                      sessionStorage.setItem('amb_session_unlocked', 'true');
+                      sessionStorage.setItem('amb_admin_active_view', 'true');
+                      setAdminOpen(true);
+                      setIsLocked(false);
+                      setIsLoggingOutLock(false);
+                      recordAdminLoginSession(currentUser).catch(() => {});
                       return;
                     }
+
                     sessionStorage.setItem('amb_session_unlocked', 'true');
-                    sessionStorage.setItem('amb_admin_active_view', 'true');
-                    setAdminOpen(true);
+                    const sameUidPin = localStorage.getItem('amb_user_pin_uid') === currentUser.uid ? (localStorage.getItem('amb_user_pin') || '') : '';
+                    const fallbackPin = (verifiedPin && /^\d{4}$/.test(verifiedPin) ? verifiedPin : '') || sameUidPin || '';
+                    if (fallbackPin && /^\d{4}$/.test(fallbackPin)) {
+                      localStorage.setItem('amb_user_pin', fallbackPin);
+                      localStorage.setItem('amb_user_pin_uid', currentUser.uid);
+                      setCurrentUser(prev => prev ? { ...prev, pin: fallbackPin } : null);
+                    }
+                    clearStoredAdminToken();
+                    setAdminOpen(false);
                     setIsLocked(false);
                     setIsLoggingOutLock(false);
-                    recordAdminLoginSession(currentUser).catch(() => {});
-                    return;
-                  }
-
-                  sessionStorage.setItem('amb_session_unlocked', 'true');
-                  const fallbackPin = verifiedPin || sessionStorage.getItem('amb_verified_pin') || localStorage.getItem('amb_user_pin') || '';
-                  if (fallbackPin) {
-                    setCurrentUser(prev => prev ? { ...prev, pin: fallbackPin } : null);
-                  }
-                  clearStoredAdminToken();
-                  setAdminOpen(false);
-                  setIsLocked(false);
-                  setIsLoggingOutLock(false);
-                }} 
-                onLogout={() => {
-                  setIsLoggingOutLock(false);
-                  handleDirectLogout();
-                }} 
-                isLogoutMode={isLoggingOutLock}
-                onCancelLogout={() => {
-                  setIsLocked(false);
-                  setIsLoggingOutLock(false);
-                }}
-                appConfig={appConfig}
-                appLanguage={appLanguage}
-                onLanguageChange={handleLanguageChange}
-                darkMode={darkMode}
-              />
+                  }} 
+                  onLogout={() => {
+                    setIsLoggingOutLock(false);
+                    handleDirectLogout();
+                  }} 
+                  isLogoutMode={isLoggingOutLock}
+                  onCancelLogout={() => {
+                    setIsLocked(false);
+                    setIsLoggingOutLock(false);
+                  }}
+                  appConfig={appConfig}
+                  appLanguage={appLanguage}
+                  onLanguageChange={handleLanguageChange}
+                  darkMode={darkMode}
+                />
+              </Suspense>
             </div>
           ) : currentUser && !isAuthorizedAdminUser(currentUser) ? (
             <div key="dashboard-mode" className="min-h-screen">
-              <Dashboard 
-                user={currentUser} 
-                onLogout={handleLogout} 
-                onOpenDrawer={handleOpenDrawer}
-                activeTab={activeTab}
-                setActiveTab={setActiveTab}
-                selectedAction={selectedAction}
-                setSelectedAction={setSelectedAction}
-                appConfig={appConfig}
-                onTriggerDemoAuth={() => setShowDemoAuthPrompt(true)}
-                appLanguage={appLanguage}
-                onLanguageChange={handleLanguageChange}
-                darkMode={darkMode}
-                onThemeToggle={handleThemeToggle}
-              />
+              <Suspense fallback={<div className="min-h-screen bg-[#06822e] flex items-center justify-center"><RefreshCw className="w-7 h-7 text-white animate-spin" /></div>}>
+                <Dashboard 
+                  user={currentUser} 
+                  onLogout={handleLogout} 
+                  onOpenDrawer={handleOpenDrawer}
+                  activeTab={activeTab}
+                  setActiveTab={setActiveTab}
+                  selectedAction={selectedAction}
+                  setSelectedAction={setSelectedAction}
+                  appConfig={appConfig}
+                  onTriggerDemoAuth={() => setShowDemoAuthPrompt(true)}
+                  appLanguage={appLanguage}
+                  onLanguageChange={handleLanguageChange}
+                  darkMode={darkMode}
+                  onThemeToggle={handleThemeToggle}
+                />
 
-              {/* Slide drawer menu overlay */}
-              <DrawerMenu 
-                isOpen={drawerOpen}
-                onClose={handleCloseDrawer}
-                user={currentUser}
-                onLogout={handleLogout}
-                onSelectTab={(tab) => { setActiveTab(tab); }}
-                onSelectAction={(actionName) => setSelectedAction(actionName)}
-                onTriggerDemoAuth={() => setShowDemoAuthPrompt(true)}
-                onLock={() => {
-                  if (currentUser?.isAppLocked) {
-                    setIsLocked(true);
-                  } else {
-                    setShowSetLockModal(true);
-                  }
-                }}
-                appLanguage={appLanguage}
-                onLanguageChange={handleLanguageChange}
-                darkMode={darkMode}
-                onThemeToggle={handleThemeToggle}
-                appConfig={appConfig}
-              />
-
-              {/* Custom Secret App Lock Setup Modal */}
-              {currentUser && (
-                <SetAppLockModal
-                  isOpen={showSetLockModal}
-                  onClose={() => {
-                    setShowSetLockModal(false);
-                    setIsMandatoryLockOnLogout(false);
-                  }}
+                {/* Slide drawer menu overlay */}
+                <DrawerMenu 
+                  isOpen={drawerOpen}
+                  onClose={handleCloseDrawer}
                   user={currentUser}
-                  isMandatoryOnLogout={isMandatoryLockOnLogout}
-                  onLockSuccess={(secretCode) => {
-                    setCurrentUser(prev => prev ? { ...prev, password: secretCode, isAppLocked: true, appLockCode: secretCode } : null);
-                    setShowSetLockModal(false);
-                    if (isMandatoryLockOnLogout) {
-                      setIsMandatoryLockOnLogout(false);
-                      handleDirectLogout(logoutTargetToRegister);
-                    } else {
+                  onLogout={handleLogout}
+                  onSelectTab={(tab) => { setActiveTab(tab); }}
+                  onSelectAction={(actionName) => setSelectedAction(actionName)}
+                  onTriggerDemoAuth={() => setShowDemoAuthPrompt(true)}
+                  onLock={() => {
+                    if (currentUser?.isAppLocked) {
                       setIsLocked(true);
+                    } else {
+                      setShowSetLockModal(true);
                     }
                   }}
                   appLanguage={appLanguage}
+                  onLanguageChange={handleLanguageChange}
+                  darkMode={darkMode}
+                  onThemeToggle={handleThemeToggle}
+                  appConfig={appConfig}
                 />
-              )}
+
+                {/* Custom Secret App Lock Setup Modal */}
+                {currentUser && showSetLockModal && (
+                  <SetAppLockModal
+                    isOpen={showSetLockModal}
+                    onClose={() => {
+                      setShowSetLockModal(false);
+                      setIsMandatoryLockOnLogout(false);
+                    }}
+                    user={currentUser}
+                    isMandatoryOnLogout={isMandatoryLockOnLogout}
+                    onLockSuccess={(secretCode) => {
+                      setCurrentUser(prev => prev ? { ...prev, password: secretCode, isAppLocked: true, appLockCode: secretCode } : null);
+                      setShowSetLockModal(false);
+                      if (isMandatoryLockOnLogout) {
+                        setIsMandatoryLockOnLogout(false);
+                        handleDirectLogout(logoutTargetToRegister);
+                      } else {
+                        setIsLocked(true);
+                      }
+                    }}
+                    appLanguage={appLanguage}
+                  />
+                )}
+              </Suspense>
             </div>
           ) : (isRestoringPaymentSession || (typeof window !== 'undefined' && (window.location.pathname.toLowerCase().includes('/payment') || window.location.search.toLowerCase().includes('status=') || window.location.search.toLowerCase().includes('val_id=')))) ? (
             (() => {
@@ -2974,42 +3001,44 @@ export default function App() {
                 }
                 return (
                   <div key="dashboard-auto-mode" className="min-h-screen">
-                    <Dashboard 
-                      user={restoredUser} 
-                      onLogout={handleLogout} 
-                      onOpenDrawer={handleOpenDrawer}
-                      activeTab={activeTab}
-                      setActiveTab={setActiveTab}
-                      selectedAction={selectedAction}
-                      setSelectedAction={setSelectedAction}
-                      appConfig={appConfig}
-                      onTriggerDemoAuth={() => setShowDemoAuthPrompt(true)}
-                      appLanguage={appLanguage}
-                      onLanguageChange={handleLanguageChange}
-                      darkMode={darkMode}
-                      onThemeToggle={handleThemeToggle}
-                    />
-                    <DrawerMenu 
-                      isOpen={drawerOpen}
-                      onClose={handleCloseDrawer}
-                      user={restoredUser}
-                      onLogout={handleLogout}
-                      onSelectTab={(tab) => { setActiveTab(tab); }}
-                      onSelectAction={(actionName) => setSelectedAction(actionName)}
-                      onTriggerDemoAuth={() => setShowDemoAuthPrompt(true)}
-                      onLock={() => {
-                        if (restoredUser?.isAppLocked) {
-                          setIsLocked(true);
-                        } else {
-                          setShowSetLockModal(true);
-                        }
-                      }}
-                      appLanguage={appLanguage}
-                      onLanguageChange={handleLanguageChange}
-                      darkMode={darkMode}
-                      onThemeToggle={handleThemeToggle}
-                      appConfig={appConfig}
-                    />
+                    <Suspense fallback={<div className="min-h-screen bg-[#06822e] flex items-center justify-center"><RefreshCw className="w-7 h-7 text-white animate-spin" /></div>}>
+                      <Dashboard 
+                        user={restoredUser} 
+                        onLogout={handleLogout} 
+                        onOpenDrawer={handleOpenDrawer}
+                        activeTab={activeTab}
+                        setActiveTab={setActiveTab}
+                        selectedAction={selectedAction}
+                        setSelectedAction={setSelectedAction}
+                        appConfig={appConfig}
+                        onTriggerDemoAuth={() => setShowDemoAuthPrompt(true)}
+                        appLanguage={appLanguage}
+                        onLanguageChange={handleLanguageChange}
+                        darkMode={darkMode}
+                        onThemeToggle={handleThemeToggle}
+                      />
+                      <DrawerMenu 
+                        isOpen={drawerOpen}
+                        onClose={handleCloseDrawer}
+                        user={restoredUser}
+                        onLogout={handleLogout}
+                        onSelectTab={(tab) => { setActiveTab(tab); }}
+                        onSelectAction={(actionName) => setSelectedAction(actionName)}
+                        onTriggerDemoAuth={() => setShowDemoAuthPrompt(true)}
+                        onLock={() => {
+                          if (restoredUser?.isAppLocked) {
+                            setIsLocked(true);
+                          } else {
+                            setShowSetLockModal(true);
+                          }
+                        }}
+                        appLanguage={appLanguage}
+                        onLanguageChange={handleLanguageChange}
+                        darkMode={darkMode}
+                        onThemeToggle={handleThemeToggle}
+                        appConfig={appConfig}
+                      />
+                    </Suspense>
                   </div>
                 );
               }
@@ -3026,17 +3055,19 @@ export default function App() {
             })()
           ) : (
             <div key="login-mode" className={`min-h-screen ${darkMode ? 'bg-[#0B1120] text-slate-100' : 'bg-white text-slate-900'}`}>
-              <LoginScreen 
-                authUid={authUid} 
-                onLoginSuccess={handleLoginSuccess} 
-                initialRegistering={preferRegister}
-                appConfig={appConfig}
-                appLanguage={appLanguage}
-                onLanguageChange={handleLanguageChange}
-                darkMode={darkMode}
-                onThemeToggle={handleThemeToggle}
-                sessionInvalidatedNotice={sessionKickedMessage}
-              />
+              <Suspense fallback={<div className="min-h-screen bg-[#06822e] flex items-center justify-center"><RefreshCw className="w-7 h-7 text-white animate-spin" /></div>}>
+                <LoginScreen 
+                  authUid={authUid} 
+                  onLoginSuccess={handleLoginSuccess} 
+                  initialRegistering={preferRegister}
+                  appConfig={appConfig}
+                  appLanguage={appLanguage}
+                  onLanguageChange={handleLanguageChange}
+                  darkMode={darkMode}
+                  onThemeToggle={handleThemeToggle}
+                  sessionInvalidatedNotice={sessionKickedMessage}
+                />
+              </Suspense>
             </div>
           )}
 
@@ -3122,36 +3153,44 @@ export default function App() {
           </AnimatePresence>
 
           {/* Mandatory Rule / Poll Popup (Blocks interaction until user submits consent/opinion) */}
-          <MandatoryNoticeModal
-            isOpen={isMandatoryNoticeActive}
-            user={currentUser}
-            appConfig={appConfig}
-            noticeConfig={appConfig?.mandatoryNotice}
-            onConsentSubmitted={handleMandatoryNoticeConsent}
-          />
+          {isMandatoryNoticeActive && (
+            <Suspense fallback={null}>
+              <MandatoryNoticeModal
+                isOpen={isMandatoryNoticeActive}
+                user={currentUser}
+                appConfig={appConfig}
+                noticeConfig={appConfig?.mandatoryNotice}
+                onConsentSubmitted={handleMandatoryNoticeConsent}
+              />
+            </Suspense>
+          )}
 
           {currentUser && !isDeviceLocked && !isLocked && !showMaintenance && !showUpdate && (
-            <NotificationPrompt appConfig={appConfig} userId={currentUser.uid} />
+            <Suspense fallback={null}>
+              <NotificationPrompt appConfig={appConfig} userId={currentUser.uid} />
+            </Suspense>
           )}
 
           {currentUser && !isDeviceLocked && showLocationModal && (
-            <LocationPermissionModal
-              userId={currentUser.uid}
-              onClose={() => {
-                sessionStorage.removeItem('amb_fresh_login_location_needed');
-                sessionStorage.setItem('bnb_location_prompt_dismissed', 'true');
-                setShowLocationModal(false);
-              }}
-              onLocationUpdated={(locData) => {
-                sessionStorage.removeItem('bnb_location_prompt_dismissed');
-                setCurrentUser(prev => prev ? {
-                  ...prev,
-                  lastLocation: locData.address,
-                  fullAddress: locData.address,
-                  lastLoginIP: locData.ip
-                } : null);
-              }}
-            />
+            <Suspense fallback={null}>
+              <LocationPermissionModal
+                userId={currentUser.uid}
+                onClose={() => {
+                  sessionStorage.removeItem('amb_fresh_login_location_needed');
+                  sessionStorage.setItem('bnb_location_prompt_dismissed', 'true');
+                  setShowLocationModal(false);
+                }}
+                onLocationUpdated={(locData) => {
+                  sessionStorage.removeItem('bnb_location_prompt_dismissed');
+                  setCurrentUser(prev => prev ? {
+                    ...prev,
+                    lastLocation: locData.address,
+                    fullAddress: locData.address,
+                    lastLoginIP: locData.ip
+                  } : null);
+                }}
+              />
+            </Suspense>
           )}
 
           {/* Clean Logout Confirmation + Optional 6-Digit Two-Step Modal */}
@@ -3246,10 +3285,12 @@ export default function App() {
           </AnimatePresence>
 
           {foregroundNotification && (
-            <NotificationBanner 
-              notification={foregroundNotification} 
-              onClose={() => setForegroundNotification(null)} 
-            />
+            <Suspense fallback={null}>
+              <NotificationBanner 
+                notification={foregroundNotification} 
+                onClose={() => setForegroundNotification(null)} 
+              />
+            </Suspense>
           )}
 
           {/* Home Screen Double-Back Exit Toast (1-Second Window) */}

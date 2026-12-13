@@ -39,7 +39,7 @@ import {
 } from '../lib/adminAccessControl';
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { db } from '../lib/firebase';
-import { SAMITY_MONTHS, SAMITY_YEARS, SamityExtraInvestEntry, getUniquePaidMonthsCount, normalizePaidMonthsArray, getEffectiveBalance } from '../types';
+import { SAMITY_MONTHS, SAMITY_YEARS, SamityExtraInvestEntry, getUniquePaidMonthsCount, normalizePaidMonthsArray, getEffectiveBalance, getCurrentSamityMonthKey } from '../types';
 import { processUserSamitySavingsAutoDeduction, processBulkSamitySavingsAutoDeduction } from '../lib/samitySavingsEngine';
 import { apiUrl, getAdminPortalUrl, isStrictNative } from '../config/api';
 import { getSamityMemberTier } from '../lib/samityCategory';
@@ -63,19 +63,15 @@ import {
   runTransaction
 } from 'firebase/firestore';
 import { User, Transaction, Notice, Offer, BapReport, BapGroup, BapAdminRequest, AppConfig, Product, UserNotification, CompanyFundAccount, AdminBroadcastLog, QardRuleItem, QardConfig, PhoneChangeRequest, SamityPolicyConfig, SamityFineTier, MemberNominee, AdminSessionRecord } from '../types';
-import { normalizeMemberId, formatBanglaAmount, normalizePhoneNumber, findUserInFirestoreByPhone, getNextSequentialMemberId, deleteUserCompletelyFromDatabase, convertBengaliToEnglishDigits, hashPinClientAsync, getUserCreationTimestampMs } from '../lib/memberUtils';
+import { normalizeMemberId, formatBanglaAmount, normalizePhoneNumber, findUserInFirestoreByPhone, getNextSequentialMemberId, reserveUniqueMemberId, deleteUserCompletelyFromDatabase, convertBengaliToEnglishDigits, hashPinClientAsync, getUserCreationTimestampMs } from '../lib/memberUtils';
 import { sortTransactionsNewestFirst, getTxTime } from '../lib/transactionUtils';
 import { saveAppConfig, DEFAULT_QARD_CONFIG } from '../lib/config';
 import { BNBLogo } from './BNBLogo';
 import { HeaderPendingModal } from './HeaderPendingModal';
-import SamityScreen from './SamityScreen';
-import { Dashboard } from './Dashboard';
-import { DrawerMenu } from './DrawerMenu';
+const Dashboard = React.lazy(() => import('./Dashboard').then((m) => ({ default: m.Dashboard })));
+const DrawerMenu = React.lazy(() => import('./DrawerMenu').then((m) => ({ default: m.DrawerMenu })));
 import UnifiedBackButton from './UnifiedBackButton';
-import SamityAdmin from './SamityAdmin';
-import SafiPremiumShop from './SafiPremiumShop';
-import TelecomAdmin from './TelecomAdmin';
-import BNBSalaryAdmin from './BNBSalaryAdmin';
+const TelecomAdmin = React.lazy(() => import('./TelecomAdmin'));
 import { HistoryRetentionSettings } from './HistoryRetentionSettings';
 import { runWalletEndToEndTests, TestResultItem } from '../lib/walletTests';
 import { 
@@ -4451,10 +4447,15 @@ function AdminPanelContent(props: AdminPanelProps) {
   const handleApproveSamityMember = async (targetUser: User) => {
     try {
       const userRef = doc(db, 'users', targetUser.uid);
-      const mId = targetUser.memberId || autoGenerateMemberId();
+      const validExisting =
+        targetUser.memberId && /^BNB\d{8}$/.test(targetUser.memberId.trim().toUpperCase()) && targetUser.memberId.trim().toUpperCase() !== 'BNB00000000'
+          ? targetUser.memberId.trim().toUpperCase()
+          : '';
+      const mId = validExisting || (await getNextSequentialMemberId(targetUser.uid));
       await updateDoc(userRef, {
         memberId: mId,
-        samityStatus: 'approved'
+        samityStatus: 'approved',
+        samityApprovedAt: new Date().toISOString()
       });
       
       // Update dedicated application doc if exists
@@ -5361,7 +5362,11 @@ function AdminPanelContent(props: AdminPanelProps) {
       '✅ সদস্য অ্যাকাউন্ট অনুমোদন',
       `আপনি কি নিশ্চিতভাবে "${targetUser.name || targetUser.phone || 'সদস্য'}"-এর অ্যাকাউন্ট ভেরিফাই ও অনুমোদন করতে চান? (সদস্যের কাছে অটোমেটিক নোটিশ যাবে)`,
       async () => {
-        const mId = String(targetUser.memberId || autoGenerateMemberId() || ('BNB-' + Math.floor(100000 + Math.random() * 900000)));
+        const validExisting =
+          targetUser.memberId && /^BNB\d{8}$/.test(targetUser.memberId.trim().toUpperCase()) && targetUser.memberId.trim().toUpperCase() !== 'BNB00000000'
+            ? targetUser.memberId.trim().toUpperCase()
+            : '';
+        const mId = validExisting || (await getNextSequentialMemberId(targetUid));
 
         setUsers(prev => prev.map((u, idx) => (u.uid === targetUid || u.id === targetUid) ? { 
           ...u, 
@@ -8335,20 +8340,31 @@ function AdminPanelContent(props: AdminPanelProps) {
             }
           });
 
-          // Assign unique sequential serial numbers strictly 1..N in creation order
+          // Assign unique sequential serial numbers strictly 1..N in creation order AND lock them in unique_member_ids
+          const reseqNowIso = new Date().toISOString();
           regularMembers.forEach((uObj, idx) => {
             const serialNum = idx + 1;
             const newMemberId = `BNB${String(serialNum).padStart(8, '0')}`;
             updatedUserMap[uObj.id] = { memberId: newMemberId, serialNumber: serialNum };
 
-            if (uObj.data.memberId !== newMemberId || (uObj.data as any).serialNumber !== serialNum) {
+            if (uObj.data.memberId !== newMemberId || (uObj.data as any).serialNumber !== serialNum || !(uObj.data as any).memberIdLocked) {
               ops.push(() =>
                 updateDoc(doc(db, 'users', uObj.id), {
                   memberId: newMemberId,
-                  serialNumber: serialNum
+                  serialNumber: serialNum,
+                  memberIdLocked: true,
+                  updatedAt: reseqNowIso
                 }).catch(err => console.error(`Error updating memberId for ${uObj.id}:`, err))
               );
             }
+            ops.push(() =>
+              setDoc(doc(db, 'unique_member_ids', newMemberId), {
+                uid: uObj.id,
+                memberId: newMemberId,
+                serialNumber: serialNum,
+                updatedAt: reseqNowIso
+              }, { merge: true }).catch(() => {})
+            );
           });
 
           // Execute updates in clean chunks of 25 to avoid overwhelming Firestore write streams
@@ -8360,7 +8376,7 @@ function AdminPanelContent(props: AdminPanelProps) {
           const counterPayload = {
             lastSerial: regularMembers.length,
             lastAssignedId: `BNB${String(regularMembers.length).padStart(8, '0')}`,
-            updatedAt: new Date().toISOString()
+            updatedAt: reseqNowIso
           };
           await Promise.all([
             setDoc(doc(db, 'app_config', 'member_counter'), counterPayload, { merge: true }).catch(() => {}),
@@ -8615,7 +8631,19 @@ function AdminPanelContent(props: AdminPanelProps) {
           setLoading(true);
           try {
             const userDocId = 'user_' + Date.now() + '_' + (normP || cleanNewDigits || Math.random().toString(36).slice(2, 6));
-            const finalMemberId = newMemberId.trim() || await getNextSequentialMemberId();
+            let finalMemberId = '';
+            const requestedId = newMemberId.trim().toUpperCase();
+            if (requestedId && requestedId !== 'BNB00000000') {
+              const lockRes = await reserveUniqueMemberId(requestedId, userDocId);
+              if (!lockRes.ok) {
+                setRegError(lockRes.error || 'এই মেম্বার আইডি ইতিমধ্যে ব্যবহৃত হয়েছে।');
+                setLoading(false);
+                return;
+              }
+              finalMemberId = lockRes.normalizedId;
+            } else {
+              finalMemberId = await getNextSequentialMemberId(userDocId);
+            }
             const parsedSerial = parseInt(finalMemberId.replace(/\D/g, ''), 10);
             const newMemberPinHash = await hashPinClientAsync(cleanNewMemberPin);
             const nowIso = new Date().toISOString();
@@ -8626,7 +8654,8 @@ function AdminPanelContent(props: AdminPanelProps) {
               phone: newMemberPhone.trim(),
               normalizedPhone: normP,
               memberId: finalMemberId,
-              ...(Number.isFinite(parsedSerial) && parsedSerial > 0 && parsedSerial < 100000 ? { serialNumber: parsedSerial } : {}),
+              memberIdLocked: true,
+              ...(Number.isFinite(parsedSerial) && parsedSerial > 0 && parsedSerial < 10000000 ? { serialNumber: parsedSerial } : {}),
               pin: cleanNewMemberPin,
               appLockCode: cleanNewMemberPin,
               pinHash: newMemberPinHash,
@@ -8647,11 +8676,6 @@ function AdminPanelContent(props: AdminPanelProps) {
             };
 
             await setDoc(doc(db, 'users', userDocId), newUser, { merge: true });
-            if (Number.isFinite(parsedSerial) && parsedSerial > 0 && parsedSerial < 100000) {
-              const cPayload = { lastSerial: parsedSerial, lastAssignedId: finalMemberId, updatedAt: nowIso };
-              setDoc(doc(db, 'app_config', 'member_counter'), cPayload, { merge: true }).catch(() => {});
-              setDoc(doc(db, 'system_settings', 'member_counter'), cPayload, { merge: true }).catch(() => {});
-            }
             
             await addDoc(collection(db, 'transactions'), {
               id: `tx-reg-${Date.now()}`,
@@ -8777,12 +8801,30 @@ function AdminPanelContent(props: AdminPanelProps) {
             const curBal = getEffectiveBalance(u);
             return { ...u, balance: curBal + approvedAmount, mainBalance: curBal + approvedAmount };
           } else if (tx.type === 'coop_savings_deposit' || tx.type === 'samity_deposit') {
+            const isAppFirstInstallment =
+              Boolean((tx as any).isSamityApplicationInstallment) ||
+              String(tx.receiptNo || '').startsWith('REC-SAMITY-APP-') ||
+              tx.paymentMethod === 'মেইন ব্যালেন্স কর্তন';
+            if (isAppFirstInstallment && ((u as any).samityFirstInstallmentCredited === true || (tx as any).creditedToSavings === true)) {
+              return u;
+            }
             const curBal = getEffectiveBalance(u);
-            const isMainWalletPay = !tx.paymentMethod || tx.paymentMethod === 'Main Balance' || tx.paymentMethod === 'BNB Wallet' || tx.paymentMethod === 'মেইন ব্যালেন্স' || tx.paymentMethod === 'Wallet' || tx.paymentMethod === 'ক্যাশ/মেইন ওয়ালেট';
+            const isMainWalletPay = !isAppFirstInstallment && (!tx.paymentMethod || tx.paymentMethod === 'Main Balance' || tx.paymentMethod === 'BNB Wallet' || tx.paymentMethod === 'মেইন ব্যালেন্স' || tx.paymentMethod === 'Wallet' || tx.paymentMethod === 'ক্যাশ/মেইন ওয়ালেট');
             const newBal = isMainWalletPay ? Math.max(0, curBal - approvedAmount) : curBal;
             const newSav = (u.savings || 0) + approvedAmount;
-            const newPaid = normalizePaidMonthsArray(u.samityPaidMonths || [], newSav, u.monthlySavingsTarget || 1000);
-            return { ...u, balance: newBal, mainBalance: newBal, savings: newSav, dpsBalance: newSav, samityPaidMonths: newPaid };
+            const txMonthKey =
+              String((tx as any).targetMonthKey || '').trim().toLowerCase() ||
+              getCurrentSamityMonthKey(tx.createdAt ? new Date(tx.createdAt) : new Date());
+            const newPaid = normalizePaidMonthsArray([...(u.samityPaidMonths || []), txMonthKey]);
+            return {
+              ...u,
+              balance: newBal,
+              mainBalance: newBal,
+              savings: newSav,
+              dpsBalance: newSav,
+              samityPaidMonths: newPaid,
+              ...(isAppFirstInstallment ? { samityFirstInstallmentCredited: true, samityApplicationInstallmentAmount: 0 } : {})
+            };
           } else if (tx.type === 'withdraw' && (tx.category === 'samity_withdraw' || (tx as any).isSavingsWithdraw || (tx.typeLabel || '').includes('সমবায়') || (tx.typeLabel || '').includes('সঞ্চয়'))) {
             const curBal = getEffectiveBalance(u);
             const curSav = Number(u.savings) || 0;
@@ -8860,26 +8902,62 @@ function AdminPanelContent(props: AdminPanelProps) {
             liveBal = liveBal + approvedAmount;
             transaction.update(userRef, { balance: liveBal, mainBalance: liveBal });
           } else if (tx.type === 'coop_savings_deposit' || tx.type === 'samity_deposit') {
-            const currentSavings = Number(freshUser.savings) || 0;
+            const isAppFirstInstallment =
+              Boolean((tx as any).isSamityApplicationInstallment) ||
+              String(tx.receiptNo || '').startsWith('REC-SAMITY-APP-') ||
+              tx.paymentMethod === 'মেইন ব্যালেন্স কর্তন';
+
+            // Atomic double-credit guard: verify live transaction doc & user flag before crediting!
+            let txAlreadyProcessed = false;
+            if (targetId) {
+              const liveTxSnap = await transaction.get(doc(db, 'transactions', targetId));
+              if (liveTxSnap.exists()) {
+                const liveTxData = liveTxSnap.data();
+                if (liveTxData?.creditedToSavings === true || liveTxData?.status === 'approved' || liveTxData?.status === 'success') {
+                  txAlreadyProcessed = true;
+                }
+              }
+            }
+
+            if (txAlreadyProcessed || (isAppFirstInstallment && freshUser.samityFirstInstallmentCredited === true)) {
+              return;
+            }
+
+            const currentSavings = Number(freshUser.savings !== undefined ? freshUser.savings : freshUser.dpsBalance) || 0;
             const newSavings = currentSavings + approvedAmount;
-            const currentDps = freshUser.dpsBalance !== undefined ? Number(freshUser.dpsBalance) : currentSavings;
-            const newDps = currentDps + approvedAmount;
-            const targetRate = Number(freshUser.monthlySavingsTarget) || 1000;
-            const existingPaid = freshUser.samityPaidMonths || [];
-            const updatedPaid = normalizePaidMonthsArray(existingPaid, newSavings, targetRate);
-            
-            const isMainWalletPay = !tx.paymentMethod || tx.paymentMethod === 'Main Balance' || tx.paymentMethod === 'BNB Wallet' || tx.paymentMethod === 'মেইন ব্যালেন্স' || tx.paymentMethod === 'Wallet' || tx.paymentMethod === 'ক্যাশ/মেইন ওয়ালেট';
+            const existingPaid = Array.isArray(freshUser.samityPaidMonths) ? freshUser.samityPaidMonths : [];
+            const txMonthKey =
+              String((tx as any).targetMonthKey || freshUser.samityApplicationMonthKey || '').trim().toLowerCase() ||
+              getCurrentSamityMonthKey(tx.createdAt ? new Date(tx.createdAt) : new Date());
+            const updatedPaid = normalizePaidMonthsArray([...existingPaid, txMonthKey]);
+
+            // For Samity application 1st-month installment, Main Balance was ALREADY deducted during form submit!
+            const isMainWalletPay = !isAppFirstInstallment && (!tx.paymentMethod || tx.paymentMethod === 'Main Balance' || tx.paymentMethod === 'BNB Wallet' || tx.paymentMethod === 'মেইন ব্যালেন্স' || tx.paymentMethod === 'Wallet' || tx.paymentMethod === 'ক্যাশ/মেইন ওয়ালেট');
             if (isMainWalletPay) {
               liveBal = Math.max(0, liveBal - approvedAmount);
             }
-            
+
+            const nowIsoTx = new Date().toISOString();
             transaction.update(userRef, {
               savings: newSavings,
-              dpsBalance: newDps,
+              dpsBalance: newSavings,
               balance: liveBal,
               mainBalance: liveBal,
-              samityPaidMonths: updatedPaid
+              samityPaidMonths: updatedPaid,
+              ...(isAppFirstInstallment
+                ? {
+                    samityFirstInstallmentCredited: true,
+                    samityApplicationInstallmentAmount: 0,
+                    samityJoinedAt: freshUser.samityJoinedAt || freshUser.samityAppliedAt || nowIsoTx
+                  }
+                : {})
             });
+            if (targetId) {
+              transaction.update(doc(db, 'transactions', targetId), {
+                creditedToSavings: true,
+                targetMonthKey: txMonthKey
+              });
+            }
           } else if (tx.type === 'coop_loan_apply' || tx.type === 'qard_loan_request') {
             const currentDue = Number(freshUser.dueLoan) || 0;
             const takenIso = new Date().toISOString();
@@ -9892,9 +9970,27 @@ function AdminPanelContent(props: AdminPanelProps) {
       const didAdminChangePin = rawEditedPin.length === 4 && rawEditedPin !== existingPinClean;
       const editedPinHash = didAdminChangePin ? await hashPinClientAsync(rawEditedPin) : undefined;
 
+      // Enforce globally unique Member ID on Admin edit: NEVER allow two members to share the same ID!
+      const requestedEditMemberId = (safeTrim(editUserMemberId) || safeTrim(editingUser.memberId)).toUpperCase();
+      const prevEditMemberId = safeTrim(editingUser.memberId).toUpperCase();
+      let finalEditMemberId = prevEditMemberId;
+      if (requestedEditMemberId && requestedEditMemberId !== prevEditMemberId) {
+        const lockCheck = await reserveUniqueMemberId(requestedEditMemberId, targetUserId, prevEditMemberId);
+        if (!lockCheck.ok) {
+          alert(`❌ ${lockCheck.error || 'এই মেম্বার আইডিটি ইতিমধ্যে অন্য সদস্যের নামে রয়েছে।'}`);
+          setIsSavingUser(false);
+          return;
+        }
+        finalEditMemberId = lockCheck.normalizedId;
+      } else if (requestedEditMemberId) {
+        finalEditMemberId = requestedEditMemberId;
+      }
+      const editParsedSerial = parseInt(finalEditMemberId.replace(/\D/g, ''), 10);
+
       const updatedFields: Record<string, any> = {
         name: safeTrim(editUserName) || editingUser.name || 'সদস্য',
-        memberId: safeTrim(editUserMemberId) || editingUser.memberId || '',
+        memberId: finalEditMemberId,
+        ...(Number.isFinite(editParsedSerial) && editParsedSerial > 0 && editParsedSerial < 10000000 ? { serialNumber: editParsedSerial } : {}),
         phone: safeTrim(editUserPhone) || editingUser.phone || '',
         email: safeTrim(editEmail).toLowerCase(),
         balance: currentMainBalance,
@@ -9964,7 +10060,8 @@ function AdminPanelContent(props: AdminPanelProps) {
         monthlySavingsTarget: editMemberCategory === 'regular'
           ? (Number(editMonthlySavingsTarget) || 0)
           : (Number(editMonthlySavingsTarget) || (editMemberCategory === 'owner' ? 5000 : editMemberCategory === 'shareholder' ? 3000 : editMemberCategory === 'investor' ? 2000 : 1000)),
-        samityPaidMonths: normalizePaidMonthsArray(editSamityPaidMonths, Number(editSavings) || 0, Number(editMonthlySavingsTarget) || 1000),
+        // Strictly preserve Admin's explicit month selections (earlier or later) without synthesizing/slicing!
+        samityPaidMonths: normalizePaidMonthsArray(editSamityPaidMonths),
         ...(() => {
           const cleanExtraList = Array.isArray(editSamityExtraInvestments) ? editSamityExtraInvestments : [];
           const qPaidSet = new Set<string>(Array.isArray(editingUser.samityQuarterlyPaidMonths) ? editingUser.samityQuarterlyPaidMonths : []);
@@ -12369,36 +12466,38 @@ function AdminPanelContent(props: AdminPanelProps) {
               ↩️ এডমিন প্যানেলে ফিরুন
             </button>
           </div>
-          <Dashboard
-            user={currentUser}
-            onLogout={() => setAdminPreviewAsUser(false)}
-            onOpenDrawer={() => setPreviewDrawerOpen(true)}
-            activeTab={previewActiveTab}
-            setActiveTab={setPreviewActiveTab}
-            selectedAction={previewSelectedAction}
-            setSelectedAction={setPreviewSelectedAction}
-            appConfig={appConfig}
-            onTriggerDemoAuth={() => {}}
-            appLanguage={appLanguage}
-            onLanguageChange={() => {}}
-            darkMode={darkMode}
-            onThemeToggle={() => {}}
-          />
-          <DrawerMenu
-            isOpen={previewDrawerOpen}
-            onClose={() => setPreviewDrawerOpen(false)}
-            user={currentUser}
-            onLogout={() => setAdminPreviewAsUser(false)}
-            onSelectTab={(tab) => { setPreviewActiveTab(tab); setPreviewDrawerOpen(false); }}
-            onSelectAction={(actionName) => { setPreviewSelectedAction(actionName); setPreviewDrawerOpen(false); }}
-            onTriggerDemoAuth={() => {}}
-            onLock={() => {}}
-            appLanguage={appLanguage}
-            onLanguageChange={() => {}}
-            darkMode={darkMode}
-            onThemeToggle={() => {}}
-            appConfig={appConfig}
-          />
+          <React.Suspense fallback={<div className="min-h-screen bg-[#06822e] flex items-center justify-center"><RefreshCw className="w-7 h-7 text-white animate-spin" /></div>}>
+            <Dashboard
+              user={currentUser}
+              onLogout={() => setAdminPreviewAsUser(false)}
+              onOpenDrawer={() => setPreviewDrawerOpen(true)}
+              activeTab={previewActiveTab}
+              setActiveTab={setPreviewActiveTab}
+              selectedAction={previewSelectedAction}
+              setSelectedAction={setPreviewSelectedAction}
+              appConfig={appConfig}
+              onTriggerDemoAuth={() => {}}
+              appLanguage={appLanguage}
+              onLanguageChange={() => {}}
+              darkMode={darkMode}
+              onThemeToggle={() => {}}
+            />
+            <DrawerMenu
+              isOpen={previewDrawerOpen}
+              onClose={() => setPreviewDrawerOpen(false)}
+              user={currentUser}
+              onLogout={() => setAdminPreviewAsUser(false)}
+              onSelectTab={(tab) => { setPreviewActiveTab(tab); setPreviewDrawerOpen(false); }}
+              onSelectAction={(actionName) => { setPreviewSelectedAction(actionName); setPreviewDrawerOpen(false); }}
+              onTriggerDemoAuth={() => {}}
+              onLock={() => {}}
+              appLanguage={appLanguage}
+              onLanguageChange={() => {}}
+              darkMode={darkMode}
+              onThemeToggle={() => {}}
+              appConfig={appConfig}
+            />
+          </React.Suspense>
         </div>
       ) : (
         <>
@@ -12647,15 +12746,17 @@ function AdminPanelContent(props: AdminPanelProps) {
 
             {/* BNB TELECOM ADMIN SECTION */}
             {adminTab === 'telecom' && (
-              <TelecomAdmin
-                appConfig={appConfig}
-                user={currentUser}
-                onClose={() => setViewingGrid(true)}
-                users={users}
-                transactions={transactions}
-                handleApproveTransaction={handleApproveTransaction}
-                handleRejectTransaction={handleRejectTransaction}
-              />
+              <React.Suspense fallback={<div className="p-8 flex justify-center"><RefreshCw className="w-6 h-6 text-emerald-600 animate-spin" /></div>}>
+                <TelecomAdmin
+                  appConfig={appConfig}
+                  user={currentUser}
+                  onClose={() => setViewingGrid(true)}
+                  users={users}
+                  transactions={transactions}
+                  handleApproveTransaction={handleApproveTransaction}
+                  handleRejectTransaction={handleRejectTransaction}
+                />
+              </React.Suspense>
             )}
 
             {/* 2. APPROVALS SECTION */}

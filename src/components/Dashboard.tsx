@@ -4573,64 +4573,81 @@ export const Dashboard = React.memo(function Dashboard({
 
                             {/* Months Grid */}
                             <div className="grid grid-cols-4 gap-1.5 pt-1">
-                              {SAMITY_MONTHS.map((m) => {
-                                const paidList: string[] = getEffectivePaidMonthsList(searchedMember);
-                                const yearKey = `${sendMoneySelectedYear}-${m.id}`;
-                                const yearKeyAlt = `${sendMoneySelectedYear}_${m.id}`;
-                                const isPaid = paidList.includes(yearKey) || paidList.includes(yearKeyAlt) || (sendMoneySelectedYear === 2026 && (paidList.includes(m.id) || paidList.includes(`2026-${m.id}`)));
+                              {(() => {
+                                const nowCal = new Date();
+                                const calYear = nowCal.getFullYear();
+                                const calMonthIdx = nowCal.getMonth();
+                                const isSenderAdmin = liveUser?.role === 'admin';
 
-                                const uniqueMonthKey = `${sendMoneySelectedYear}-${m.id}`;
-                                const isSelected = sendMoneySelectedMonths.includes(uniqueMonthKey) || (sendMoneySelectedYear === 2026 && sendMoneySelectedMonths.includes(m.id));
+                                return SAMITY_MONTHS.map((m, idx) => {
+                                  const paidList: string[] = getEffectivePaidMonthsList(searchedMember);
+                                  const yearKey = `${sendMoneySelectedYear}-${m.id}`;
+                                  const yearKeyAlt = `${sendMoneySelectedYear}_${m.id}`;
+                                  const isPaid = paidList.includes(yearKey) || paidList.includes(yearKeyAlt) || (sendMoneySelectedYear === 2026 && (paidList.includes(m.id) || paidList.includes(`2026-${m.id}`)));
 
-                                return (
-                                  <button
-                                    key={m.id}
-                                    type="button"
-                                    disabled={isPaid}
-                                    onClick={() => {
-                                      let updated: string[];
-                                      if (isSelected) {
-                                        updated = sendMoneySelectedMonths.filter(id => id !== uniqueMonthKey && id !== m.id);
-                                      } else {
-                                        updated = [...sendMoneySelectedMonths, uniqueMonthKey];
-                                      }
-                                      setSendMoneySelectedMonths(updated);
+                                  const isCurrentMonth = sendMoneySelectedYear === calYear && idx === calMonthIdx;
+                                  const isLockedForMember = !isSenderAdmin && !isCurrentMonth;
 
-                                      const targetMonthly = searchedMember.monthlySavingsTarget || 1000;
-                                      const isOwner = searchedMember.memberCategory === 'owner';
-                                      const isShareholder = searchedMember.memberCategory === 'shareholder';
-                                      const qRate = isOwner ? 10000 : isShareholder ? 5000 : 0;
-                                      const grandTotal = (updated.length * targetMonthly) + (sendMoneySelectedQuarterly.length * qRate);
-                                      setTransferAmountInput(grandTotal > 0 ? String(grandTotal) : '');
-                                    }}
-                                    className={`p-1.5 rounded-xl border text-center transition flex flex-col items-center justify-between min-h-[52px] ${
-                                      isPaid
-                                        ? 'bg-emerald-500/10 border-emerald-300 text-emerald-950 font-black shadow-3xs cursor-not-allowed opacity-90'
-                                        : isSelected
-                                        ? 'bg-emerald-700 text-white border-emerald-800 ring-2 ring-emerald-500 shadow-sm font-black scale-102 cursor-pointer'
-                                        : 'bg-rose-50/90 border-rose-200 text-rose-950 hover:border-rose-400 font-bold hover:shadow-2xs cursor-pointer'
-                                    }`}
-                                  >
-                                    <span className={`text-[10px] font-extrabold truncate ${isSelected ? 'text-white' : ''}`}>
-                                      {m.name}
-                                    </span>
+                                  const uniqueMonthKey = `${sendMoneySelectedYear}-${m.id}`;
+                                  const isSelected = sendMoneySelectedMonths.includes(uniqueMonthKey) || (sendMoneySelectedYear === 2026 && sendMoneySelectedMonths.includes(m.id));
 
-                                    {isPaid ? (
-                                      <span className="inline-flex items-center gap-0.5 text-[8.5px] bg-emerald-600 text-white px-1.5 py-0.2 rounded font-mono font-bold mt-1 shadow-3xs">
-                                        <CheckCircle2 className="w-2.5 h-2.5" /> পরিশোধিত
+                                  return (
+                                    <button
+                                      key={m.id}
+                                      type="button"
+                                      disabled={isPaid || isLockedForMember}
+                                      onClick={() => {
+                                        if (isLockedForMember) return;
+                                        let updated: string[];
+                                        if (isSelected) {
+                                          updated = sendMoneySelectedMonths.filter(id => id !== uniqueMonthKey && id !== m.id);
+                                        } else {
+                                          updated = isSenderAdmin ? [...sendMoneySelectedMonths, uniqueMonthKey] : [uniqueMonthKey];
+                                        }
+                                        setSendMoneySelectedMonths(updated);
+
+                                        const targetMonthly = searchedMember.monthlySavingsTarget || 1000;
+                                        const isOwner = searchedMember.memberCategory === 'owner';
+                                        const isShareholder = searchedMember.memberCategory === 'shareholder';
+                                        const qRate = isOwner ? 10000 : isShareholder ? 5000 : 0;
+                                        const grandTotal = (updated.length * targetMonthly) + (sendMoneySelectedQuarterly.length * qRate);
+                                        setTransferAmountInput(grandTotal > 0 ? String(grandTotal) : '');
+                                      }}
+                                      className={`p-1.5 rounded-xl border text-center transition flex flex-col items-center justify-between min-h-[52px] ${
+                                        isPaid
+                                          ? 'bg-emerald-500/10 border-emerald-300 text-emerald-950 font-black shadow-3xs cursor-not-allowed opacity-90'
+                                          : isLockedForMember
+                                          ? 'bg-slate-50 border-slate-200 text-slate-400 font-semibold cursor-not-allowed opacity-65'
+                                          : isSelected
+                                          ? 'bg-emerald-700 text-white border-emerald-800 ring-2 ring-emerald-500 shadow-sm font-black scale-102 cursor-pointer'
+                                          : 'bg-rose-50/90 border-rose-200 text-rose-950 hover:border-rose-400 font-bold hover:shadow-2xs cursor-pointer'
+                                      }`}
+                                    >
+                                      <span className={`text-[10px] font-extrabold truncate ${isSelected ? 'text-white' : ''}`}>
+                                        {m.name}
                                       </span>
-                                    ) : isSelected ? (
-                                      <span className="inline-flex items-center gap-0.5 text-[8.5px] bg-white text-emerald-900 px-1.5 py-0.2 rounded font-mono font-black mt-1 shadow-3xs">
-                                        ✓ নির্বাচিত
-                                      </span>
-                                    ) : (
-                                      <span className="inline-flex items-center gap-0.5 text-[8.5px] bg-rose-600 text-white px-1.5 py-0.2 rounded font-mono font-bold mt-1 shadow-3xs">
-                                        <PlusCircle className="w-2.5 h-2.5" /> বকেয়া (জমা)
-                                      </span>
-                                    )}
-                                  </button>
-                                );
-                              })}
+
+                                      {isPaid ? (
+                                        <span className="inline-flex items-center gap-0.5 text-[8.5px] bg-emerald-600 text-white px-1.5 py-0.2 rounded font-mono font-bold mt-1 shadow-3xs">
+                                          <CheckCircle2 className="w-2.5 h-2.5" /> পরিশোধিত
+                                        </span>
+                                      ) : isLockedForMember ? (
+                                        <span className="inline-flex items-center gap-0.5 text-[8px] bg-slate-200 text-slate-500 px-1.5 py-0.2 rounded font-bold mt-1">
+                                          লকড
+                                        </span>
+                                      ) : isSelected ? (
+                                        <span className="inline-flex items-center gap-0.5 text-[8.5px] bg-white text-emerald-900 px-1.5 py-0.2 rounded font-mono font-black mt-1 shadow-3xs">
+                                          ✓ নির্বাচিত
+                                        </span>
+                                      ) : (
+                                        <span className="inline-flex items-center gap-0.5 text-[8.5px] bg-rose-600 text-white px-1.5 py-0.2 rounded font-mono font-bold mt-1 shadow-3xs">
+                                          <PlusCircle className="w-2.5 h-2.5" /> চলতি মাস
+                                        </span>
+                                      )}
+                                    </button>
+                                  );
+                                });
+                              })()}
                             </div>
 
                             {/* Selected Months Summary */}

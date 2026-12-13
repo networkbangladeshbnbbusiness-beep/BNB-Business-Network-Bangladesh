@@ -203,6 +203,12 @@ export interface User {
   samitySwitchStatus?: 'ON' | 'OFF';
   samityApplicationInstallmentAmount?: number; // Held 1st month installment amount for pending Samity applications
   samityFirstInstallmentCredited?: boolean; // Whether 1st month pre-deducted installment was already credited to savings
+  samityApplicationMonthKey?: string; // Exact YYYY-mon month key when Samity application installment was paid
+  samityApplicationTxId?: string; // Linked pending transaction doc ID for 1st-month application installment
+  samityJoinedAt?: string; // ISO timestamp when member joined Samity (prevents charging earlier months)
+  samityApprovedAt?: string; // ISO timestamp when Samity membership was approved
+  memberIdLocked?: boolean; // Permanent immutability lock on sequential memberId
+  serialNumber?: number; // Monotonic sequential integer member serial
   samityRole?: string; // Selected or assigned Samity role/category
   samityRejectionReason?: string; // Rejection reason when Samity application is rejected
   fineEnabled?: boolean; // Whether fine calculation is enabled for this member (admin toggleable, default true)
@@ -512,7 +518,10 @@ export interface Offer {
   regularPrice?: number;
   commission?: number; // Commission amount in ৳
   isHot: boolean;
+  isActive?: boolean;
+  note?: string;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export interface BapReport {
@@ -796,6 +805,10 @@ export interface AppConfig {
   telecomHelplinePhone?: string;
   telecomHelplineFacebook?: string;
   telecomHelplineNotice?: string;
+  telecomEnabled?: boolean;
+  telecomRules?: string;
+  telecomMinRecharge?: number;
+  telecomMaxRecharge?: number;
   samityTerms: string;
   autoFineEnabled?: boolean; // Global automatic fine system ON/OFF switch
   lateFineEnabled?: boolean; // Global fine system switch alias
@@ -1174,30 +1187,24 @@ export const SAMITY_MONTHS = [
 
 export const SAMITY_YEARS = Array.from({ length: 2050 - 2026 + 1 }, (_, i) => 2026 + i);
 
+export const getCurrentSamityMonthKey = (date: Date = new Date()): string => {
+  const year = date.getFullYear();
+  const monthObj = SAMITY_MONTHS[date.getMonth()];
+  return `${year}-${monthObj ? monthObj.id : 'jan'}`;
+};
+
 export const getEffectivePaidMonthsList = (
   paidMonths: any = [],
-  savingsAmount?: number,
-  targetMonthlyRate?: number
+  _savingsAmount?: number,
+  _targetMonthlyRate?: number
 ): string[] => {
   let paidMonthsList: string[] = [];
-  let userSavings: number | undefined = savingsAmount;
-  let userRate: number | undefined = targetMonthlyRate;
 
   // Case 1: A User or member object was passed as the first parameter
   if (paidMonths && typeof paidMonths === 'object' && !Array.isArray(paidMonths)) {
     const u = paidMonths;
     if (Array.isArray(u.samityPaidMonths)) {
       paidMonthsList = u.samityPaidMonths;
-    }
-    if (userSavings === undefined) {
-      userSavings = typeof u.savings === 'number' && !isNaN(u.savings)
-        ? u.savings
-        : (typeof u.dpsBalance === 'number' && !isNaN(u.dpsBalance)
-            ? u.dpsBalance
-            : Number(u.savings) || Number(u.dpsBalance) || 0);
-    }
-    if (userRate === undefined) {
-      userRate = Number(u.monthlySavingsTarget) || 1000;
     }
   } else if (Array.isArray(paidMonths)) {
     paidMonthsList = paidMonths;
@@ -1207,55 +1214,46 @@ export const getEffectivePaidMonthsList = (
 
   const uniqueSet = new Set<string>();
 
-  // Add all explicit paid month keys from paidMonths array
+  // Strictly preserve ONLY explicit paid month keys recorded on the member —
+  // NEVER auto-fabricate earlier months (e.g. 2026-jan) from total savings and NEVER truncate saved months!
   if (Array.isArray(paidMonthsList)) {
     paidMonthsList.forEach(key => {
       if (!key || typeof key !== 'string') return;
-      const normalizedKey = key.trim().toLowerCase().replace('_', '-');
-      if (normalizedKey.includes('-')) {
-        uniqueSet.add(normalizedKey);
+      const raw = key.trim().toLowerCase().replace('_', '-');
+      if (!raw) return;
+
+      if (raw.includes('-')) {
+        const [yrPart, mPart] = raw.split('-');
+        const yrNum = parseInt(yrPart, 10);
+        if (!isNaN(yrNum) && yrNum >= 2020 && yrNum <= 2100 && mPart) {
+          const foundById = SAMITY_MONTHS.find(m => m.id === mPart || m.short.toLowerCase() === mPart);
+          if (foundById) {
+            uniqueSet.add(`${yrNum}-${foundById.id}`);
+            return;
+          }
+          const mNum = parseInt(mPart, 10);
+          if (!isNaN(mNum) && mNum >= 1 && mNum <= 12) {
+            uniqueSet.add(`${yrNum}-${SAMITY_MONTHS[mNum - 1].id}`);
+            return;
+          }
+        }
+        uniqueSet.add(raw);
       } else {
-        uniqueSet.add(`2026-${normalizedKey}`);
+        const foundById = SAMITY_MONTHS.find(m => m.id === raw || m.short.toLowerCase() === raw);
+        if (foundById) {
+          uniqueSet.add(`2026-${foundById.id}`);
+        } else {
+          const mNum = parseInt(raw, 10);
+          if (!isNaN(mNum) && mNum >= 1 && mNum <= 12) {
+            uniqueSet.add(`2026-${SAMITY_MONTHS[mNum - 1].id}`);
+          }
+        }
       }
     });
   }
 
-  // Reconcile with actual deposited savings and monthly installment target rate
-  // This guarantees that whatever amount of money is in the member's savings,
-  // the exact proportional count of installment months are permanent and paid!
-  const rate = Math.max(1, typeof userRate === 'number' && !isNaN(userRate) && userRate > 0 ? userRate : (Number(userRate) || 1000));
-  const validSavings = Math.max(0, typeof userSavings === 'number' && !isNaN(userSavings) ? userSavings : (Number(userSavings) || 0));
-
-  if (userSavings !== undefined || (typeof targetMonthlyRate === 'number' && targetMonthlyRate > 0)) {
-    const expectedMonthsCount = Math.floor(validSavings / rate);
-
-    // If array has fewer months than paid savings, synthesize chronological months from 2026 onwards
-    if (uniqueSet.size < expectedMonthsCount) {
-      for (const yr of SAMITY_YEARS) {
-        for (const m of SAMITY_MONTHS) {
-          if (uniqueSet.size >= expectedMonthsCount) break;
-          const k = `${yr}-${m.id}`;
-          uniqueSet.add(k);
-        }
-        if (uniqueSet.size >= expectedMonthsCount) break;
-      }
-    } else if (uniqueSet.size > expectedMonthsCount && expectedMonthsCount > 0) {
-      // Sort chronologically and retain only verified count matching actual money deposited
-      const sorted = Array.from(uniqueSet).sort((a, b) => {
-        const [yrA, mIdA] = a.split('-');
-        const [yrB, mIdB] = b.split('-');
-        const yDiff = (Number(yrA) || 2026) - (Number(yrB) || 2026);
-        if (yDiff !== 0) return yDiff;
-        const idxA = SAMITY_MONTHS.findIndex(m => m.id === mIdA);
-        const idxB = SAMITY_MONTHS.findIndex(m => m.id === mIdB);
-        return idxA - idxB;
-      });
-      return sorted.slice(0, expectedMonthsCount);
-    }
-  }
-
   // Always return sorted chronologically for consistent UI rendering
-  const sorted = Array.from(uniqueSet).sort((a, b) => {
+  return Array.from(uniqueSet).sort((a, b) => {
     const [yrA, mIdA] = a.split('-');
     const [yrB, mIdB] = b.split('-');
     const yDiff = (Number(yrA) || 2026) - (Number(yrB) || 2026);
@@ -1264,8 +1262,6 @@ export const getEffectivePaidMonthsList = (
     const idxB = SAMITY_MONTHS.findIndex(m => m.id === mIdB);
     return idxA - idxB;
   });
-
-  return sorted;
 };
 
 export const getUniquePaidMonthsCount = (

@@ -788,71 +788,218 @@ export function getUserCreationTimestampMs(u: any, fallbackDocId?: string): numb
 }
 
 /**
- * Generates the next strictly sequential Member ID (e.g., BNB00000014)
- * using an atomic Firestore transaction on the master serial counter,
- * always cross-checked against the highest existing valid member serial to prevent duplicates.
+ * Checks whether a string is a valid permanent sequential Member ID (e.g. BNB00000001).
  */
-export async function getNextSequentialMemberId(): Promise<string> {
+export function isValidSequentialMemberId(id: string | undefined | null): boolean {
+  if (!id || typeof id !== 'string') return false;
+  const trimmed = id.trim().toUpperCase();
+  if (trimmed === 'MAIN_ADMIN') return true;
+  if (!/^BNB\d{8}$/.test(trimmed)) return false;
+  if (trimmed === 'BNB00000000') return false;
+  return true;
+}
+
+/**
+ * Atomically checks and reserves a specific Member ID in `unique_member_ids/{memberId}`
+ * so two accounts can NEVER hold the same serial number.
+ */
+export async function reserveUniqueMemberId(
+  candidateMemberId: string,
+  ownerUid: string,
+  previousMemberId?: string
+): Promise<{ ok: boolean; error?: string; normalizedId: string }> {
+  const cleanId = String(candidateMemberId || '').trim().toUpperCase();
+  if (!cleanId || cleanId === 'BNB00000000') {
+    return { ok: false, error: 'সঠিক মেম্বার আইডি প্রদান করুন।', normalizedId: cleanId };
+  }
+  if (cleanId === 'MAIN_ADMIN') {
+    return { ok: true, normalizedId: 'MAIN_ADMIN' };
+  }
+
+  // First cross-check live users collection so legacy pre-lock accounts cannot be duplicated
+  try {
+    const qUsers = query(collection(db, 'users'), where('memberId', '==', cleanId));
+    const snap = await getDocs(qUsers);
+    for (const d of snap.docs) {
+      const uData = d.data();
+      if (d.id !== ownerUid && !uData?.isArchivedDuplicate && uData?.status !== 'archived_duplicate') {
+        return {
+          ok: false,
+          error: `এই মেম্বার আইডি (${cleanId}) ইতিমধ্যে অন্য একজন সদস্যের (${uData?.name || uData?.phone || d.id}) নামে নিবন্ধিত রয়েছে। এক সিরিয়াল দুজনকে দেওয়া যাবে না।`,
+          normalizedId: cleanId
+        };
+      }
+    }
+  } catch (e) {}
+
+  const lockRef = doc(db, 'unique_member_ids', cleanId);
+  const counterRef = doc(db, 'app_config', 'member_counter');
+  const sysCounterRef = doc(db, 'system_settings', 'member_counter');
+  const parsedSerial = parseInt(cleanId.replace(/\D/g, ''), 10);
+  const validSerial = Number.isFinite(parsedSerial) && parsedSerial > 0 && parsedSerial < 10000000 ? parsedSerial : 0;
+  const nowIso = new Date().toISOString();
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const [lockSnap, cSnap, sSnap] = await Promise.all([
+        tx.get(lockRef),
+        tx.get(counterRef),
+        tx.get(sysCounterRef)
+      ]);
+
+      if (lockSnap.exists()) {
+        const holderUid = String(lockSnap.data()?.uid || '');
+        if (holderUid && holderUid !== ownerUid) {
+          throw new Error(`DUPLICATE_MEMBER_ID:${cleanId}`);
+        }
+      }
+
+      tx.set(lockRef, {
+        uid: ownerUid,
+        memberId: cleanId,
+        serialNumber: validSerial || null,
+        updatedAt: nowIso
+      }, { merge: true });
+
+      // Never move the master counter backward; only advance high-water mark if higher
+      if (validSerial > 0) {
+        const curA = cSnap.exists() ? (Number(cSnap.data()?.lastSerial) || 0) : 0;
+        const curB = sSnap.exists() ? (Number(sSnap.data()?.lastSerial) || 0) : 0;
+        const highWater = Math.max(curA < 10000000 ? curA : 0, curB < 10000000 ? curB : 0, validSerial);
+        const counterPayload = {
+          lastSerial: highWater,
+          lastAssignedId: `BNB${String(highWater).padStart(8, '0')}`,
+          updatedAt: nowIso
+        };
+        tx.set(counterRef, counterPayload, { merge: true });
+        tx.set(sysCounterRef, counterPayload, { merge: true });
+      }
+    });
+
+    // Release old lock if Admin explicitly reassigned this user to a different ID
+    const cleanPrev = String(previousMemberId || '').trim().toUpperCase();
+    if (cleanPrev && cleanPrev !== cleanId && cleanPrev !== 'MAIN_ADMIN') {
+      try {
+        const prevLockRef = doc(db, 'unique_member_ids', cleanPrev);
+        const prevSnap = await getDoc(prevLockRef);
+        if (prevSnap.exists() && String(prevSnap.data()?.uid || '') === ownerUid) {
+          await deleteDoc(prevLockRef).catch(() => {});
+        }
+      } catch (e) {}
+    }
+
+    return { ok: true, normalizedId: cleanId };
+  } catch (err: any) {
+    if (String(err?.message || '').startsWith('DUPLICATE_MEMBER_ID:')) {
+      return {
+        ok: false,
+        error: `এই মেম্বার আইডি (${cleanId}) ইতিমধ্যে অন্য সদস্যের নামে সংরক্ষিত রয়েছে। এক সিরিয়াল দুজনকে দেওয়া যাবে না।`,
+        normalizedId: cleanId
+      };
+    }
+    return { ok: false, error: err?.message || 'মেম্বার আইডি যাচাই করতে সমস্যা হয়েছে।', normalizedId: cleanId };
+  }
+}
+
+/**
+ * Generates the next strictly sequential, globally unique Member ID (e.g., BNB00000014)
+ * using an atomic Firestore transaction across BOTH master counters and the `unique_member_ids`
+ * lock registry. Deleted or older serial numbers are NEVER reused out of order, and concurrent
+ * signups can NEVER receive the same serial number.
+ */
+export async function getNextSequentialMemberId(ownerUid?: string): Promise<string> {
   const counterRef = doc(db, 'app_config', 'member_counter');
   const sysCounterRef = doc(db, 'system_settings', 'member_counter');
 
-  // Always check existing highest valid serial so stale/reset counters can never issue duplicate IDs
+  // Pre-scan live users + unique_member_ids to compute true high-water mark so stale/empty counters never reset to 1
   let maxFromUsers = 0;
   let regularUsersCount = 0;
+  const usedSerials = new Set<number>();
   try {
-    const usersSnap = await getDocs(collection(db, 'users'));
+    const [usersSnap, locksSnap] = await Promise.all([
+      getDocs(collection(db, 'users')),
+      getDocs(collection(db, 'unique_member_ids')).catch(() => null)
+    ]);
+
     usersSnap.forEach((uDoc) => {
       if (uDoc.id === 'admin_master') return;
       const uData = uDoc.data();
-      if (uData?.memberId === 'MAIN_ADMIN' || uData?.isArchivedDuplicate) return;
+      if (uData?.memberId === 'MAIN_ADMIN' || uData?.isArchivedDuplicate || uData?.status === 'archived_duplicate') return;
       regularUsersCount += 1;
       if (uData.memberId && typeof uData.memberId === 'string') {
         const rawId = uData.memberId.trim().toUpperCase();
         if (rawId.startsWith('BNB') && !rawId.includes('TEST') && !rawId.includes('DEMO')) {
           const digits = rawId.replace(/\D/g, '');
           const num = parseInt(digits, 10);
-          // Ignore invalid astronomical numbers (e.g. phone hashes or corrupted numbers >= 100000)
-          if (!isNaN(num) && num > maxFromUsers && num < 100000) {
-            maxFromUsers = num;
+          if (!isNaN(num) && num > 0 && num < 10000000) {
+            usedSerials.add(num);
+            if (num > maxFromUsers) maxFromUsers = num;
           }
         }
       }
+      const sn = Number(uData?.serialNumber);
+      if (Number.isFinite(sn) && sn > 0 && sn < 10000000) {
+        usedSerials.add(sn);
+        if (sn > maxFromUsers) maxFromUsers = sn;
+      }
     });
+
+    if (locksSnap) {
+      locksSnap.forEach((lDoc) => {
+        const num = parseInt(lDoc.id.replace(/\D/g, ''), 10);
+        if (!isNaN(num) && num > 0 && num < 10000000) {
+          usedSerials.add(num);
+          if (num > maxFromUsers) maxFromUsers = num;
+        }
+      });
+    }
   } catch (e) {}
 
-  try {
-    const nextSerial = await runTransaction(db, async (transaction) => {
-      const counterSnap = await transaction.get(counterRef);
-      const currentSerial = counterSnap.exists() ? (Number(counterSnap.data().lastSerial) || 0) : 0;
-      const safeCurrent = currentSerial < 100000 ? currentSerial : 0;
+  const nowIso = new Date().toISOString();
 
-      const baseSerial = Math.max(safeCurrent, maxFromUsers, regularUsersCount);
-      const newSerial = baseSerial + 1;
-      const payload = {
-        lastSerial: newSerial,
-        lastAssignedId: `BNB${String(newSerial).padStart(8, '0')}`,
-        updatedAt: new Date().toISOString()
-      };
+  const nextSerial = await runTransaction(db, async (transaction) => {
+    const [counterSnap, sysCounterSnap] = await Promise.all([
+      transaction.get(counterRef),
+      transaction.get(sysCounterRef)
+    ]);
+    const currentSerialA = counterSnap.exists() ? (Number(counterSnap.data()?.lastSerial) || 0) : 0;
+    const currentSerialB = sysCounterSnap.exists() ? (Number(sysCounterSnap.data()?.lastSerial) || 0) : 0;
+    const safeA = currentSerialA > 0 && currentSerialA < 10000000 ? currentSerialA : 0;
+    const safeB = currentSerialB > 0 && currentSerialB < 10000000 ? currentSerialB : 0;
 
-      transaction.set(counterRef, payload, { merge: true });
-      transaction.set(sysCounterRef, payload, { merge: true });
+    let candidate = Math.max(safeA, safeB, maxFromUsers, regularUsersCount) + 1;
+    // Guarantee candidate does not collide with any existing lock doc inside this atomic transaction
+    for (let attempt = 0; attempt < 25; attempt++) {
+      while (usedSerials.has(candidate)) {
+        candidate += 1;
+      }
+      const candidateId = `BNB${String(candidate).padStart(8, '0')}`;
+      const lockRef = doc(db, 'unique_member_ids', candidateId);
+      const lockSnap = await transaction.get(lockRef);
+      if (!lockSnap.exists()) {
+        const payload = {
+          lastSerial: candidate,
+          lastAssignedId: candidateId,
+          updatedAt: nowIso
+        };
+        transaction.set(lockRef, {
+          uid: ownerUid || `reserved_${Date.now()}`,
+          memberId: candidateId,
+          serialNumber: candidate,
+          createdAt: nowIso,
+          updatedAt: nowIso
+        });
+        transaction.set(counterRef, payload, { merge: true });
+        transaction.set(sysCounterRef, payload, { merge: true });
+        return candidate;
+      }
+      candidate += 1;
+    }
 
-      return newSerial;
-    });
+    throw new Error('মেম্বার সিরিয়াল বরাদ্দ করতে সমস্যা হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।');
+  });
 
-    return `BNB${String(nextSerial).padStart(8, '0')}`;
-  } catch (err) {
-    console.warn("Transaction failed for member counter, using scanned max serial fallback:", err);
-    const nextSerial = Math.max(maxFromUsers, regularUsersCount) + 1;
-    const payload = {
-      lastSerial: nextSerial,
-      lastAssignedId: `BNB${String(nextSerial).padStart(8, '0')}`,
-      updatedAt: new Date().toISOString()
-    };
-    setDoc(counterRef, payload, { merge: true }).catch(() => {});
-    setDoc(sysCounterRef, payload, { merge: true }).catch(() => {});
-    return `BNB${String(nextSerial).padStart(8, '0')}`;
-  }
+  return `BNB${String(nextSerial).padStart(8, '0')}`;
 }
 
 /**
@@ -1717,23 +1864,24 @@ export async function verifyPinUniversal(
           }
         } catch (e) {}
 
-        // Non-blocking background sync to Firestore so plain/hash stay 100% consistent and stale legacy fields are cleared
+        // Non-blocking background sync: NEVER overwrite an already-valid PIN or pinHash!
+        // Only reset failure counters, and migrate legacy plaintext PIN to pinHash once if pinHash was missing.
         if (targetUid) {
           (async () => {
             try {
-              const updates: Record<string, any> = {
-                pinFailedAttempts: 0,
-                pinLockedUntil: 0,
-                pin: cleanPin,
-                appLockCode: cleanPin,
-                walletPin: '',
-                securityPin: '',
-                pinSet: true
-              };
-              if (!storedHash.startsWith('scrypt$')) {
-                updates.pinHash = finalHashToCache;
+              const needsReset = (Number(userData.pinFailedAttempts) || 0) > 0 || (Number(userData.pinLockedUntil) || 0) > 0;
+              const needsHashMigration = !storedHash.startsWith('scrypt$');
+              if (needsReset || needsHashMigration) {
+                const updates: Record<string, any> = {
+                  pinFailedAttempts: 0,
+                  pinLockedUntil: 0
+                };
+                if (needsHashMigration) {
+                  updates.pinHash = finalHashToCache;
+                  updates.pinSet = true;
+                }
+                await updateDoc(doc(db, 'users', targetUid), updates);
               }
-              await updateDoc(doc(db, 'users', targetUid), updates);
             } catch (e) {}
           })();
         }

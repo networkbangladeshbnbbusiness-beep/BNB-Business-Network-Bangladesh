@@ -1989,16 +1989,14 @@ async function startServer() {
         }
       }
 
-      // PIN verified -> Reset failure counter, normalize pinHash if legacy, create new Single Active Session & invalidate old phone
+      // PIN verified -> Reset failure counter ONLY; NEVER overwrite an existing pinHash/pin automatically!
       const pinResetUpdates: Record<string, any> = {
         pinFailedAttempts: 0,
         pinLockedUntil: 0,
-        pin: cleanPin,
-        appLockCode: cleanPin,
         pinSet: true
       };
-      if (!userData.pinHash || matchedViaLegacyPlain) {
-        pinResetUpdates.pinHash = userData.pinHash || hashSecret(cleanPin);
+      if (!userData.pinHash && matchedViaLegacyPlain) {
+        pinResetUpdates.pinHash = hashSecret(cleanPin);
       }
       await updateDoc(userRef, pinResetUpdates).catch(() => {});
 
@@ -2251,26 +2249,45 @@ async function startServer() {
       const pinHashVal = hashSecret(cleanPin);
       const passwordHashVal = hashSecret(cleanPassword);
 
-      // Pre-scan users collection for highest valid sequential serial so new member IDs never jump or duplicate
+      // Pre-scan users + unique_member_ids for highest valid sequential serial so new member IDs NEVER duplicate or go backward
       let maxExistingSerial = 0;
       let regularUsersCount = 0;
+      const usedSerials = new Set<number>();
       try {
-        const existingUsersSnap = await getDocs(collection(db, 'users'));
+        const [existingUsersSnap, existingLocksSnap] = await Promise.all([
+          getDocs(collection(db, 'users')),
+          getDocs(collection(db, 'unique_member_ids')).catch(() => null)
+        ]);
         existingUsersSnap.forEach((uDoc) => {
           if (uDoc.id === 'admin_master') return;
           const uData = uDoc.data();
-          if (uData?.memberId === 'MAIN_ADMIN' || uData?.isArchivedDuplicate) return;
+          if (uData?.memberId === 'MAIN_ADMIN' || uData?.isArchivedDuplicate || uData?.status === 'archived_duplicate') return;
           regularUsersCount += 1;
           if (uData?.memberId && typeof uData.memberId === 'string') {
             const rawId = uData.memberId.trim().toUpperCase();
             if (rawId.startsWith('BNB') && !rawId.includes('TEST') && !rawId.includes('DEMO')) {
               const num = parseInt(rawId.replace(/\D/g, ''), 10);
-              if (!isNaN(num) && num > maxExistingSerial && num < 100000) {
-                maxExistingSerial = num;
+              if (!isNaN(num) && num > 0 && num < 10000000) {
+                usedSerials.add(num);
+                if (num > maxExistingSerial) maxExistingSerial = num;
               }
             }
           }
+          const sn = Number(uData?.serialNumber);
+          if (Number.isFinite(sn) && sn > 0 && sn < 10000000) {
+            usedSerials.add(sn);
+            if (sn > maxExistingSerial) maxExistingSerial = sn;
+          }
         });
+        if (existingLocksSnap) {
+          existingLocksSnap.forEach((lDoc) => {
+            const num = parseInt(lDoc.id.replace(/\D/g, ''), 10);
+            if (!isNaN(num) && num > 0 && num < 10000000) {
+              usedSerials.add(num);
+              if (num > maxExistingSerial) maxExistingSerial = num;
+            }
+          });
+        }
       } catch (e) {}
 
       const createdUser = await runTransaction(db, async (t) => {
@@ -2280,10 +2297,11 @@ async function startServer() {
         const sysCounterRef = doc(db, 'system_settings', 'member_counter');
         const userRef = doc(db, 'users', newUid);
 
-        const [eDoc, pDoc, cDoc] = await Promise.all([
+        const [eDoc, pDoc, cDoc, sDoc] = await Promise.all([
           t.get(emailLockRef),
           t.get(phoneLockRef),
-          t.get(counterRef)
+          t.get(counterRef),
+          t.get(sysCounterRef)
         ]);
 
         if (eDoc.exists()) {
@@ -2293,10 +2311,32 @@ async function startServer() {
           throw new Error('DUPLICATE_PHONE');
         }
 
-        const rawCounterSerial = cDoc.exists() ? (Number(cDoc.data()?.lastSerial) || 0) : 0;
-        const safeCounterSerial = rawCounterSerial < 100000 ? rawCounterSerial : 0;
-        const nextSerial = Math.max(safeCounterSerial, maxExistingSerial, regularUsersCount) + 1;
-        const newMemberId = `BNB${String(nextSerial).padStart(8, '0')}`;
+        const rawCounterA = cDoc.exists() ? (Number(cDoc.data()?.lastSerial) || 0) : 0;
+        const rawCounterB = sDoc.exists() ? (Number(sDoc.data()?.lastSerial) || 0) : 0;
+        const safeCounterA = rawCounterA > 0 && rawCounterA < 10000000 ? rawCounterA : 0;
+        const safeCounterB = rawCounterB > 0 && rawCounterB < 10000000 ? rawCounterB : 0;
+
+        // Strictly monotonic: later signups ALWAYS get strictly higher unused serial numbers
+        let nextSerial = Math.max(safeCounterA, safeCounterB, maxExistingSerial, regularUsersCount) + 1;
+        let newMemberId = '';
+        let memberIdLockRef: any = null;
+        for (let attempt = 0; attempt < 25; attempt++) {
+          while (usedSerials.has(nextSerial)) {
+            nextSerial += 1;
+          }
+          const candidateId = `BNB${String(nextSerial).padStart(8, '0')}`;
+          const candidateLockRef = doc(db, 'unique_member_ids', candidateId);
+          const candidateLockSnap = await t.get(candidateLockRef);
+          if (!candidateLockSnap.exists()) {
+            newMemberId = candidateId;
+            memberIdLockRef = candidateLockRef;
+            break;
+          }
+          nextSerial += 1;
+        }
+        if (!newMemberId || !memberIdLockRef) {
+          throw new Error('MEMBER_ID_ALLOCATION_FAILED');
+        }
 
         const userDocData: any = {
           uid: newUid,
@@ -2306,6 +2346,7 @@ async function startServer() {
           normalizedPhone: standardPhone,
           memberId: newMemberId,
           serialNumber: nextSerial,
+          memberIdLocked: true,
           role: 'user',
           balance: 0,
           mainBalance: 0,
@@ -2331,6 +2372,7 @@ async function startServer() {
 
         t.set(emailLockRef, { uid: newUid, email: cleanEmail, createdAt: nowIso, updatedAt: nowIso });
         t.set(phoneLockRef, { uid: newUid, phone: standardPhone, createdAt: nowIso, updatedAt: nowIso });
+        t.set(memberIdLockRef, { uid: newUid, memberId: newMemberId, serialNumber: nextSerial, createdAt: nowIso, updatedAt: nowIso });
         t.set(counterRef, { lastSerial: nextSerial, lastAssignedId: newMemberId, updatedAt: nowIso }, { merge: true });
         t.set(sysCounterRef, { lastSerial: nextSerial, lastAssignedId: newMemberId, updatedAt: nowIso }, { merge: true });
         t.set(userRef, userDocData);
@@ -2778,20 +2820,20 @@ async function startServer() {
       }
 
       if (isMatch) {
-        const updates: any = {
-          pinFailedAttempts: 0,
-          pinLockedUntil: 0,
-          pin: cleanPin,
-          appLockCode: cleanPin,
-          walletPin: '',
-          securityPin: '',
-          pinSet: true,
-          updatedAt: new Date().toISOString()
-        };
-        if (!userData.pinHash || matchedViaLegacyPlain) {
-          updates.pinHash = userData.pinHash || hashSecret(cleanPin);
+        const needsReset = (Number(userData.pinFailedAttempts) || 0) > 0 || (Number(userData.pinLockedUntil) || 0) > 0;
+        const needsHashMigration = !userData.pinHash && matchedViaLegacyPlain;
+        if (needsReset || needsHashMigration) {
+          const updates: any = {
+            pinFailedAttempts: 0,
+            pinLockedUntil: 0,
+            updatedAt: new Date().toISOString()
+          };
+          if (needsHashMigration) {
+            updates.pinHash = hashSecret(cleanPin);
+            updates.pinSet = true;
+          }
+          await updateDoc(userRef, updates).catch(() => {});
         }
-        await updateDoc(userRef, updates).catch(() => {});
         return res.json({ verified: true, uid: targetUid });
       } else {
         const prevAttempts = (lockedUntil > 0 && lockedUntil <= now) ? 0 : (Number(userData.pinFailedAttempts) || 0);
@@ -9676,17 +9718,30 @@ async function startServer() {
         await deleteDoc(doc(db, 'users', dup.duplicateUid)).catch(() => {});
       }
 
-      // B. Update every regular user doc with contiguous sequential ID
+      // B. Update every regular user doc with contiguous sequential ID AND populate unique_member_ids registry
       const batchPromises: Promise<any>[] = [];
-      for (const item of proposedAssignments) {
+      const fixNowIso = new Date().toISOString();
+      for (let idx = 0; idx < proposedAssignments.length; idx++) {
+        const item = proposedAssignments[idx];
+        const serialNum = idx + 1;
         if (item.oldMemberId !== item.newMemberId) {
           batchPromises.push(
             updateDoc(doc(db, 'users', item.uid), {
               memberId: item.newMemberId,
-              updatedAt: new Date().toISOString()
+              serialNumber: serialNum,
+              memberIdLocked: true,
+              updatedAt: fixNowIso
             }).catch(e => console.error(`Error updating memberId for ${item.uid}:`, e))
           );
         }
+        batchPromises.push(
+          setDoc(doc(db, 'unique_member_ids', item.newMemberId), {
+            uid: item.uid,
+            memberId: item.newMemberId,
+            serialNumber: serialNum,
+            updatedAt: fixNowIso
+          }, { merge: true }).catch(() => {})
+        );
       }
 
       // C. Ensure ONLY the Official Admin Gmail account holds memberId: MAIN_ADMIN & archive legacy admin_master
@@ -9709,21 +9764,21 @@ async function startServer() {
         }).catch(() => {})
       );
 
-      // D. Update member counters
+      // D. Update member counters (preserve high-water mark so future signups strictly increase)
       const totalCount = proposedAssignments.length;
-      const lastAssigned = proposedAssignments[totalCount - 1].newMemberId;
+      const lastAssigned = totalCount > 0 ? proposedAssignments[totalCount - 1].newMemberId : 'BNB00000000';
       batchPromises.push(
         setDoc(doc(db, 'app_config', 'member_counter'), {
           lastSerial: totalCount,
           lastAssignedId: lastAssigned,
-          updatedAt: new Date().toISOString()
+          updatedAt: fixNowIso
         }, { merge: true })
       );
       batchPromises.push(
         setDoc(doc(db, 'system_settings', 'member_counter'), {
           lastSerial: totalCount,
           lastAssignedId: lastAssigned,
-          updatedAt: new Date().toISOString()
+          updatedAt: fixNowIso
         }, { merge: true })
       );
 

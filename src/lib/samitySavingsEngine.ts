@@ -33,12 +33,78 @@ export function isUserMonthPaid(user: User, year: number, monthId: string, month
 }
 
 /**
+ * Determines the exact calendar year & 0-indexed month when a member joined Samity.
+ * Members are NEVER billed or fined for months strictly earlier than their Samity join month.
+ */
+export function getMemberSamityStartYearMonth(user: User | any): { year: number; monthIdx: number } | null {
+  if (!user) return null;
+
+  const parseDate = (val: any): Date | null => {
+    if (!val) return null;
+    if (typeof val === 'object' && typeof val.seconds === 'number') {
+      return new Date(val.seconds * 1000);
+    }
+    const d = new Date(val);
+    return isNaN(d.getTime()) ? null : d;
+  };
+
+  // Prefer explicit Samity join/approval/application timestamps, then earliest explicitly paid month, then account creation date
+  const explicitJoinCandidates = [
+    user.samityJoinedAt,
+    user.samityApprovedAt,
+    user.samityAppliedAt
+  ];
+  let bestDate: Date | null = null;
+  for (const cand of explicitJoinCandidates) {
+    const parsed = parseDate(cand);
+    if (parsed) {
+      bestDate = parsed;
+      break;
+    }
+  }
+
+  // Also check explicit samityApplicationMonthKey (e.g. "2026-dec")
+  if (!bestDate && typeof user.samityApplicationMonthKey === 'string' && user.samityApplicationMonthKey.includes('-')) {
+    const [yrStr, mId] = user.samityApplicationMonthKey.trim().toLowerCase().split('-');
+    const yr = parseInt(yrStr, 10);
+    const mIdx = SAMITY_MONTHS.findIndex(m => m.id === mId);
+    if (!isNaN(yr) && mIdx >= 0) {
+      return { year: yr, monthIdx: mIdx };
+    }
+  }
+
+  // Also inspect earliest explicitly paid month (if Admin set an earlier month, respect that earlier boundary)
+  const explicitPaid = getEffectivePaidMonthsList(user.samityPaidMonths || []);
+  let earliestPaid: { year: number; monthIdx: number } | null = null;
+  if (explicitPaid.length > 0) {
+    const [yrStr, mId] = explicitPaid[0].split('-');
+    const yr = parseInt(yrStr, 10);
+    const mIdx = SAMITY_MONTHS.findIndex(m => m.id === mId);
+    if (!isNaN(yr) && mIdx >= 0) {
+      earliestPaid = { year: yr, monthIdx: mIdx };
+    }
+  }
+
+  if (!bestDate) {
+    bestDate = parseDate(user.createdAt);
+  }
+
+  if (bestDate) {
+    const joinYM = { year: bestDate.getFullYear(), monthIdx: bestDate.getMonth() };
+    if (earliestPaid) {
+      const joinOrd = joinYM.year * 12 + joinYM.monthIdx;
+      const paidOrd = earliestPaid.year * 12 + earliestPaid.monthIdx;
+      return paidOrd < joinOrd ? earliestPaid : joinYM;
+    }
+    return joinYM;
+  }
+
+  return earliestPaid;
+}
+
+/**
  * Get all unpaid months for a user up to a given month/year or across the full year/target years.
- * Parameters:
- * - user: User object
- * - targetYear: year to evaluate (default: current calendar year)
- * - upToCurrentMonthOnly: if true, strictly excludes future months (idx > currentMonthIdx) and future years
- * - enforceGracePeriod: if true, for the current running month, if today is on or before the 9th, it is considered within grace period (not yet overdue)
+ * Strictly skips any month earlier than the member's Samity join month.
  */
 export function getUnpaidSamityMonths(
   user: User,
@@ -49,7 +115,7 @@ export function getUnpaidSamityMonths(
   if (!user) return [];
   const now = new Date();
   const currentYear = now.getFullYear();
-  const currentMonthIdx = now.getMonth(); // 0 to 11 (8 = September)
+  const currentMonthIdx = now.getMonth(); // 0 to 11
   const currentDay = now.getDate(); // 1 to 31
 
   // If upToCurrentMonthOnly is true and targetYear is in the future, return empty
@@ -57,9 +123,17 @@ export function getUnpaidSamityMonths(
     return [];
   }
 
+  const startYM = getMemberSamityStartYearMonth(user);
+  const startOrd = startYM ? (startYM.year * 12 + startYM.monthIdx) : 0;
+
   const unpaid: Array<{ id: string; monthNum: number; name: string; short: string; year: number; index: number }> = [];
 
   SAMITY_MONTHS.forEach((m, idx) => {
+    const monthOrd = targetYear * 12 + idx;
+    // Never mark months before the member joined Samity as unpaid/overdue
+    if (startYM && monthOrd < startOrd) {
+      return;
+    }
     // If upToCurrentMonthOnly is true and targetYear is currentYear, strictly ignore future months
     if (upToCurrentMonthOnly && targetYear === currentYear && idx > currentMonthIdx) {
       return;
@@ -231,11 +305,17 @@ export function getOverdueSamityMonthsForAutoDeduction(user: User): Array<{ id: 
   if (!user) return [];
   const now = new Date();
   const currentYear = now.getFullYear();
-  const currentMonthIdx = now.getMonth(); // 0-indexed (8 = September, 9 = October)
+  const currentMonthIdx = now.getMonth(); // 0-indexed
   const currentDay = now.getDate(); // 1 to 31
 
   // RULE 1: On 1st to 10th, member has manual payment period. NO auto deduction!
   if (currentDay < 11) {
+    return [];
+  }
+
+  // RULE 1B: Never auto-deduct for a month before the member joined Samity
+  const startYM = getMemberSamityStartYearMonth(user);
+  if (startYM && (currentYear * 12 + currentMonthIdx) < (startYM.year * 12 + startYM.monthIdx)) {
     return [];
   }
 
@@ -1652,16 +1732,14 @@ export function getMemberSamitySummary(user?: User | null, appConfigObj?: any): 
   const currentMonthIdx = now.getMonth();
   const currentDay = now.getDate();
 
-  // Determine start month for current year so newly joined members aren't fined for months before joining
+  // ALWAYS determine start month from Samity join date so members are NEVER billed or fined for months before joining!
   let startMonthIdx = 0;
-  const paidCount = getUniquePaidMonthsCount(user.samityPaidMonths || [], rawSavings, monthlyRate);
-  if (paidCount === 0) {
-    const rawJoin = user.samityAppliedAt || user.createdAt;
-    if (rawJoin) {
-      const joinDate = new Date(rawJoin);
-      if (!isNaN(joinDate.getTime()) && joinDate.getFullYear() === currentYear) {
-        startMonthIdx = Math.max(0, Math.min(currentMonthIdx, joinDate.getMonth()));
-      }
+  const startYM = getMemberSamityStartYearMonth(user);
+  if (startYM) {
+    if (startYM.year > currentYear) {
+      startMonthIdx = currentMonthIdx + 1;
+    } else if (startYM.year === currentYear) {
+      startMonthIdx = Math.max(0, Math.min(currentMonthIdx, startYM.monthIdx));
     }
   }
 

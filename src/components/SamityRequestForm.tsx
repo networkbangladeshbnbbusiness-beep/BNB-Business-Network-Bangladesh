@@ -362,6 +362,10 @@ export default function SamityRequestForm({ user, appConfig, onClose, onSubmitSu
             ? { idType: 'nid', nid: cleanedId, nidNumber: cleanedId }
             : { idType: 'birthReg', birthReg: cleanedId };
 
+        const nowDateObj = new Date(nowIso);
+        const monthIds = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+        const applicationMonthKey = `${nowDateObj.getFullYear()}-${monthIds[nowDateObj.getMonth()] || 'jan'}`;
+
         const updateData: Partial<User> & Record<string, any> = {
           balance: newMainBalance,
           mainBalance: newMainBalance,
@@ -385,6 +389,8 @@ export default function SamityRequestForm({ user, appConfig, onClose, onSubmitSu
           samityApproved: false,
           isSamityMember: false,
           samityAppliedAt: nowIso,
+          samityApplicationMonthKey: applicationMonthKey,
+          samityApplicationTxId: txDocRef.id,
           samityApplicationInstallmentAmount: savingsTarget,
           samityFirstInstallmentCredited: false,
           hasSetProfile: true,
@@ -416,6 +422,8 @@ export default function SamityRequestForm({ user, appConfig, onClose, onSubmitSu
           samityRole: selectedCategory,
           installmentAmount: savingsTarget,
           samityApplicationInstallmentAmount: savingsTarget,
+          samityApplicationMonthKey: applicationMonthKey,
+          samityApplicationTxId: txDocRef.id,
           status: targetSamityStatus,
           samityStatus: targetSamityStatus,
           approved: false,
@@ -440,8 +448,11 @@ export default function SamityRequestForm({ user, appConfig, onClose, onSubmitSu
           postBalance: newMainBalance,
           status: 'pending',
           isApproved: false,
+          isSamityApplicationInstallment: true,
+          creditedToSavings: false,
+          targetMonthKey: applicationMonthKey,
           paymentMethod: 'মেইন ব্যালেন্স কর্তন',
-          description: `সমবায় সমিতিতে (${selectedCategoryMeta.title}) সদস্যপদ আবেদনের ১ম মাসের ৳${savingsTarget.toLocaleString('bn-BD')} টাকা মেইন ব্যালেন্স থেকে কেটে নেওয়া হয়েছে। এডমিন অনুমোদন দিলে সঞ্চয়ে যুক্ত হবে, বাতিল হলে মেইন ব্যালেন্সে ফেরত আসবে।`,
+          description: `সমবায় সমিতিতে (${selectedCategoryMeta.title}) সদস্যপদ আবেদনের ১ম মাসের (${applicationMonthKey}) ৳${savingsTarget.toLocaleString('bn-BD')} টাকা মেইন ব্যালেন্স থেকে কেটে নেওয়া হয়েছে। এডমিন অনুমোদন দিলে সঞ্চয়ে যুক্ত হবে, বাতিল হলে মেইন ব্যালেন্সে ফেরত আসবে।`,
           createdAt: nowIso,
           date: new Date().toLocaleDateString('en-GB'),
           time: new Date().toLocaleTimeString(),

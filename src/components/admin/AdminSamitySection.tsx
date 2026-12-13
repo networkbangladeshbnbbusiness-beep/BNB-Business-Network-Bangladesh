@@ -756,9 +756,22 @@ export function AdminSamitySection(props: any) {
     const executeApproval = async () => {
       setIsReviewSubmitting(true);
       try {
-        const finalMemberId = targetMemberId.trim() || applicant.memberId || ('BNB-' + Math.floor(100000 + Math.random() * 900000));
-        const nowIso = new Date().toISOString();
-        const installmentAmt = targetRole === 'owner'
+        const existingValidId =
+          applicant.memberId && /^BNB\d{8}$/.test(applicant.memberId.trim().toUpperCase()) && applicant.memberId.trim().toUpperCase() !== 'BNB00000000'
+            ? applicant.memberId.trim().toUpperCase()
+            : '';
+        const typedId = targetMemberId.trim().toUpperCase();
+        const finalMemberId =
+          existingValidId ||
+          (/^BNB\d{8}$/.test(typedId) && typedId !== 'BNB00000000' ? typedId : '') ||
+          (await getNextSequentialMemberId(targetUid));
+
+        const nowDate = new Date();
+        const nowIso = nowDate.toISOString();
+        const monthIds = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+        const currentMonthKey = `${nowDate.getFullYear()}-${monthIds[nowDate.getMonth()] || 'jan'}`;
+
+        const roleDefaultAmt = targetRole === 'owner'
           ? 5000
           : targetRole === 'shareholder'
             ? 3000
@@ -769,55 +782,10 @@ export function AdminSamitySection(props: any) {
                 : (Number((applicant as any).samityApplicationInstallmentAmount || applicant.monthlySavingsTarget) || 1000);
 
         const userRef = doc(db, 'users', targetUid);
-        const userSnap = await getDoc(userRef);
-        const freshUserData = userSnap.exists() ? userSnap.data() : applicant;
-        const alreadyCredited = Boolean(freshUserData.samityFirstInstallmentCredited);
-        const currentSavings = Number(freshUserData.savings || freshUserData.dpsBalance) || 0;
-        const newSavings = alreadyCredited ? currentSavings : currentSavings + installmentAmt;
-
-        if (typeof props.setUsers === 'function') {
-          props.setUsers((prev: User[]) => prev.map(u => (u.uid === targetUid || u.id === targetUid) ? {
-            ...u,
-            approved: true,
-            samityApproved: true,
-            isSamityMember: true,
-            samityStatus: 'approved',
-            samityAppliedAt: null,
-            samityFirstInstallmentCredited: true,
-            status: 'active',
-            memberCategory: targetRole,
-            samityRole: targetRole,
-            monthlySavingsTarget: installmentAmt,
-            memberId: finalMemberId,
-            savings: newSavings,
-            dpsBalance: newSavings
-          } : u));
-        }
-
         const appRef = doc(db, 'samity_applications', targetUid);
 
-        const updatePayload = {
-          approved: true,
-          samityApproved: true,
-          isSamityMember: true,
-          samityStatus: 'approved',
-          samityAppliedAt: null,
-          samityFirstInstallmentCredited: true,
-          status: 'active',
-          memberCategory: targetRole,
-          samityRole: targetRole,
-          monthlySavingsTarget: installmentAmt,
-          memberId: finalMemberId,
-          savings: newSavings,
-          dpsBalance: newSavings,
-          updatedAt: nowIso
-        };
-
-        await Promise.all([
-          updateDoc(userRef, updatePayload).catch(() => setDoc(userRef, updatePayload, { merge: true })),
-          deleteDoc(appRef).catch(() => setDoc(appRef, updatePayload, { merge: true }))
-        ]);
-
+        // Pre-query pending application samity_deposit transactions so we can mark them credited atomically
+        let pendingTxIds: string[] = [];
         try {
           const qPendingTx = query(
             collection(db, 'transactions'),
@@ -826,18 +794,124 @@ export function AdminSamitySection(props: any) {
             where('status', '==', 'pending')
           );
           const snapPendingTx = await getDocs(qPendingTx);
-          await Promise.all(snapPendingTx.docs.map(async (d) => {
-            await updateDoc(doc(db, 'transactions', d.id), {
-              status: 'success',
-              isApproved: true,
-              reviewStatus: 'approved',
-              description: `এডমিন কর্তৃক সদস্যপদ অনুমোদন সম্পন্ন এবং ১ম মাসের সঞ্চয় কিস্তি ৳${installmentAmt.toLocaleString('bn-BD')} টাকা সঞ্চয়ে জমা হয়েছে।`,
-              updatedAt: nowIso
-            });
-          }));
-        } catch (e) {
-          console.warn("Tx update warning on approval:", e);
+          pendingTxIds = snapPendingTx.docs.map(d => d.id);
+        } catch (e) {}
+
+        const txResult = await runTransaction(db, async (tx) => {
+          const uSnap = await tx.get(userRef);
+          const freshUserData: any = uSnap.exists() ? uSnap.data() : applicant;
+
+          const linkedTxId = String(freshUserData.samityApplicationTxId || '').trim();
+          const allTxIdsToClose = Array.from(new Set([...(linkedTxId ? [linkedTxId] : []), ...pendingTxIds]));
+
+          let txAlreadyCredited = false;
+          const txSnaps: Array<{ id: string; exists: boolean; data: any }> = [];
+          for (const tid of allTxIdsToClose) {
+            const tSnap = await tx.get(doc(db, 'transactions', tid));
+            const tData = tSnap.exists() ? tSnap.data() : null;
+            if (tData && (tData.creditedToSavings === true || tData.status === 'success' || tData.status === 'approved')) {
+              txAlreadyCredited = true;
+            }
+            txSnaps.push({ id: tid, exists: tSnap.exists(), data: tData });
+          }
+
+          const alreadyCredited = Boolean(freshUserData.samityFirstInstallmentCredited) || txAlreadyCredited;
+          const heldAmt = Number(freshUserData.samityApplicationInstallmentAmount) || 0;
+          const creditAmount = alreadyCredited ? 0 : (heldAmt > 0 ? heldAmt : roleDefaultAmt);
+
+          const currentSavings = Number(freshUserData.savings !== undefined ? freshUserData.savings : freshUserData.dpsBalance) || 0;
+          const newSavings = currentSavings + creditAmount;
+
+          // Record ONLY the exact joining/payment month — NEVER synthesize Jan/Feb!
+          const joinMonthKey =
+            String(freshUserData.samityApplicationMonthKey || '').trim().toLowerCase() ||
+            currentMonthKey;
+          const existingPaidMonths: string[] = Array.isArray(freshUserData.samityPaidMonths)
+            ? freshUserData.samityPaidMonths
+            : [];
+          const nextPaidMonths = normalizePaidMonthsArray(
+            creditAmount > 0 ? [...existingPaidMonths, joinMonthKey] : existingPaidMonths
+          );
+
+          const preservedMemberId =
+            freshUserData.memberId && /^BNB\d{8}$/.test(String(freshUserData.memberId).trim().toUpperCase()) && String(freshUserData.memberId).trim().toUpperCase() !== 'BNB00000000'
+              ? String(freshUserData.memberId).trim().toUpperCase()
+              : finalMemberId;
+
+          const joinDateIso = freshUserData.samityJoinedAt || freshUserData.samityAppliedAt || nowIso;
+
+          const updatePayload = {
+            approved: true,
+            samityApproved: true,
+            isSamityMember: true,
+            samityStatus: 'approved',
+            samityJoinedAt: joinDateIso,
+            samityApprovedAt: nowIso,
+            samityAppliedAt: freshUserData.samityAppliedAt || nowIso,
+            samityFirstInstallmentCredited: true,
+            samityApplicationInstallmentAmount: 0,
+            status: 'active',
+            memberCategory: targetRole,
+            samityRole: targetRole,
+            monthlySavingsTarget: roleDefaultAmt,
+            memberId: preservedMemberId,
+            savings: newSavings,
+            dpsBalance: newSavings,
+            samityPaidMonths: nextPaidMonths,
+            updatedAt: nowIso
+          };
+
+          tx.set(userRef, updatePayload, { merge: true });
+
+          for (const tObj of txSnaps) {
+            if (!tObj.exists) continue;
+            if (tObj.data?.status === 'pending') {
+              tx.update(doc(db, 'transactions', tObj.id), {
+                status: 'success',
+                isApproved: true,
+                reviewStatus: 'approved',
+                creditedToSavings: true,
+                targetMonthKey: tObj.data?.targetMonthKey || joinMonthKey,
+                description: `এডমিন কর্তৃক সদস্যপদ অনুমোদন সম্পন্ন এবং ১ম মাসের (${joinMonthKey}) সঞ্চয় কিস্তি ৳${(creditAmount || heldAmt || roleDefaultAmt).toLocaleString('bn-BD')} টাকা সঞ্চয়ে জমা হয়েছে।`,
+                updatedAt: nowIso
+              });
+            }
+          }
+
+          return {
+            newSavings,
+            creditAmount: creditAmount || heldAmt || roleDefaultAmt,
+            preservedMemberId,
+            nextPaidMonths,
+            joinDateIso
+          };
+        });
+
+        await deleteDoc(appRef).catch(() => {});
+
+        if (typeof props.setUsers === 'function') {
+          props.setUsers((prev: User[]) => prev.map(u => (u.uid === targetUid || u.id === targetUid) ? {
+            ...u,
+            approved: true,
+            samityApproved: true,
+            isSamityMember: true,
+            samityStatus: 'approved',
+            samityJoinedAt: txResult.joinDateIso,
+            samityApprovedAt: nowIso,
+            samityFirstInstallmentCredited: true,
+            samityApplicationInstallmentAmount: 0,
+            status: 'active',
+            memberCategory: targetRole,
+            samityRole: targetRole,
+            monthlySavingsTarget: roleDefaultAmt,
+            memberId: txResult.preservedMemberId,
+            savings: txResult.newSavings,
+            dpsBalance: txResult.newSavings,
+            samityPaidMonths: txResult.nextPaidMonths
+          } : u));
         }
+
+        const installmentAmt = txResult.creditAmount;
 
         const roleLabels: Record<string, string> = {
           owner: '👑 অনার (Owner / স্বত্বাধিকারী)',
@@ -852,7 +926,7 @@ export function AdminSamitySection(props: any) {
         await setDoc(doc(db, 'user_notifications', notifId), {
           id: notifId,
           userId: targetUid,
-          memberId: finalMemberId,
+          memberId: txResult.preservedMemberId,
           title: "🎉 সমবায় সমিতির সদস্যপদ সফলভাবে অনুমোদিত!",
           body: `অভিনন্দন ${applicant.name || ''}! আপনার ${roleText} সদস্যপদ সফলভাবে অনুমোদিত হয়েছে এবং ১ম মাসের সঞ্চয় কিস্তি ৳${installmentAmt.toLocaleString('bn-BD')} টাকা আপনার সঞ্চয়ে জমা হয়েছে।`,
           read: false,
