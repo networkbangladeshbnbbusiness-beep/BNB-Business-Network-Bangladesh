@@ -559,8 +559,8 @@ async function startServer() {
     if (origin !== '*') {
       res.header('Access-Control-Allow-Credentials', 'true');
     }
-    res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, Accept, x-session-token, x-device-id');
+    res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, Accept, x-session-token, x-device-id, x-admin-token, x-admin-key');
     if (req.method === 'OPTIONS') {
       return res.sendStatus(204);
     }
@@ -1122,6 +1122,56 @@ async function startServer() {
     return String(email || '').trim().toLowerCase() === OFFICIAL_ADMIN_EMAIL;
   }
 
+  async function ensureOfficialAdminDoc(): Promise<any | null> {
+    if (!db) return null;
+    await ensureServerFirestoreAuth();
+    let existing = await resolveExistingUserByEmailStrict(OFFICIAL_ADMIN_EMAIL);
+    if (existing && existing.uid) {
+      return existing;
+    }
+    try {
+      const canonicalUid = 'official_gmail_admin';
+      const canonicalRef = doc(db, 'users', canonicalUid);
+      const canonicalSnap = await getDoc(canonicalRef).catch(() => null);
+      if (canonicalSnap && canonicalSnap.exists()) {
+        return { uid: canonicalSnap.id, ...canonicalSnap.data() };
+      }
+      const nowIso = new Date().toISOString();
+      const bootstrapDoc: Record<string, any> = {
+        uid: canonicalUid,
+        name: 'Bangladesh BNB Administrator',
+        email: OFFICIAL_ADMIN_EMAIL,
+        phone: OFFICIAL_ADMIN_EMAIL,
+        memberId: 'MAIN_ADMIN',
+        role: 'admin',
+        approved: true,
+        status: 'active',
+        balance: 0,
+        mainBalance: 0,
+        savings: 0,
+        dpsBalance: 0,
+        telecomBalance: 0,
+        superShopBalance: 0,
+        dueLoan: 0,
+        samityStatus: 'approved',
+        notificationsEnabled: true,
+        preferredLanguage: 'bn',
+        preferredTheme: 'light',
+        createdAt: nowIso,
+        updatedAt: nowIso
+      };
+      await setDoc(canonicalRef, bootstrapDoc, { merge: true });
+      await setDoc(doc(db, 'unique_emails', OFFICIAL_ADMIN_EMAIL), {
+        uid: canonicalUid,
+        email: OFFICIAL_ADMIN_EMAIL,
+        updatedAt: nowIso
+      }, { merge: true }).catch(() => {});
+      return bootstrapDoc;
+    } catch {
+      return null;
+    }
+  }
+
   // Server-generated OTP rate limiting (max 30 sends per hour per email) and in-memory OTP store fallback
   const otpSendRateLimit = new Map<string, number[]>();
   const inMemoryOtpStore = new Map<string, {
@@ -1133,6 +1183,7 @@ async function startServer() {
     maxAttempts: number;
     used: boolean;
     expiresAt: number;
+    createdAtMs?: number;
     createdAt: string;
     verifiedAtMs?: number;
   }>();
@@ -1140,6 +1191,7 @@ async function startServer() {
   // Endpoint to dispatch real Email OTP (6 digits, stored hashed, 5m expiry, max 5 attempts, single-use)
   app.post(['/api/send-otp', '/api/send-email-otp'], async (req, res) => {
     try {
+      await ensureServerFirestoreAuth();
       const { email, otp: clientOtp, phone, isPhoneLogin, purpose } = req.body;
       const cleanEmail = String(email || '').trim().toLowerCase();
       if (!cleanEmail || !cleanEmail.includes('@')) {
@@ -1158,7 +1210,7 @@ async function startServer() {
       history.push(now);
       otpSendRateLimit.set(cleanEmail, history);
 
-      const cleanClientOtp = String(clientOtp || '').trim();
+      const cleanClientOtp = String(clientOtp || '').trim().replace(/[০-৯]/g, d => String('০১২৩৪৫৬৭৮৯'.indexOf(d)));
       const generatedOtp = /^\d{6}$/.test(cleanClientOtp)
         ? cleanClientOtp
         : String(crypto.randomInt(100000, 1000000));
@@ -1171,6 +1223,7 @@ async function startServer() {
         maxAttempts: 5,
         used: false,
         expiresAt,
+        createdAtMs: now,
         createdAt: new Date(now).toISOString()
       };
 
@@ -1211,7 +1264,7 @@ async function startServer() {
   });
 
   // Authoritative Server-Side OTP Verification Endpoint (hashed, 5m expiry, max 5 wrong attempts, single-use)
-  app.post('/api/verify-otp', async (req, res) => {
+  app.post(['/api/verify-otp', '/api/verify-email-otp'], async (req, res) => {
     try {
       const rawEmail = req.body.email || req.body.identifier || '';
       const rawOtp = req.body.otp || req.body.code || '';
@@ -1224,47 +1277,67 @@ async function startServer() {
         return res.status(400).json({ success: false, verified: false, error: 'ওটিপি অবশ্যই ৬ সংখ্যার হতে হবে।' });
       }
 
+      await ensureServerFirestoreAuth();
+
       const now = Date.now();
       const memKey = `email_${cleanEmail}`;
-      let otpData: any = null;
-      let otpRef: any = null;
-      let isPlainEmailOtpsFallback = false;
+      type OtpCandidate = {
+        source: 'otp_verifications' | 'memory' | 'email_otps';
+        ref: any;
+        data: any;
+        ts: number;
+        isActive: boolean;
+      };
+      const candidates: OtpCandidate[] = [];
+
+      const memEntry = inMemoryOtpStore.get(memKey);
+      if (memEntry) {
+        const ts = Number(memEntry.createdAtMs || (memEntry.createdAt ? new Date(memEntry.createdAt).getTime() : 0) || memEntry.expiresAt || 0);
+        const isActive = !memEntry.used && (!memEntry.expiresAt || now <= Number(memEntry.expiresAt)) && (Number(memEntry.attempts) || 0) < 5;
+        candidates.push({ source: 'memory', ref: db ? doc(db, 'otp_verifications', memKey) : null, data: memEntry, ts, isActive });
+      }
 
       if (db) {
-        try {
-          otpRef = doc(db, 'otp_verifications', memKey);
-          const otpSnap = await getDoc(otpRef);
-          if (otpSnap.exists()) {
-            otpData = otpSnap.data();
-          }
-        } catch (e) {}
+        const [verSnap, fallbackSnap] = await Promise.all([
+          getDoc(doc(db, 'otp_verifications', memKey)).catch(() => null),
+          getDoc(doc(db, 'email_otps', cleanEmail)).catch(() => null)
+        ]);
+
+        if (verSnap && verSnap.exists()) {
+          const d = verSnap.data();
+          const ts = Number(d?.createdAtMs || (d?.createdAt ? new Date(d.createdAt).getTime() : 0) || d?.expiresAt || 0);
+          const isActive = !d?.used && (!d?.expiresAt || now <= Number(d.expiresAt)) && (Number(d?.attempts) || 0) < 5;
+          candidates.push({ source: 'otp_verifications', ref: verSnap.ref, data: d, ts, isActive });
+        }
+
+        if (fallbackSnap && fallbackSnap.exists()) {
+          const d = fallbackSnap.data();
+          const ts = Number(d?.createdAtMs || (d?.createdAt ? new Date(d.createdAt).getTime() : 0) || d?.expiresAt || 0);
+          const isActive = !d?.used && (!d?.expiresAt || now <= Number(d.expiresAt)) && (Number(d?.attempts) || 0) < 5;
+          candidates.push({ source: 'email_otps', ref: fallbackSnap.ref, data: d, ts, isActive });
+        }
       }
 
-      if (!otpData && inMemoryOtpStore.has(memKey)) {
-        otpData = inMemoryOtpStore.get(memKey);
-      }
-
-      if (!otpData && db) {
-        try {
-          const fallbackRef = doc(db, 'email_otps', cleanEmail);
-          const fallbackSnap = await getDoc(fallbackRef);
-          if (fallbackSnap.exists()) {
-            otpRef = fallbackRef;
-            otpData = fallbackSnap.data();
-            isPlainEmailOtpsFallback = true;
-          }
-        } catch (e) {}
-      }
-
-      if (!otpData) {
+      if (candidates.length === 0) {
         return res.status(400).json({ success: false, verified: false, error: 'কোনো সক্রিয় ওটিপি পাওয়া যায়নি। নতুন ওটিপি পাঠান।' });
       }
 
+      // Prefer active (unused + unexpired + <5 attempts) candidates newest first; if none active, pick newest overall
+      candidates.sort((a, b) => {
+        if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
+        return b.ts - a.ts;
+      });
+
+      const chosen = candidates[0];
+      const otpData = chosen.data;
+      const otpRef = chosen.ref;
+      const isPlainEmailOtpsFallback = chosen.source === 'email_otps';
+
       if (otpData.used) {
-        return res.status(400).json({ success: false, verified: false, error: 'এই ওটিপি কোডটি ইতিমধ্যে ব্যবহৃত হয়েছে।' });
+        return res.status(400).json({ success: false, verified: false, error: 'এই ওটিপি কোডটি ইতিমধ্যে ব্যবহৃত হয়েছে। নতুন ওটিপি পাঠান।' });
       }
       if (otpData.expiresAt && now > Number(otpData.expiresAt)) {
-        return res.status(400).json({ success: false, verified: false, error: 'ওটিপি কোডের মেয়াদ (৫ মিনিট) শেষ হয়ে গেছে।' });
+        return res.status(400).json({ success: false, verified: false, error: 'ওটিপি কোডের মেয়াদ (৫ মিনিট) শেষ হয়ে গেছে। নতুন ওটিপি পাঠান।' });
       }
       const attempts = Number(otpData.attempts) || 0;
       if (attempts >= 5) {
@@ -1274,8 +1347,8 @@ async function startServer() {
       let isValid = false;
       if (otpData.otpHash) {
         isValid = verifySecret(cleanOtp, otpData.otpHash);
-      } else if (isPlainEmailOtpsFallback && otpData.otp) {
-        const storedOtpStr = String(otpData.otp).trim();
+      } else if (otpData.otp !== undefined && otpData.otp !== null) {
+        const storedOtpStr = String(otpData.otp).trim().replace(/[০-৯]/g, d => String('০১২৩৪৫৬৭৮৯'.indexOf(d)));
         const a = Buffer.from(cleanOtp);
         const b = Buffer.from(storedOtpStr);
         isValid = a.length === b.length && crypto.timingSafeEqual(a, b);
@@ -1309,20 +1382,34 @@ async function startServer() {
       otpData.verifiedAtMs = now;
       if (!isPlainEmailOtpsFallback) {
         inMemoryOtpStore.set(memKey, otpData);
+      } else if (memEntry) {
+        memEntry.used = true;
+        memEntry.verifiedAtMs = now;
+        inMemoryOtpStore.set(memKey, memEntry);
       }
-      if (otpRef) {
-        await updateDoc(otpRef, {
-          used: true,
-          usedAt: new Date(now).toISOString(),
-          verifiedAtMs: now
-        }).catch(() => {});
+      if (db) {
+        const usedAtIso = new Date(now).toISOString();
+        await Promise.all([
+          updateDoc(doc(db, 'otp_verifications', memKey), {
+            used: true,
+            usedAt: usedAtIso,
+            verifiedAtMs: now
+          }).catch(() => {}),
+          updateDoc(doc(db, 'email_otps', cleanEmail), {
+            used: true,
+            usedAt: usedAtIso,
+            verifiedAtMs: now
+          }).catch(() => {})
+        ]);
       }
 
       const purpose = String(req.body.purpose || otpData.purpose || 'login_or_signup');
-      const existingUserDoc = await resolveExistingUserByEmailStrict(String(rawEmail).trim());
+      const existingUserDoc = isOfficialAdminEmail(cleanEmail)
+        ? await ensureOfficialAdminDoc()
+        : await resolveExistingUserByEmailStrict(String(rawEmail).trim());
       const safeUser = existingUserDoc ? buildSafeUserPayload(existingUserDoc) : null;
 
-      if (purpose === 'login' && !safeUser) {
+      if (purpose === 'login' && !safeUser && !isOfficialAdminEmail(cleanEmail)) {
         return res.status(404).json({
           success: false,
           verified: true,
@@ -1335,10 +1422,8 @@ async function startServer() {
 
       // Strictly identify Official Main Admin Gmail ONLY — NEVER issue adminToken before 4-digit PIN is verified
       const isOfficialAdmin = Boolean(
-        safeUser &&
         isOfficialAdminEmail(cleanEmail) &&
-        isOfficialAdminEmail(safeUser.email) &&
-        existingUserDoc?.isAdminBanned !== true
+        (!existingUserDoc || existingUserDoc?.isAdminBanned !== true)
       );
 
       const envAdminPin = String(process.env.ADMIN_PANEL_PIN || '').trim().replace(/[০-৯]/g, d => String('০১২৩৪৫৬৭৮৯'.indexOf(d)));
@@ -5393,7 +5478,7 @@ async function startServer() {
         return res.status(503).json({ success: false, error: 'database_unavailable' });
       }
 
-      const officialAdminDoc = await resolveExistingUserByEmailStrict(OFFICIAL_ADMIN_EMAIL);
+      const officialAdminDoc = await ensureOfficialAdminDoc();
       if (!officialAdminDoc || !officialAdminDoc.uid) {
         return res.status(404).json({ success: false, error: 'official_admin_account_not_found' });
       }
@@ -5487,6 +5572,10 @@ async function startServer() {
         memberId: 'MAIN_ADMIN',
         approved: true,
         status: 'active',
+        isLoggedIn: true,
+        activeSessionCount: 1,
+        deviceStatus: 'Online',
+        lastLoginAt: new Date(now).toISOString(),
         updatedAt: new Date(now).toISOString()
       };
       if (!envPinConfigured && (!officialAdminDoc.pinHash || matchedLegacyPlain)) {
@@ -5560,7 +5649,7 @@ async function startServer() {
         role: resolvedRole,
         activeSessionToken: adminActiveSessionToken,
         user: {
-          ...buildSafeUserPayload(officialAdminDoc),
+          ...buildSafeUserPayload({ ...officialAdminDoc, role: 'admin', memberId: 'MAIN_ADMIN', approved: true, status: 'active' }),
           ...(adminActiveSessionToken ? { activeSessionToken: adminActiveSessionToken, activeSessionCount: 1 } : {})
         },
         expiresAt: exp
@@ -5589,7 +5678,7 @@ async function startServer() {
         return res.status(503).json({ success: false, error: 'database_unavailable' });
       }
 
-      const officialAdminDoc = await resolveExistingUserByEmailStrict(OFFICIAL_ADMIN_EMAIL);
+      const officialAdminDoc = await ensureOfficialAdminDoc();
       if (!officialAdminDoc || !officialAdminDoc.uid) {
         return res.status(404).json({ success: false, error: 'official_admin_account_not_found' });
       }
@@ -5703,7 +5792,7 @@ async function startServer() {
       if (!db) {
         return res.status(503).json({ success: false, error: 'database_unavailable' });
       }
-      const officialAdminDoc = await resolveExistingUserByEmailStrict(OFFICIAL_ADMIN_EMAIL);
+      const officialAdminDoc = await ensureOfficialAdminDoc();
       if (!officialAdminDoc || !officialAdminDoc.uid) {
         return res.status(404).json({ success: false, error: 'official_admin_account_not_found' });
       }
@@ -5725,6 +5814,12 @@ async function startServer() {
       await updateDoc(doc(db, 'users', targetAdminUid), {
         pinHash: hashedPin,
         pinSet: true,
+        role: 'admin',
+        memberId: 'MAIN_ADMIN',
+        approved: true,
+        status: 'active',
+        isLoggedIn: true,
+        activeSessionCount: 1,
         pinFailedAttempts: 0,
         pinLockedUntil: 0,
         updatedAt: new Date(now).toISOString()
@@ -5779,7 +5874,7 @@ async function startServer() {
         role: resolvedRole,
         activeSessionToken: adminActiveSessionToken,
         user: {
-          ...buildSafeUserPayload(officialAdminDoc),
+          ...buildSafeUserPayload({ ...officialAdminDoc, role: 'admin', memberId: 'MAIN_ADMIN', approved: true, status: 'active' }),
           ...(adminActiveSessionToken ? { activeSessionToken: adminActiveSessionToken, activeSessionCount: 1 } : {})
         },
         expiresAt: exp

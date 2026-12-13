@@ -55,7 +55,7 @@ export function getOrCreateAdminSessionId(): string {
 }
 
 import { isAdminBuildVariant } from './adminRoute';
-import { Capacitor } from '@capacitor/core';
+import { Capacitor, CapacitorHttp } from '@capacitor/core';
 
 export function getAdminDeviceSummary(): { deviceInfo: string; platform: string } {
   if (typeof navigator === 'undefined') {
@@ -146,6 +146,45 @@ export function getAdminAuthHeaders(): Record<string, string> {
   return token ? { Authorization: `Bearer ${token}`, 'x-admin-token': token } : {};
 }
 
+async function postAdminApiJson(
+  endpoint: string,
+  payload: Record<string, any>,
+  extraHeaders: Record<string, string> = {}
+): Promise<{ ok: boolean; status: number; data: any }> {
+  const { apiUrl } = await import('../config/api');
+  const url = apiUrl(endpoint);
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...extraHeaders
+  };
+
+  try {
+    if (typeof (window as any)?.Capacitor !== 'undefined' && CapacitorHttp?.post) {
+      const capRes = await CapacitorHttp.post({
+        url,
+        headers,
+        data: payload
+      });
+      const status = Number(capRes.status) || 0;
+      return {
+        ok: status >= 200 && status < 300,
+        status,
+        data: capRes.data || null
+      };
+    }
+  } catch {
+    // Fall back to standard fetch
+  }
+
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload)
+  });
+  const data = await resp.json().catch(() => null);
+  return { ok: resp.ok, status: resp.status, data };
+}
+
 export async function registerServerAdminSession(
   adminUser: User,
   pin: string,
@@ -159,27 +198,22 @@ export async function registerServerAdminSession(
     return { success: false, error: 'only_official_admin_email_allowed', message: 'শুধুমাত্র অফিসিয়াল এডমিন জিমেইল দিয়েই এডমিন প্যানেলে প্রবেশ করা যাবে।' };
   }
   try {
-    const { apiUrl } = await import('../config/api');
-    const resp = await fetch(apiUrl('/api/admin/auth/session'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        uid: adminUser.uid,
-        email: OFFICIAL_ADMIN_EMAIL,
-        pin: pin || '',
-        otpVerificationToken: otpVerificationToken || '',
-        requireOtpToken,
-        firebaseAuthUid: firebaseAuthUid || '',
-        ...(telemetry ? {
-          gps: telemetry.gps,
-          location: telemetry.location,
-          device: telemetry.device,
-          ipAddress: telemetry.ipAddress
-        } : {})
-      })
+    const cleanToken = String(otpVerificationToken || '').trim();
+    const { ok, status, data } = await postAdminApiJson('/api/admin/auth/session', {
+      uid: adminUser.uid,
+      email: OFFICIAL_ADMIN_EMAIL,
+      pin: pin || '',
+      otpVerificationToken: cleanToken,
+      requireOtpToken: Boolean(requireOtpToken && cleanToken),
+      firebaseAuthUid: firebaseAuthUid || '',
+      ...(telemetry ? {
+        gps: telemetry.gps,
+        location: telemetry.location,
+        device: telemetry.device,
+        ipAddress: telemetry.ipAddress
+      } : {})
     });
-    const data = await resp.json().catch(() => null);
-    if (resp.ok && data?.success && data?.adminToken) {
+    if (ok && data?.success && data?.adminToken) {
       setStoredAdminToken(data.adminToken);
       return {
         success: true,
@@ -189,7 +223,14 @@ export async function registerServerAdminSession(
       };
     }
     clearStoredAdminToken();
-    return { success: false, error: data?.error || 'session_registration_failed', message: data?.message };
+    const isRouteMissing = status === 404 && data?.code === 'route_not_found';
+    return {
+      success: false,
+      error: isRouteMissing ? 'route_not_found' : (data?.error || 'session_registration_failed'),
+      message: isRouteMissing
+        ? 'সার্ভারের এডমিন গেটওয়ে রাউট এখনো আপডেট হয়নি। অনুগ্রহ করে সার্ভার পুনরায় ডিপ্লয় করুন।'
+        : data?.message
+    };
   } catch (e: any) {
     return { success: false, error: e?.message || 'network_error' };
   }
@@ -207,25 +248,19 @@ export async function setupServerAdminPin(
     return { success: false, error: 'only_official_admin_email_allowed' };
   }
   try {
-    const { apiUrl } = await import('../config/api');
-    const resp = await fetch(apiUrl('/api/admin/auth/setup-pin'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        email: OFFICIAL_ADMIN_EMAIL,
-        newPin,
-        otpVerificationToken,
-        firebaseAuthUid: firebaseAuthUid || '',
-        ...(telemetry ? {
-          gps: telemetry.gps,
-          location: telemetry.location,
-          device: telemetry.device,
-          ipAddress: telemetry.ipAddress
-        } : {})
-      })
+    const { ok, data } = await postAdminApiJson('/api/admin/auth/setup-pin', {
+      email: OFFICIAL_ADMIN_EMAIL,
+      newPin,
+      otpVerificationToken,
+      firebaseAuthUid: firebaseAuthUid || '',
+      ...(telemetry ? {
+        gps: telemetry.gps,
+        location: telemetry.location,
+        device: telemetry.device,
+        ipAddress: telemetry.ipAddress
+      } : {})
     });
-    const data = await resp.json().catch(() => null);
-    if (resp.ok && data?.success && data?.adminToken) {
+    if (ok && data?.success && data?.adminToken) {
       setStoredAdminToken(data.adminToken);
       return {
         success: true,
@@ -245,15 +280,11 @@ export async function revokeServerAdminSession(firebaseAuthUid?: string | null):
   clearStoredAdminToken();
   if (!token && !firebaseAuthUid) return;
   try {
-    const { apiUrl } = await import('../config/api');
-    await fetch(apiUrl('/api/admin/auth/logout'), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(token ? { Authorization: `Bearer ${token}`, 'x-admin-token': token } : {})
-      },
-      body: JSON.stringify({ firebaseAuthUid: firebaseAuthUid || '' })
-    });
+    await postAdminApiJson(
+      '/api/admin/auth/logout',
+      { firebaseAuthUid: firebaseAuthUid || '' },
+      token ? { Authorization: `Bearer ${token}`, 'x-admin-token': token } : {}
+    );
   } catch {}
 }
 
@@ -272,17 +303,12 @@ export async function verifyServerAdminActionPin(
     };
   }
   try {
-    const { apiUrl } = await import('../config/api');
-    const resp = await fetch(apiUrl('/api/admin/auth/verify-pin'), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...getAdminAuthHeaders()
-      },
-      body: JSON.stringify({ pin: cleanPin })
-    });
-    const data = await resp.json().catch(() => null);
-    if (resp.ok && data?.success) {
+    const { ok, data } = await postAdminApiJson(
+      '/api/admin/auth/verify-pin',
+      { pin: cleanPin },
+      getAdminAuthHeaders()
+    );
+    if (ok && data?.success) {
       return { success: true };
     }
     return {

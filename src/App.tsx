@@ -23,13 +23,17 @@ import {
 } from './lib/adminRoute';
 import {
   clearStoredAdminToken,
+  getAdminDeviceSummary,
   getOrCreateAdminSessionId,
   getStoredAdminToken,
+  isOfficialAdminEmail,
   isOfficialAdminUser,
   markAdminSessionOffline,
+  OFFICIAL_ADMIN_EMAIL,
   recordAdminLoginSession,
   registerServerAdminSession,
-  revokeServerAdminSession
+  revokeServerAdminSession,
+  setupServerAdminPin
 } from './lib/adminAccessControl';
 import {
   SESSION_INVALIDATED_EVENT,
@@ -3546,35 +3550,50 @@ export default function App() {
 
 function AdminLoginView({ onAdminLoginSuccess }: { onAdminLoginSuccess: (user: User) => void }) {
   const [step, setStep] = useState<'enter-email' | 'enter-otp' | 'enter-pin'>('enter-email');
-  const [email] = useState('networkbangladeshbnbbusiness@gmail.com');
-  const [otpToken, setOtpToken] = useState('');
+  const [email, setEmail] = useState(OFFICIAL_ADMIN_EMAIL);
+  const [otpInput, setOtpInput] = useState('');
+  const [verifiedOtpToken, setVerifiedOtpToken] = useState('');
+  const [verifiedAdminUser, setVerifiedAdminUser] = useState<User | null>(null);
+  const [hasAdminPin, setHasAdminPin] = useState(true);
   const [pin, setPin] = useState('');
+  const [confirmPin, setConfirmPin] = useState('');
+  const [showPin, setShowPin] = useState(false);
+  const [resendCountdown, setResendCountdown] = useState(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
 
-  const handleSendOtp = async (e: React.FormEvent) => {
-    e.preventDefault();
+  useEffect(() => {
+    if (step !== 'enter-otp' || resendCountdown <= 0) return;
+    const timer = setInterval(() => {
+      setResendCountdown((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [step, resendCountdown]);
+
+  const dispatchAdminOtp = async () => {
+    const cleanEmail = email.trim().toLowerCase();
+    if (!isOfficialAdminEmail(cleanEmail)) {
+      setError('শুধুমাত্র অফিসিয়াল এডমিন জিমেইল (networkbangladeshbnbbusiness@gmail.com) দিয়েই প্রবেশ করা যাবে।');
+      return;
+    }
+
     setError('');
     setSuccess('');
     setLoading(true);
     try {
-      let randOtp = '';
-      try {
-        const rand = new Uint32Array(1);
-        crypto.getRandomValues(rand);
-        randOtp = String(100000 + (rand[0] % 900000));
-      } catch {
-        randOtp = String(Math.floor(100000 + Math.random() * 900000));
-      }
+      await ensureAuth().catch(() => null);
       const res = await sendEmailOtpDirect({
-        email: 'networkbangladeshbnbbusiness@gmail.com',
-        otp: randOtp,
+        email: cleanEmail,
+        otp: '',
         userName: 'Admin',
         reason: 'login'
       });
-      if (res && res.deliveredTo) {
-        setSuccess('এডমিন জিমেইলে (networkbangladeshbnbbusiness@gmail.com) ৬-সংখ্যার ওটিপি কোড পাঠানো হয়েছে।');
+      if (res && res.success) {
+        setOtpInput('');
+        setVerifiedOtpToken('');
+        setResendCountdown(45);
+        setSuccess(`অফিসিয়াল এডমিন জিমেইলে (${cleanEmail}) ৬-সংখ্যার ওটিপি কোড পাঠানো হয়েছে।`);
         setStep('enter-otp');
       } else {
         setError(res?.error || 'ওটিপি পাঠাতে সমস্যা হয়েছে। আবার চেষ্টা করুন।');
@@ -3586,24 +3605,40 @@ function AdminLoginView({ onAdminLoginSuccess }: { onAdminLoginSuccess: (user: U
     }
   };
 
+  const handleSendOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await dispatchAdminOtp();
+  };
+
   const handleVerifyOtp = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
     setSuccess('');
-    const cleanOtp = otpToken.trim();
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanOtp = convertBengaliToEnglishDigits(otpInput).replace(/\D/g, '').trim();
     if (!/^\d{6}$/.test(cleanOtp)) {
       setError('সঠিক ৬-সংখ্যার ওটিপি কোড দিন।');
       return;
     }
     setLoading(true);
     try {
-      const vRes = await verifyEmailOtpUniversal('networkbangladeshbnbbusiness@gmail.com', cleanOtp);
-      if (vRes && vRes.verified && vRes.otpVerificationToken) {
-        setOtpToken(vRes.otpVerificationToken);
-        setSuccess('ওটিপি সফলভাবে যাচাই হয়েছে। এখন ৪-সংখ্যার এডমিন সিকিউরিটি পিন দিন।');
+      await ensureAuth().catch(() => null);
+      const vRes = await verifyEmailOtpUniversal(cleanEmail, cleanOtp, 'login');
+      if (vRes && vRes.verified) {
+        setVerifiedOtpToken(vRes.otpVerificationToken || '');
+        setVerifiedAdminUser(vRes.user ? ({ ...vRes.user, email: cleanEmail, role: 'admin' } as User) : null);
+        const pinAlreadyExists = vRes.hasAdminPin !== false;
+        setHasAdminPin(pinAlreadyExists);
+        setPin('');
+        setConfirmPin('');
+        setSuccess(
+          pinAlreadyExists
+            ? 'ওটিপি সফলভাবে যাচাই হয়েছে। এখন ৪-সংখ্যার এডমিন সিকিউরিটি পিন দিন।'
+            : 'ওটিপি সফলভাবে যাচাই হয়েছে। প্রথমবার এডমিন প্যানেলের জন্য ৪-সংখ্যার পিন সেট করুন।'
+        );
         setStep('enter-pin');
       } else {
-        setError(vRes?.error || 'ভুল বা মেয়াদোত্তীর্ণ ওটিপি।');
+        setError(vRes?.error || 'ভুল বা মেয়াদোত্তীর্ণ ওটিপি। অনুগ্রহ করে আবার চেষ্টা করুন।');
       }
     } catch (err: any) {
       setError(err?.message || 'ওটিপি যাচাইকরণে ত্রুটি হয়েছে।');
@@ -3616,24 +3651,42 @@ function AdminLoginView({ onAdminLoginSuccess }: { onAdminLoginSuccess: (user: U
     e.preventDefault();
     setError('');
     setSuccess('');
-    const cleanPin = pin.trim().replace(/\D/g, '');
+    const cleanPin = convertBengaliToEnglishDigits(pin).replace(/\D/g, '').trim();
     if (!/^\d{4}$/.test(cleanPin)) {
       setError('৪-সংখ্যার এডমিন সিকিউরিটি পিন আবশ্যক।');
       return;
     }
+    if (!hasAdminPin) {
+      const cleanConfirm = convertBengaliToEnglishDigits(confirmPin).replace(/\D/g, '').trim();
+      if (cleanConfirm !== cleanPin) {
+        setError('দুইবার দেওয়া ৪-সংখ্যার পিন মিলছে না। একই পিন দিন।');
+        return;
+      }
+    }
+
     setLoading(true);
     try {
-      const uSnap = await getDocs(query(collection(db, 'users'), where('email', '==', 'networkbangladeshbnbbusiness@gmail.com'), limit(1)));
-      let adminUsr: User | null = null;
-      if (!uSnap.empty) {
-        adminUsr = { uid: uSnap.docs[0].id, ...uSnap.docs[0].data() } as User;
-      } else {
+      const authResult = await ensureAuth().catch(() => null);
+      const cleanFbUid = auth.currentUser?.uid || authResult?.uid || '';
+
+      let adminUsr: User | null = verifiedAdminUser;
+      if (!adminUsr || !adminUsr.uid) {
+        try {
+          const uSnap = await getDocs(
+            query(collection(db, 'users'), where('email', '==', OFFICIAL_ADMIN_EMAIL), limit(1))
+          );
+          if (!uSnap.empty) {
+            adminUsr = { uid: uSnap.docs[0].id, ...uSnap.docs[0].data() } as User;
+          }
+        } catch {}
+      }
+      if (!adminUsr || !adminUsr.uid) {
         adminUsr = {
-          uid: 'admin_master',
+          uid: 'official_gmail_admin',
           name: 'Bangladesh BNB Administrator',
-          email: 'networkbangladeshbnbbusiness@gmail.com',
-          phone: '+8801111222233',
-          memberId: 'BNB00000000',
+          email: OFFICIAL_ADMIN_EMAIL,
+          phone: OFFICIAL_ADMIN_EMAIL,
+          memberId: 'MAIN_ADMIN',
           role: 'admin',
           balance: 0,
           pin: '',
@@ -3643,16 +3696,52 @@ function AdminLoginView({ onAdminLoginSuccess }: { onAdminLoginSuccess: (user: U
         };
       }
 
-      const sRes = await registerServerAdminSession(adminUsr, cleanPin, auth.currentUser?.uid, otpToken, true);
+      const devSummary = getAdminDeviceSummary();
+      const deviceTelemetry = {
+        device: {
+          deviceId: getClientDeviceId(),
+          deviceFingerprint: getDeviceFingerprint(),
+          deviceName: devSummary.deviceInfo,
+          phoneModel: devSummary.platform,
+          platform: devSummary.platform
+        }
+      };
+
+      const sRes = hasAdminPin
+        ? await registerServerAdminSession(
+            adminUsr,
+            cleanPin,
+            cleanFbUid,
+            verifiedOtpToken,
+            Boolean(verifiedOtpToken),
+            deviceTelemetry
+          )
+        : await setupServerAdminPin(
+            adminUsr,
+            cleanPin,
+            verifiedOtpToken,
+            cleanFbUid,
+            deviceTelemetry
+          );
+
       if (sRes.success && sRes.adminToken) {
         sessionStorage.setItem('amb_session_unlocked', 'true');
         sessionStorage.setItem('amb_admin_active_view', 'true');
-        if (sRes.user) {
-          onAdminLoginSuccess(sRes.user);
-        } else {
-          onAdminLoginSuccess(adminUsr);
-        }
+        const resolvedFinalUser: User = {
+          ...(sRes.user || adminUsr),
+          email: OFFICIAL_ADMIN_EMAIL,
+          role: 'admin',
+          ...(sRes.activeSessionToken
+            ? { activeSessionToken: sRes.activeSessionToken, activeSessionCount: 1 }
+            : {})
+        };
+        onAdminLoginSuccess(resolvedFinalUser);
       } else {
+        if (sRes.error === 'invalid_or_expired_otp_token') {
+          setVerifiedOtpToken('');
+          setOtpInput('');
+          setStep('enter-otp');
+        }
         setError(sRes.message || 'ভুল ৪-সংখ্যার পিন অথবা সার্ভার সেশন ত্রুটি।');
       }
     } catch (err: any) {
@@ -3693,8 +3782,9 @@ function AdminLoginView({ onAdminLoginSuccess }: { onAdminLoginSuccess: (user: U
                 <input
                   type="email"
                   value={email}
-                  readOnly
-                  className="w-full pl-11 pr-4 py-3 bg-slate-100 border border-slate-300 rounded-xl text-sm font-bold text-slate-800 cursor-not-allowed"
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder={OFFICIAL_ADMIN_EMAIL}
+                  className="w-full pl-11 pr-4 py-3 bg-slate-50 border border-slate-300 rounded-xl text-sm font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-600"
                 />
               </div>
               <p className="text-[11px] text-slate-500 mt-1">শুধুমাত্র অফিসিয়াল এডমিন জিমেইলের জন্য সংরক্ষিত।</p>
@@ -3702,7 +3792,7 @@ function AdminLoginView({ onAdminLoginSuccess }: { onAdminLoginSuccess: (user: U
             <button
               type="submit"
               disabled={loading}
-              className="w-full bg-[#06822e] hover:bg-emerald-800 text-white font-black py-3.5 rounded-xl text-sm transition shadow-lg shadow-emerald-700/20 flex items-center justify-center gap-2 cursor-pointer"
+              className="w-full bg-[#06822e] hover:bg-emerald-800 disabled:opacity-60 text-white font-black py-3.5 rounded-xl text-sm transition shadow-lg shadow-emerald-700/20 flex items-center justify-center gap-2 cursor-pointer"
             >
               {loading ? <RefreshCw className="w-5 h-5 animate-spin" /> : <><span>ওটিপি কোড পাঠান</span><ArrowRight className="w-4 h-4" /></>}
             </button>
@@ -3717,28 +3807,43 @@ function AdminLoginView({ onAdminLoginSuccess }: { onAdminLoginSuccess: (user: U
                 <KeyRound className="absolute left-3.5 top-3.5 w-5 h-5 text-slate-400" />
                 <input
                   type="text"
+                  inputMode="numeric"
                   maxLength={6}
                   placeholder="যেমন: 123456"
-                  value={otpToken}
-                  onChange={(e) => setOtpToken(e.target.value)}
-                  className="w-full pl-11 pr-4 py-3 bg-slate-50 border border-slate-300 rounded-xl text-sm font-extrabold text-slate-900 tracking-widest text-center"
+                  value={otpInput}
+                  onChange={(e) => setOtpInput(convertBengaliToEnglishDigits(e.target.value).replace(/\D/g, '').slice(0, 6))}
+                  className="w-full pl-11 pr-4 py-3 bg-slate-50 border border-slate-300 rounded-xl text-base font-extrabold text-slate-900 tracking-widest text-center focus:outline-none focus:ring-2 focus:ring-emerald-600"
                   autoFocus
                 />
               </div>
-              <p className="text-[11px] text-slate-500 mt-1">জিমেইলে পাঠানো ৬ ডিজিটের ওটিপি দিন।</p>
+              <div className="flex items-center justify-between mt-1.5">
+                <p className="text-[11px] text-slate-500">জিমেইলে পাঠানো ৬ ডিজিটের ওটিপি দিন।</p>
+                <button
+                  type="button"
+                  disabled={loading || resendCountdown > 0}
+                  onClick={() => dispatchAdminOtp()}
+                  className="text-[11px] font-extrabold text-emerald-700 hover:text-emerald-800 disabled:text-slate-400 cursor-pointer"
+                >
+                  {resendCountdown > 0 ? `পুনরায় পাঠান (${resendCountdown}s)` : 'ওটিপি পুনরায় পাঠান'}
+                </button>
+              </div>
             </div>
             <div className="flex gap-2">
               <button
                 type="button"
-                onClick={() => setStep('enter-email')}
-                className="w-1/3 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold py-3 rounded-xl text-xs transition"
+                onClick={() => {
+                  setError('');
+                  setSuccess('');
+                  setStep('enter-email');
+                }}
+                className="w-1/3 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold py-3 rounded-xl text-xs transition cursor-pointer"
               >
                 ফিরে যান
               </button>
               <button
                 type="submit"
                 disabled={loading}
-                className="w-2/3 bg-[#06822e] hover:bg-emerald-800 text-white font-black py-3 rounded-xl text-xs transition flex items-center justify-center gap-2"
+                className="w-2/3 bg-[#06822e] hover:bg-emerald-800 disabled:opacity-60 text-white font-black py-3 rounded-xl text-xs transition flex items-center justify-center gap-2 cursor-pointer"
               >
                 {loading ? <RefreshCw className="w-4 h-4 animate-spin" /> : <><span>ওটিপি যাচাই করুন</span><ArrowRight className="w-4 h-4" /></>}
               </button>
@@ -3749,33 +3854,64 @@ function AdminLoginView({ onAdminLoginSuccess }: { onAdminLoginSuccess: (user: U
         {step === 'enter-pin' && (
           <form onSubmit={handleLoginSubmit} className="space-y-4">
             <div>
-              <label className="block text-xs font-extrabold text-slate-700 mb-1.5">৪-সংখ্যার এডমিন সিকিউরিটি পিন (PIN)</label>
+              <label className="block text-xs font-extrabold text-slate-700 mb-1.5">
+                {hasAdminPin ? '৪-সংখ্যার এডমিন সিকিউরিটি পিন (PIN)' : 'নতুন ৪-সংখ্যার এডমিন পিন সেট করুন'}
+              </label>
               <div className="relative">
                 <Lock className="absolute left-3.5 top-3.5 w-5 h-5 text-slate-400" />
                 <input
-                  type="password"
+                  type={showPin ? 'text' : 'password'}
+                  inputMode="numeric"
                   maxLength={4}
                   placeholder="••••"
                   value={pin}
-                  onChange={(e) => setPin(e.target.value)}
-                  className="w-full pl-11 pr-4 py-3 bg-slate-50 border border-slate-300 rounded-xl text-base font-extrabold text-slate-900 tracking-widest text-center"
+                  onChange={(e) => setPin(convertBengaliToEnglishDigits(e.target.value).replace(/\D/g, '').slice(0, 4))}
+                  className="w-full pl-11 pr-11 py-3 bg-slate-50 border border-slate-300 rounded-xl text-base font-extrabold text-slate-900 tracking-widest text-center focus:outline-none focus:ring-2 focus:ring-emerald-600"
                   autoFocus
                 />
+                <button
+                  type="button"
+                  onClick={() => setShowPin((prev) => !prev)}
+                  className="absolute right-3.5 top-3.5 text-slate-400 hover:text-slate-700 cursor-pointer"
+                  aria-label="Toggle PIN visibility"
+                >
+                  {showPin ? <EyeOff className="w-5 h-5" /> : <Eye className="w-5 h-5" />}
+                </button>
               </div>
-              <p className="text-[11px] text-slate-500 mt-1">আপনার ৪-সংখ্যার মাস্টার পিন কোড দিন।</p>
+              {!hasAdminPin && (
+                <div className="mt-3">
+                  <label className="block text-xs font-extrabold text-slate-700 mb-1.5">পিন নিশ্চিত করুন</label>
+                  <input
+                    type={showPin ? 'text' : 'password'}
+                    inputMode="numeric"
+                    maxLength={4}
+                    placeholder="••••"
+                    value={confirmPin}
+                    onChange={(e) => setConfirmPin(convertBengaliToEnglishDigits(e.target.value).replace(/\D/g, '').slice(0, 4))}
+                    className="w-full px-4 py-3 bg-slate-50 border border-slate-300 rounded-xl text-base font-extrabold text-slate-900 tracking-widest text-center focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                  />
+                </div>
+              )}
+              <p className="text-[11px] text-slate-500 mt-1">
+                {hasAdminPin ? 'আপনার ৪-সংখ্যার মাস্টার পিন কোড দিন।' : 'এই ৪-সংখ্যার পিনটি ভবিষ্যতে এডমিন প্যানেল খোলার জন্য ব্যবহৃত হবে।'}
+              </p>
             </div>
             <div className="flex gap-2">
               <button
                 type="button"
-                onClick={() => setStep('enter-otp')}
-                className="w-1/3 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold py-3 rounded-xl text-xs transition"
+                onClick={() => {
+                  setError('');
+                  setSuccess('');
+                  setStep('enter-otp');
+                }}
+                className="w-1/3 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold py-3 rounded-xl text-xs transition cursor-pointer"
               >
                 ফিরে যান
               </button>
               <button
                 type="submit"
                 disabled={loading}
-                className="w-2/3 bg-[#06822e] hover:bg-emerald-800 text-white font-black py-3 rounded-xl text-xs transition flex items-center justify-center gap-2"
+                className="w-2/3 bg-[#06822e] hover:bg-emerald-800 disabled:opacity-60 text-white font-black py-3 rounded-xl text-xs transition flex items-center justify-center gap-2 cursor-pointer"
               >
                 {loading ? <RefreshCw className="w-4 h-4 animate-spin" /> : <><span>এডমিন প্যানেলে প্রবেশ করুন</span><ArrowRight className="w-4 h-4" /></>}
               </button>

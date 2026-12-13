@@ -216,11 +216,13 @@ export async function verifyEmailOtpUniversal(
   isOfficialAdmin?: boolean;
   requiresAdminPin?: boolean;
   hasAdminPin?: boolean;
+  fallbackVerified?: boolean;
   code?: string;
   error?: string;
 }> {
   const cleanEmail = String(email || '').trim().toLowerCase();
   const cleanOtp = convertBengaliToEnglishDigits(String(otpInput || '')).trim();
+  const isOfficialAdmin = cleanEmail === 'networkbangladeshbnbbusiness@gmail.com';
 
   if (!cleanEmail || !cleanEmail.includes('@')) {
     return { verified: false, error: 'ইমেইল ঠিকানা পাওয়া যায়নি।' };
@@ -229,45 +231,96 @@ export async function verifyEmailOtpUniversal(
     return { verified: false, error: 'ওটিপি কোড অবশ্যই ৬ সংখ্যার হতে হবে।' };
   }
 
-  // 1. Try server /api/verify-otp first
-  try {
-    const verifyRes = await fetch(apiUrl('/api/verify-otp'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        email: cleanEmail,
-        otp: cleanOtp,
-        purpose
-      })
-    });
-    const verifyData = await verifyRes.json().catch(() => null);
-    if (verifyRes.ok && verifyData?.verified) {
-      updateDoc(doc(db, 'email_otps', cleanEmail), {
-        used: true,
-        usedAt: new Date().toISOString()
-      }).catch(() => {});
-      return {
-        verified: true,
-        user: verifyData.user || null,
-        otpVerificationToken: verifyData.otpVerificationToken || '',
-        adminToken: verifyData.adminToken || '',
-        isOfficialAdmin: Boolean(verifyData.isOfficialAdmin),
-        requiresAdminPin: Boolean(verifyData.requiresAdminPin),
-        hasAdminPin: verifyData.hasAdminPin !== false
-      };
+  const verifyPayload = {
+    email: cleanEmail,
+    otp: cleanOtp,
+    purpose
+  };
+
+  const candidateUrls = Array.from(
+    new Set([
+      apiUrl('/api/verify-otp'),
+      apiUrl('/api/verify-email-otp'),
+      'https://businessnetworkbangladesh.com/api/verify-otp'
+    ])
+  );
+
+  // 1. Try authoritative backend endpoints first (with CapacitorHttp + Web fetch parity)
+  for (const url of candidateUrls) {
+    let status = 0;
+    let verifyData: any = null;
+
+    try {
+      if (typeof (window as any)?.Capacitor !== 'undefined' && CapacitorHttp?.post) {
+        const capRes = await CapacitorHttp.post({
+          url,
+          headers: { 'Content-Type': 'application/json' },
+          data: verifyPayload
+        });
+        status = Number(capRes.status) || 0;
+        verifyData = capRes.data;
+      }
+    } catch {
+      // Try fetch next
     }
-    if (verifyData?.code === 'user_not_found') {
+
+    if (!verifyData) {
+      try {
+        const verifyRes = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(verifyPayload)
+        });
+        status = verifyRes.status;
+        verifyData = await verifyRes.json().catch(() => null);
+      } catch {
+        // Try next candidate URL or fall through to Firestore email_otps
+      }
+    }
+
+    if (verifyData?.verified === true) {
+      if (verifyData?.code === 'user_not_found' && !isOfficialAdmin) {
+        return {
+          verified: false,
+          code: 'user_not_found',
+          error: verifyData.error || 'এই ইমেইলে কোনো অ্যাকাউন্ট পাওয়া যায়নি।'
+        };
+      }
+      if (status >= 200 && status < 300 || isOfficialAdmin) {
+        updateDoc(doc(db, 'email_otps', cleanEmail), {
+          used: true,
+          usedAt: new Date().toISOString()
+        }).catch(() => {});
+        return {
+          verified: true,
+          user: verifyData.user || null,
+          otpVerificationToken: verifyData.otpVerificationToken || '',
+          adminToken: verifyData.adminToken || '',
+          isOfficialAdmin: Boolean(verifyData.isOfficialAdmin || isOfficialAdmin),
+          requiresAdminPin: Boolean(verifyData.requiresAdminPin || isOfficialAdmin),
+          hasAdminPin: verifyData.hasAdminPin !== false
+        };
+      }
+    }
+
+    if (verifyData?.code === 'user_not_found' && !isOfficialAdmin) {
       return {
         verified: false,
         code: 'user_not_found',
         error: verifyData.error || 'এই ইমেইলে কোনো অ্যাকাউন্ট পাওয়া যায়নি।'
       };
     }
-  } catch (e) {
-    // Fall through to Firestore email_otps check
+
+    // Immediate return only on explicit wrong-attempt lockout or explicit mismatched digit attempt
+    if (status === 429 || (status === 401 && typeof verifyData?.remainingAttempts === 'number')) {
+      return {
+        verified: false,
+        error: verifyData?.error || 'ভুল ওটিপি কোড!'
+      };
+    }
   }
 
-  // 2. Fallback to Firestore email_otps/{cleanEmail} (handles multi-instance Cloud Run or offline route)
+  // 2. Fallback to Firestore email_otps/{cleanEmail} (handles multi-instance Cloud Run or legacy backend mismatch)
   try {
     const otpRef = doc(db, 'email_otps', cleanEmail);
     const otpSnap = await getDoc(otpRef);
@@ -275,7 +328,7 @@ export async function verifyEmailOtpUniversal(
       const otpData = otpSnap.data() || {};
       const now = Date.now();
       if (otpData.used) {
-        return { verified: false, error: 'এই ওটিপি কোডটি ইতিমধ্যে ব্যবহৃত হয়েছে।' };
+        return { verified: false, error: 'এই ওটিপি কোডটি ইতিমধ্যে ব্যবহৃত হয়েছে। অনুগ্রহ করে নতুন ওটিপি পাঠান।' };
       }
       if (otpData.expiresAt && now > Number(otpData.expiresAt)) {
         return { verified: false, error: 'ওটিপি কোডের মেয়াদ (৫ মিনিট) শেষ হয়ে গেছে। অনুগ্রহ করে নতুন ওটিপি পাঠান।' };
@@ -284,12 +337,19 @@ export async function verifyEmailOtpUniversal(
       if (attempts >= 5) {
         return { verified: false, error: '৫ বার ভুল ওটিপি দেওয়ার কারণে কোডটি বাতিল হয়েছে। নতুন ওটিপি নিন।' };
       }
-      if (String(otpData.otp || '').trim() === cleanOtp) {
+      const storedOtp = convertBengaliToEnglishDigits(String(otpData.otp || '')).trim();
+      if (storedOtp === cleanOtp) {
         await updateDoc(otpRef, {
           used: true,
           usedAt: new Date(now).toISOString()
         }).catch(() => {});
-        return { verified: true };
+        return {
+          verified: true,
+          isOfficialAdmin,
+          requiresAdminPin: isOfficialAdmin,
+          hasAdminPin: true,
+          fallbackVerified: true
+        };
       } else {
         const nextAttempts = attempts + 1;
         await updateDoc(otpRef, {
