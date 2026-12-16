@@ -20,6 +20,7 @@ import { AdminBottomModals } from './admin/AdminBottomModals';
 import AdminSalarySection from './admin/AdminSalarySection';
 import AdminAutoRechargeSection from './admin/AdminAutoRechargeSection';
 import AdminBillPaySection from './admin/AdminBillPaySection';
+import AdminAdEarnSection from './admin/AdminAdEarnSection';
 import AdminSectionAuditBar, {
   AdminSectionAuditModal,
   useSectionAuditsEngine,
@@ -3621,7 +3622,7 @@ function AdminPanelContent(props: AdminPanelProps) {
   const ALL_TABS = [
     'general', 'approvals', 'samity', 'telecom', 'salary_admin', 'auto_recharge_admin', 'bill_pay_admin', 'notices', 
     'bap', 'config', 'bank_admin', 'shop_admin', 'qard_admin', 
-    'banners_admin', 'agent_admin', 'ration_admin', 'safedeals_admin', 'courier_admin', 'all_history_admin', 'safi_admin', 'edu_admin', 'integration_admin', 'receipt_admin', 'push_admin', 'system_reset'
+    'banners_admin', 'agent_admin', 'ration_admin', 'safedeals_admin', 'courier_admin', 'all_history_admin', 'safi_admin', 'edu_admin', 'integration_admin', 'receipt_admin', 'push_admin', 'ad_earn_admin', 'system_reset'
   ] as const;
 
   // Receipt Admin States
@@ -8725,6 +8726,9 @@ function AdminPanelContent(props: AdminPanelProps) {
     if (tx.type === 'telecom_recharge' || (tx.type as any) === 'recharge') {
       defaultProfit = Number((tx as any).adminProfit || (tx as any).profitAmount || (tx as any).rechargeCommission || tx.charge || 20);
       defaultNote = 'টেলিকম ড্রাইভ প্যাক / রিচার্জ কমিশন';
+    } else if (tx.category === 'ad_earn_withdraw') {
+      defaultProfit = 0;
+      defaultNote = 'অ্যাড ইনকাম উইথড্র (২০% কমিশন পূর্বেই সংগৃহীত)';
     } else if (tx.type === 'withdraw' || (tx.type as any) === 'payout') {
       defaultProfit = Number(tx.charge || tx.fee || (tx as any).adminProfit || 10);
       defaultNote = 'ক্যাশআউট / উইথড্র সার্ভিস চার্জ';
@@ -9101,6 +9105,13 @@ function AdminPanelContent(props: AdminPanelProps) {
           }
           notifTitle = '🎉 সঞ্চয় উত্তোলন ও রিফান্ড অনুমোদন সম্পন্ন';
           notifBody = `আপনার সঞ্চয় বন্ধ ও ৳${approvedAmount.toLocaleString('en-US')} টাকা উত্তোলনের আবেদন অনুমোদন করা হয়েছে এবং টাকা আপনার মেইন ব্যালেন্সে জমা করা হয়েছে।`;
+        } else if (tx.category === 'ad_earn_withdraw') {
+          const mfsLabel = tx.paymentMethod || tx.mfsMethod || 'বিকাশ/নগদ/রকেট';
+          const mfsAcc = tx.accountNumber || tx.mfsNumber || '';
+          const usdTxt = Number(tx.usdAmount || 0) > 0 ? `$${Number(tx.usdAmount).toFixed(2)} (` : '';
+          const usdEnd = Number(tx.usdAmount || 0) > 0 ? ')' : '';
+          notifTitle = '✅ অ্যাড ইনকাম উইথড্র অনুমোদিত ও প্রেরিত';
+          notifBody = `আপনার ${usdTxt}৳${approvedAmount.toFixed(2)}${usdEnd} অ্যাড ইনকাম উইথড্র আবেদন যাচাই করে ${mfsLabel} (${mfsAcc}) নম্বরে পাঠানো হয়েছে।`;
         } else {
           notifTitle = '💸 উইথড্র/ক্যাশআউট অনুমোদন';
           notifBody = `আপনার ৳${approvedAmount.toLocaleString('en-US')} টাকা উত্তোলন আবেদন অনুমোদন করা হয়েছে।`;
@@ -9317,10 +9328,19 @@ function AdminPanelContent(props: AdminPanelProps) {
             if (!targetUserSnap.exists()) return;
             const freshUser = targetUserSnap.data();
             const currentBal = getEffectiveBalance(freshUser);
-            t.update(targetUserRef, {
+            const refundUpdate: Record<string, any> = {
               balance: currentBal + refundTotal,
               mainBalance: currentBal + refundTotal
-            });
+            };
+            if (targetTx.type === 'withdraw') {
+              const curPending = Number(freshUser.pendingBalance) || 0;
+              refundUpdate.pendingBalance = Math.max(0, curPending - refundTotal);
+            }
+            if (targetTx.category === 'ad_earn_withdraw') {
+              const curAdWithdrawn = Number(freshUser.adEarnWithdrawnTotal) || 0;
+              refundUpdate.adEarnWithdrawnTotal = Math.max(0, Math.round((curAdWithdrawn - refundTotal) * 100) / 100);
+            }
+            t.update(targetUserRef, refundUpdate);
           });
           wasRefunded = true;
           actualRefundAmt = refundTotal;
@@ -9336,6 +9356,9 @@ function AdminPanelContent(props: AdminPanelProps) {
         } else if (targetTx.type === 'bill_pay' as any) {
           notifTitle = '❌ বিল পরিশোধ বাতিল';
           notifBody = `আপনার ${targetTx.typeLabel || 'ইউটিলিটি বিল'} পরিশোধের আবেদনটি বাতিল করা হয়েছে। ৳${(targetTx.amount || 0).toLocaleString('en-US')} আপনার ওয়ালেট ব্যালেন্সে রিফান্ড করা হয়েছে।\nকারণ: ${finalReason}`;
+        } else if (targetTx.category === 'ad_earn_withdraw') {
+          notifTitle = '❌ অ্যাড ইনকাম উইথড্র বাতিল ও রিফান্ড';
+          notifBody = `আপনার ৳${actualRefundAmt.toFixed(2)} অ্যাড ইনকাম উইথড্র আবেদনটি বাতিল করে ব্যালেন্স ও অ্যাড ইনকামে রিফান্ড করা হয়েছে।\nকারণ: ${finalReason}`;
         } else if (wasRefunded) {
           notifBody = `আপনার ৳${(targetTx.amount || 0).toLocaleString('en-US')} এর ফান্ড স্থানান্তর আবেদনটি বাতিল করা হয়েছে। চার্জসহ মোট ৳${actualRefundAmt.toLocaleString('en-US')} ওয়ালেট ব্যালেন্সে রিফান্ড করা হয়েছে।\nকারণ: ${finalReason}`;
         }
@@ -12699,7 +12722,7 @@ function AdminPanelContent(props: AdminPanelProps) {
         {!viewingGrid && (
           <>
             {/* DEDICATED PER-SECTION AUDIT & EXPENSE BAR (Samity embeds it inside its unified master frame) */}
-            {adminTab !== 'samity' && adminTab !== 'auto_recharge_admin' && (
+            {adminTab !== 'samity' && adminTab !== 'auto_recharge_admin' && adminTab !== 'ad_earn_admin' && (
               <AdminSectionAuditBar
                 adminTab={adminTab}
                 sectionAuditEngine={sectionAuditEngine}
@@ -12741,6 +12764,20 @@ function AdminPanelContent(props: AdminPanelProps) {
               appConfig={appConfig}
               requestAlert={requestAlert}
               requestConfirm={requestConfirm}
+              isMasterAdmin={isMasterAdmin}
+            />
+
+            {/* ADMOB WATCH & EARN + $1+ WITHDRAWAL ADMIN SECTION */}
+            <AdminAdEarnSection
+              adminTab={adminTab}
+              setViewingGrid={setViewingGrid}
+              users={users}
+              transactions={transactions}
+              appConfig={appConfig}
+              onChangeConfig={onChangeConfig}
+              handleApproveTransaction={handleApproveTransaction}
+              handleRejectTransaction={handleRejectTransaction}
+              requestAlert={requestAlert}
               isMasterAdmin={isMasterAdmin}
             />
 

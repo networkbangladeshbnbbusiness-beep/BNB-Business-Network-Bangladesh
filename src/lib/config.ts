@@ -400,6 +400,14 @@ export const DEFAULT_CONFIG: AppConfig = {
     about: true,
     bap: true
   },
+  admobConfig: {
+    enabled: true,
+    grossRewardPerAd: 1.0,
+    companyCommissionRate: 0.20,
+    interstitialDailyCap: 3,
+    usdToBdtRate: 120,
+    minWithdrawUsd: 1
+  },
   maintenanceMode: false,
   maintenanceTitle: "আমরা আপডেট করছি",
   maintenanceDescription: "আপনাদের জন্য আরও উন্নত, দ্রুত ও নিরাপদ সেবা নিশ্চিত করতে আমাদের সিস্টেম বর্তমানে আপডেট করা হচ্ছে।",
@@ -521,6 +529,12 @@ export async function loadAppConfig(): Promise<AppConfig> {
       data.safeDealsConfig = { ...(DEFAULT_CONFIG.safeDealsConfig as any) };
     } else {
       data.safeDealsConfig = { ...(DEFAULT_CONFIG.safeDealsConfig as any), ...data.safeDealsConfig };
+    }
+
+    if (!data.admobConfig) {
+      data.admobConfig = { ...(DEFAULT_CONFIG.admobConfig as any) };
+    } else {
+      data.admobConfig = { ...(DEFAULT_CONFIG.admobConfig as any), ...data.admobConfig };
     }
 
     // Strictly respect Admin's saved paymentBanks from Firestore (even if empty [])

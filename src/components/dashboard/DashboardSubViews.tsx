@@ -98,6 +98,7 @@ import SafiPremiumShop from '../SafiPremiumShop';
 import BNBCorporateGuide from '../BNBCorporateGuide';
 import BNBBillPayScreen from '../BNBBillPayScreen';
 import BNBAutoRechargeScreen from '../BNBAutoRechargeScreen';
+import AdEarnScreen from '../AdEarnScreen';
 
 const cleanDescription = (desc: string, status?: string): string => {
   if (!desc) return '';
@@ -327,6 +328,18 @@ const {
                       }}
                       appConfig={appConfig}
                       allNotices={allNotices}
+                    />
+                  </div>
+                )}
+                {modalType === 'ad_earn' && (
+                  <div className="fixed inset-0 z-50 overflow-y-auto bg-[#f4f7f5] w-full h-full min-h-screen font-sans pt-0">
+                    <AdEarnScreen
+                      user={liveUser}
+                      appConfig={appConfig}
+                      transactions={allTransactions || transactions || []}
+                      onBack={() => setModalType(null)}
+                      syncLiveProfile={syncLiveProfile}
+                      language={language}
                     />
                   </div>
                 )}

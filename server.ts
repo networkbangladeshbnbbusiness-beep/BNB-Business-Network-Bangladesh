@@ -4094,6 +4094,439 @@ async function startServer() {
     }
   });
 
+  app.post('/api/admob/reward', async (req, res) => {
+    try {
+      if (!db) return res.status(500).json({ success: false, error: 'Database unavailable' });
+
+      const cleanUserId = String(req.body?.userId || '').trim();
+      const rawWatchId = String(req.body?.adWatchId || '').trim();
+      const cleanWatchId = rawWatchId.replace(/[^a-zA-Z0-9_-]/g, '_');
+      const rewardEarned = req.body?.rewardEarned === true;
+      const adUnitId = String(req.body?.adUnitId || '').trim();
+
+      if (!cleanUserId || !cleanWatchId) {
+        return res.status(400).json({ success: false, error: 'userId ও adWatchId আবশ্যক।' });
+      }
+      if (!rewardEarned) {
+        return res.status(400).json({ success: false, error: 'অ্যাড সম্পূর্ণ না হওয়ায় কোনো রিওয়ার্ড যোগ করা হয়নি।' });
+      }
+
+      const PRODUCTION_REWARDED_UNIT = 'ca-app-pub-3915991252409555/9929641426';
+      if (adUnitId && adUnitId !== PRODUCTION_REWARDED_UNIT) {
+        return res.status(400).json({ success: false, error: 'অবৈধ AdMob Rewarded Ad Unit ID।' });
+      }
+
+      const providedSessionToken = String(req.headers['x-session-token'] || req.body?.activeSessionToken || '').trim();
+      const sessionCheck = await validateUserSessionOnServer(cleanUserId, providedSessionToken);
+      if (!sessionCheck.valid) {
+        return res.status(401).json({
+          success: false,
+          code: 'session_invalidated',
+          error: sessionCheck.message || 'অন্য ডিভাইসে লগইন হওয়ায় আপনার সেশন বাতিল করা হয়েছে।'
+        });
+      }
+
+      // Server-authoritative AdMob reward config (never trust client-supplied payout amount)
+      const DEFAULT_COMMISSION_RATE = 0.20; // Explicit 20% company commission
+      const DEFAULT_GROSS_BDT = 1.00;
+      let grossAmount = DEFAULT_GROSS_BDT;
+      let commissionRate = DEFAULT_COMMISSION_RATE;
+      try {
+        const sysSnap = await getDoc(doc(db, 'system_settings', 'app_config'));
+        const admobCfg = sysSnap.exists() ? (sysSnap.data()?.admobConfig || null) : null;
+        if (admobCfg?.enabled === false) {
+          return res.status(403).json({ success: false, error: 'অ্যাড দেখে ইনকাম সিস্টেমটি সাময়িকভাবে বন্ধ রয়েছে।' });
+        }
+        if (admobCfg?.grossRewardPerAd !== undefined) {
+          const parsedGross = Number(admobCfg.grossRewardPerAd);
+          if (Number.isFinite(parsedGross) && parsedGross >= 0.1 && parsedGross <= 50) {
+            grossAmount = Math.round(parsedGross * 100) / 100;
+          }
+        }
+        if (admobCfg?.companyCommissionRate !== undefined) {
+          const parsedRate = Number(admobCfg.companyCommissionRate);
+          if (Number.isFinite(parsedRate) && parsedRate >= 0 && parsedRate <= 0.95) {
+            commissionRate = parsedRate;
+          }
+        }
+      } catch {}
+
+      // Explicit 20% Company Commission & 80% User Net Reward split
+      const companyCommission = Math.round(grossAmount * commissionRate * 100) / 100;
+      const userNetReward = Math.round((grossAmount - companyCommission) * 100) / 100;
+      const userShareRate = Math.round((1 - commissionRate) * 100) / 100;
+
+      const userRef = doc(db, 'users', cleanUserId);
+      const idempRef = doc(db, 'ledger_idempotency', `AD_${cleanWatchId}`);
+      const txRef = doc(db, 'transactions', cleanWatchId);
+      const companyRevRef = doc(db, 'company_ad_revenue', cleanWatchId);
+      const notifRef = doc(collection(db, 'user_notifications'));
+
+      const result = await runTransaction(db, async (t) => {
+        const idempSnap = await t.get(idempRef);
+        if (idempSnap.exists()) {
+          const existing = idempSnap.data();
+          return {
+            alreadyProcessed: true,
+            newBalance: Number(existing.afterBalance || 0),
+            userNetReward: Number(existing.userNetReward || userNetReward),
+            companyCommission: Number(existing.companyCommission || companyCommission),
+            grossAmount: Number(existing.grossAmount || grossAmount),
+            commissionRate: Number(existing.commissionRate || commissionRate),
+            txId: existing.txId || cleanWatchId,
+            adEarnTotal: Number(existing.adEarnTotal || 0),
+            adEarnCount: Number(existing.adEarnCount || 0)
+          };
+        }
+
+        const userSnap = await t.get(userRef);
+        if (!userSnap.exists()) {
+          throw new Error('ব্যবহারকারী অ্যাকাউন্ট পাওয়া যায়নি।');
+        }
+
+        const userData = userSnap.data();
+        const lastAdMs = userData.lastAdRewardAt ? new Date(userData.lastAdRewardAt).getTime() : 0;
+        if (lastAdMs > 0 && Date.now() - lastAdMs < 3500) {
+          throw new Error('অনুগ্রহ করে কয়েক সেকেন্ড অপেক্ষা করে পরবর্তী অ্যাড দেখুন।');
+        }
+
+        const currentBalance = getEffectiveServerBalance(userData);
+        const afterBalance = Math.round((currentBalance + userNetReward) * 100) / 100;
+        const nextAdEarnTotal = Math.round(((Number(userData.adEarnTotal) || 0) + userNetReward) * 100) / 100;
+        const nextAdEarnCount = (Number(userData.adEarnCount) || 0) + 1;
+        const nextCompanyTotal = Math.round(((Number(userData.adEarnCompanyCommissionTotal) || 0) + companyCommission) * 100) / 100;
+        const nowIso = new Date().toISOString();
+
+        t.update(userRef, {
+          balance: afterBalance,
+          mainBalance: afterBalance,
+          adEarnTotal: nextAdEarnTotal,
+          adEarnCount: nextAdEarnCount,
+          adEarnCompanyCommissionTotal: nextCompanyTotal,
+          lastAdRewardAt: nowIso,
+          updatedAt: nowIso
+        });
+
+        t.set(txRef, {
+          id: txRef.id,
+          transactionId: cleanWatchId,
+          idempotencyKey: cleanWatchId,
+          userId: cleanUserId,
+          userName: userData.name || '',
+          userPhone: userData.phone || '',
+          memberId: userData.memberId || '',
+          type: 'ad_reward',
+          typeLabel: 'অ্যাড দেখে ইনকাম (AdMob)',
+          amount: userNetReward,
+          grossAmount,
+          companyCommission,
+          companyProfit: companyCommission,
+          adminProfit: companyCommission,
+          commissionRate,
+          userShareRate,
+          beforeBalance: currentBalance,
+          afterBalance,
+          balanceBefore: currentBalance,
+          balanceAfter: afterBalance,
+          status: 'success',
+          paymentMethod: 'Google AdMob Rewarded',
+          adUnitId: adUnitId || PRODUCTION_REWARDED_UNIT,
+          description: `অ্যাড দেখে ইনকাম: মোট ৳${grossAmount.toFixed(2)} থেকে ২০% কোম্পানি কমিশন (৳${companyCommission.toFixed(2)}) বাদ দিয়ে ৮০% (৳${userNetReward.toFixed(2)}) মূল ব্যালেন্সে যোগ হয়েছে।`,
+          createdAt: nowIso,
+          processed: true
+        });
+
+        t.set(companyRevRef, {
+          id: cleanWatchId,
+          userId: cleanUserId,
+          memberId: userData.memberId || '',
+          userName: userData.name || '',
+          grossAmount,
+          companyCommission,
+          userNetReward,
+          commissionRate,
+          userShareRate,
+          adUnitId: adUnitId || PRODUCTION_REWARDED_UNIT,
+          createdAt: nowIso
+        });
+
+        t.set(notifRef, {
+          id: notifRef.id,
+          userId: cleanUserId,
+          memberId: userData.memberId || '',
+          title: 'অ্যাড দেখে ইনকাম যোগ হয়েছে',
+          body: `রিওয়ার্ডেড অ্যাড সম্পূর্ণ দেখায় আপনার ওয়ালেটে ৳${userNetReward.toFixed(2)} টাকা (৮০%) যোগ হয়েছে। কোম্পানি শেয়ার ৳${companyCommission.toFixed(2)} (২০%)।`,
+          message: `রিওয়ার্ডেড অ্যাড সম্পূর্ণ দেখায় আপনার ওয়ালেটে ৳${userNetReward.toFixed(2)} টাকা যোগ হয়েছে।`,
+          notifyType: 'credit',
+          amount: userNetReward,
+          category: 'ad_reward',
+          createdAt: nowIso,
+          read: false
+        });
+
+        t.set(idempRef, {
+          idempotencyKey: cleanWatchId,
+          txId: txRef.id,
+          userId: cleanUserId,
+          type: 'ad_reward',
+          beforeBalance: currentBalance,
+          grossAmount,
+          companyCommission,
+          userNetReward,
+          commissionRate,
+          afterBalance,
+          adEarnTotal: nextAdEarnTotal,
+          adEarnCount: nextAdEarnCount,
+          createdAt: nowIso
+        });
+
+        return {
+          alreadyProcessed: false,
+          newBalance: afterBalance,
+          userNetReward,
+          companyCommission,
+          grossAmount,
+          commissionRate,
+          txId: txRef.id,
+          adEarnTotal: nextAdEarnTotal,
+          adEarnCount: nextAdEarnCount
+        };
+      });
+
+      return res.json({
+        success: true,
+        ...result
+      });
+    } catch (err: any) {
+      return res.status(400).json({ success: false, error: err?.message || 'অ্যাড রিওয়ার্ড প্রসেস করা যায়নি।' });
+    }
+  });
+
+  app.post('/api/admob/withdraw', async (req, res) => {
+    try {
+      if (!db) return res.status(500).json({ success: false, error: 'Database unavailable' });
+
+      const cleanUserId = String(req.body?.userId || '').trim();
+      const rawMethod = String(req.body?.mfsMethod || '').trim().toLowerCase();
+      const rawNumber = String(req.body?.mfsNumber || '')
+        .replace(/[০-৯]/g, (d) => String('০১২৩৪৫৬৭৮৯'.indexOf(d)))
+        .replace(/[^\d]/g, '');
+      const cleanNumber = rawNumber.startsWith('8801') && rawNumber.length === 13
+        ? rawNumber.slice(2)
+        : rawNumber;
+      const requestedUsd = Number(req.body?.usdAmount);
+      const rawWithdrawId = String(req.body?.withdrawId || req.body?.idempotencyKey || `ADWD_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`).trim();
+      const cleanWithdrawId = rawWithdrawId.replace(/[^a-zA-Z0-9_-]/g, '_');
+
+      if (!cleanUserId || !cleanWithdrawId) {
+        return res.status(400).json({ success: false, error: 'ব্যবহারকারী তথ্য অসম্পূর্ণ।' });
+      }
+
+      const ALLOWED_MFS: Record<string, { label: string; bnLabel: string }> = {
+        bkash: { label: 'bKash', bnLabel: 'বিকাশ' },
+        nagad: { label: 'Nagad', bnLabel: 'নগদ' },
+        rocket: { label: 'Rocket', bnLabel: 'রকেট' },
+      };
+      const mfsMeta = ALLOWED_MFS[rawMethod];
+      if (!mfsMeta) {
+        return res.status(400).json({ success: false, error: 'অনুগ্রহ করে বিকাশ, নগদ অথবা রকেট সিলেক্ট করুন।' });
+      }
+
+      if (!/^01[3-9]\d{8}$/.test(cleanNumber)) {
+        return res.status(400).json({ success: false, error: 'সঠিক ১১ সংখ্যার বিকাশ/নগদ/রকেট মোবাইল নম্বর দিন (01XXXXXXXXX)।' });
+      }
+
+      if (!Number.isFinite(requestedUsd) || requestedUsd <= 0 || requestedUsd > 1000) {
+        return res.status(400).json({ success: false, error: 'উইথড্র করার জন্য সঠিক ডলার ($) পরিমাণ লিখুন।' });
+      }
+
+      const providedSessionToken = String(req.headers['x-session-token'] || req.body?.activeSessionToken || '').trim();
+      const sessionCheck = await validateUserSessionOnServer(cleanUserId, providedSessionToken);
+      if (!sessionCheck.valid) {
+        return res.status(401).json({
+          success: false,
+          code: 'session_invalidated',
+          error: sessionCheck.message || 'অন্য ডিভাইসে লগইন হওয়ায় আপনার সেশন বাতিল করা হয়েছে।'
+        });
+      }
+
+      // Server-authoritative AdMob withdrawal settings
+      let usdToBdtRate = 120;
+      let minWithdrawUsd = 1;
+      try {
+        const sysSnap = await getDoc(doc(db, 'system_settings', 'app_config'));
+        const admobCfg = sysSnap.exists() ? (sysSnap.data()?.admobConfig || null) : null;
+        if (admobCfg?.enabled === false) {
+          return res.status(403).json({ success: false, error: 'অ্যাড দেখে ইনকাম উইথড্র সেবাটি সাময়িকভাবে বন্ধ রয়েছে।' });
+        }
+        const parsedRate = Number(admobCfg?.usdToBdtRate);
+        if (Number.isFinite(parsedRate) && parsedRate >= 50 && parsedRate <= 500) {
+          usdToBdtRate = Math.round(parsedRate * 100) / 100;
+        }
+        const parsedMin = Number(admobCfg?.minWithdrawUsd);
+        if (Number.isFinite(parsedMin) && parsedMin >= 1 && parsedMin <= 100) {
+          minWithdrawUsd = Math.round(parsedMin * 100) / 100;
+        }
+      } catch {}
+
+      const cleanUsd = Math.round(requestedUsd * 100) / 100;
+      if (cleanUsd < minWithdrawUsd) {
+        return res.status(400).json({
+          success: false,
+          error: `সর্বনিম্ন $${minWithdrawUsd} (৳${(minWithdrawUsd * usdToBdtRate).toFixed(2)}) হলেই উইথড্র করতে পারবেন।`
+        });
+      }
+
+      const bdtAmount = Math.round(cleanUsd * usdToBdtRate * 100) / 100;
+
+      const userRef = doc(db, 'users', cleanUserId);
+      const idempRef = doc(db, 'ledger_idempotency', `ADWD_${cleanWithdrawId}`);
+      const txRef = doc(db, 'transactions', cleanWithdrawId);
+      const notifRef = doc(collection(db, 'user_notifications'));
+
+      const result = await runTransaction(db, async (t) => {
+        const idempSnap = await t.get(idempRef);
+        if (idempSnap.exists()) {
+          const existing = idempSnap.data();
+          return {
+            alreadyProcessed: true,
+            txId: existing.txId || cleanWithdrawId,
+            newBalance: Number(existing.afterBalance || 0),
+            bdtAmount: Number(existing.bdtAmount || bdtAmount),
+            usdAmount: Number(existing.usdAmount || cleanUsd),
+            usdToBdtRate: Number(existing.usdToBdtRate || usdToBdtRate),
+            adEarnWithdrawnTotal: Number(existing.adEarnWithdrawnTotal || 0),
+            mfsMethod: existing.mfsMethod || rawMethod,
+            mfsNumber: existing.mfsNumber || cleanNumber,
+          };
+        }
+
+        const userSnap = await t.get(userRef);
+        if (!userSnap.exists()) {
+          throw new Error('ব্যবহারকারী অ্যাকাউন্ট পাওয়া যায়নি।');
+        }
+
+        const userData = userSnap.data();
+        if (userData.accountDeleted) {
+          throw new Error('এই অ্যাকাউন্টটি নিষ্ক্রিয় করা হয়েছে।');
+        }
+
+        const currentBalance = getEffectiveServerBalance(userData);
+        const totalAdEarn = Math.max(0, Number(userData.adEarnTotal) || 0);
+        const alreadyWithdrawn = Math.max(0, Number(userData.adEarnWithdrawnTotal) || 0);
+        const availableAdEarn = Math.max(0, Math.round((totalAdEarn - alreadyWithdrawn) * 100) / 100);
+
+        if (availableAdEarn < bdtAmount) {
+          throw new Error(`আপনার উইথড্রযোগ্য অ্যাড ইনকাম রয়েছে ৳${availableAdEarn.toFixed(2)} ($${(availableAdEarn / usdToBdtRate).toFixed(2)})। এর বেশি উইথড্র করা যাবে না।`);
+        }
+        if (currentBalance < bdtAmount) {
+          throw new Error(`আপনার মূল ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই (বর্তমান ব্যালেন্স: ৳${currentBalance.toFixed(2)})।`);
+        }
+
+        const afterBalance = Math.round((currentBalance - bdtAmount) * 100) / 100;
+        const nextPendingBalance = Math.round(((Number(userData.pendingBalance) || 0) + bdtAmount) * 100) / 100;
+        const nextWithdrawnTotal = Math.round((alreadyWithdrawn + bdtAmount) * 100) / 100;
+        const nowIso = new Date().toISOString();
+
+        t.update(userRef, {
+          balance: afterBalance,
+          mainBalance: afterBalance,
+          pendingBalance: nextPendingBalance,
+          adEarnWithdrawnTotal: nextWithdrawnTotal,
+          updatedAt: nowIso
+        });
+
+        const receiptNo = `ADWD-${cleanWithdrawId.slice(-6).toUpperCase()}`;
+        t.set(txRef, {
+          id: txRef.id,
+          transactionId: cleanWithdrawId,
+          receiptNo,
+          idempotencyKey: cleanWithdrawId,
+          userId: cleanUserId,
+          userName: userData.name || '',
+          userPhone: userData.phone || '',
+          memberId: userData.memberId || '',
+          type: 'withdraw',
+          category: 'ad_earn_withdraw',
+          typeLabel: `অ্যাড ইনকাম উইথড্র (${mfsMeta.bnLabel})`,
+          amount: bdtAmount,
+          totalDeducted: bdtAmount,
+          charge: 0,
+          usdAmount: cleanUsd,
+          usdToBdtRate,
+          paymentMethod: mfsMeta.label,
+          mfsMethod: rawMethod,
+          mfsNumber: cleanNumber,
+          accountNumber: cleanNumber,
+          phoneNumber: cleanNumber,
+          phone: cleanNumber,
+          payoutMethod: mfsMeta.label,
+          payoutAccount: cleanNumber,
+          beforeBalance: currentBalance,
+          afterBalance,
+          balanceBefore: currentBalance,
+          balanceAfter: afterBalance,
+          status: 'pending',
+          isApproved: false,
+          processed: false,
+          description: `অ্যাড দেখে ইনকাম উইথড্র ($${cleanUsd.toFixed(2)} = ৳${bdtAmount.toFixed(2)}) • ${mfsMeta.bnLabel}: ${cleanNumber}`,
+          createdAt: nowIso,
+          updatedAt: nowIso
+        });
+
+        t.set(notifRef, {
+          id: notifRef.id,
+          userId: cleanUserId,
+          memberId: userData.memberId || '',
+          title: '⏳ অ্যাড ইনকাম উইথড্র আবেদন জমা হয়েছে',
+          body: `আপনার $${cleanUsd.toFixed(2)} (৳${bdtAmount.toFixed(2)}) উইথড্র আবেদন ${mfsMeta.bnLabel} (${cleanNumber}) নম্বরে পাঠানো হয়েছে। অ্যাডমিন যাচাই করে টাকা পাঠিয়ে অনুমোদন করবেন।`,
+          message: `${mfsMeta.bnLabel} (${cleanNumber}) নম্বরে ৳${bdtAmount.toFixed(2)} অ্যাড ইনকাম উইথড্র পেন্ডিং রয়েছে।`,
+          notifyType: 'pending',
+          amount: bdtAmount,
+          category: 'ad_earn_withdraw',
+          isTransactionHistory: true,
+          createdAt: nowIso,
+          read: false
+        });
+
+        t.set(idempRef, {
+          idempotencyKey: cleanWithdrawId,
+          txId: txRef.id,
+          userId: cleanUserId,
+          type: 'withdraw',
+          category: 'ad_earn_withdraw',
+          bdtAmount,
+          usdAmount: cleanUsd,
+          usdToBdtRate,
+          afterBalance,
+          adEarnWithdrawnTotal: nextWithdrawnTotal,
+          mfsMethod: rawMethod,
+          mfsNumber: cleanNumber,
+          createdAt: nowIso
+        });
+
+        return {
+          alreadyProcessed: false,
+          txId: txRef.id,
+          newBalance: afterBalance,
+          bdtAmount,
+          usdAmount: cleanUsd,
+          usdToBdtRate,
+          adEarnWithdrawnTotal: nextWithdrawnTotal,
+          mfsMethod: rawMethod,
+          mfsNumber: cleanNumber
+        };
+      });
+
+      return res.json({
+        success: true,
+        ...result
+      });
+    } catch (err: any) {
+      return res.status(400).json({ success: false, error: err?.message || 'উইথড্র আবেদন জমা দেওয়া যায়নি।' });
+    }
+  });
+
   app.post('/api/wallet/transfer', async (req, res) => {
     try {
       const { senderUid, receiverIdentifier, amount: rawAmount, charge: rawCharge, transactionId, idempotencyKey, note } = req.body;

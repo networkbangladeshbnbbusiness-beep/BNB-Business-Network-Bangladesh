@@ -24,8 +24,10 @@ import {
   AutoRechargeIcon,
   BillPayIcon,
   AgentIcon,
-  AboutIcon
+  AboutIcon,
+  AdEarnIcon
 } from './SectionIcons';
+import { maybeShowInterstitialOnNavigation } from '../lib/admobService';
 import { 
   collection, 
   addDoc, 
@@ -1098,7 +1100,7 @@ export const Dashboard = React.memo(function Dashboard({
 
   // Forms modal toggling & stack
   const [modalStack, setModalStack] = useState<string[]>([]);
-  const modalType = (modalStack.length > 0 ? modalStack[modalStack.length - 1] : null) as 'deposit' | 'loan' | 'telecom' | 'shop' | 'withdraw' | 'members' | 'notices' | 'invest' | 'bank' | 'total_money' | 'samity' | 'qard' | 'agent' | 'about' | 'chat' | 'safedeals' | 'safi' | 'ration' | 'salary' | 'bill_pay' | 'auto_recharge' | 'edu' | 'exchange' | 'courier' | 'hisab' | null;
+  const modalType = (modalStack.length > 0 ? modalStack[modalStack.length - 1] : null) as 'deposit' | 'loan' | 'telecom' | 'shop' | 'withdraw' | 'members' | 'notices' | 'invest' | 'bank' | 'total_money' | 'samity' | 'qard' | 'agent' | 'about' | 'chat' | 'safedeals' | 'safi' | 'ration' | 'salary' | 'bill_pay' | 'auto_recharge' | 'edu' | 'exchange' | 'courier' | 'hisab' | 'ad_earn' | null;
 
   const [isReapplyingSamity, setIsReapplyingSamity] = useState(false);
   const [resendSamityLoading, setResendSamityLoading] = useState(false);
@@ -1204,11 +1206,15 @@ export const Dashboard = React.memo(function Dashboard({
     if (type === null) {
       setModalStack([]);
     } else {
+      const isNewSection = modalType !== type;
       setModalStack(prev => {
         if (prev[prev.length - 1] === type) return prev;
         return [...prev, type];
       });
       navigationManager.pushNavigationState('section', type);
+      if (isNewSection && type !== 'ad_earn') {
+        void maybeShowInterstitialOnNavigation(user?.uid, `section_${type}`, appConfig);
+      }
     }
   };
 
@@ -1239,7 +1245,8 @@ export const Dashboard = React.memo(function Dashboard({
         bill_pay: 'BNB বিল পে',
         salary: 'BNB স্যালারি পে',
         auto_recharge: 'BNB অটো রিচার্জ',
-        edu: 'BNB জ্ঞান ও শিক্ষা কেন্দ্র'
+        edu: 'BNB জ্ঞান ও শিক্ষা কেন্দ্র',
+        ad_earn: 'অ্যাড দেখে ইনকাম'
       };
       setMaintenanceServiceName(serviceNamesBengali[serviceKey] || 'চিহ্নিত সেকশন');
       setShowMaintenanceModal(true);
@@ -1262,6 +1269,7 @@ export const Dashboard = React.memo(function Dashboard({
       else if (selectedAction === 'agent') setModalType('agent');
       else if (selectedAction === 'chat' || selectedAction === 'support') setModalType('chat');
       else if (selectedAction === 'about') setModalType('about');
+      else if (selectedAction === 'ad_earn') setModalType('ad_earn');
       
       setSelectedAction(null);
     }
@@ -4298,6 +4306,22 @@ export const Dashboard = React.memo(function Dashboard({
                     {getTxt('cardAboutTitle', 'BNB আমাদের লক্ষ্য')}
                   </h4>
                 </div>
+
+                {/* 13. অ্যাড দেখে ইনকাম (Watch Ads & Earn - Circular Icon matching all Home Sections) */}
+                {appConfig?.admobConfig?.enabled !== false && (
+                  <button
+                    type="button"
+                    onClick={() => handleServiceClick('ad_earn', () => setModalType('ad_earn'))}
+                    className="flex flex-col items-center text-center cursor-pointer active:scale-95 transition-transform group bg-transparent border-0 p-0"
+                  >
+                    <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-full flex items-center justify-center shrink-0 overflow-hidden">
+                      {renderGridServiceIcon('ad_earn', AdEarnIcon)}
+                    </div>
+                    <h4 className="text-[10.5px] sm:text-[11.5px] font-black text-slate-900 leading-tight mt-1 line-clamp-2 text-center tracking-tight font-sans">
+                      {appLanguage === 'en' ? 'Watch Ads & Earn' : 'অ্যাড দেখে ইনকাম'}
+                    </h4>
+                  </button>
+                )}
               </div>
             </div>
 

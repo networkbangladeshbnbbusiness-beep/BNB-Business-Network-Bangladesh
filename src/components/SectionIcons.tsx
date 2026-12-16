@@ -338,3 +338,26 @@ export const AboutIcon: React.FC<IconProps> = ({ className = "w-12 h-12", size }
     <path d="M16 12L18 16L22 18L18 20L16 24L14 20L10 18L14 16Z" fill={GREEN_FILL} />
   </svg>
 );
+
+// 13. অ্যাড দেখে ইনকাম (Watch Ads & Earn - Circular Medallion matching Home Grid)
+export const AdEarnIcon: React.FC<IconProps> = ({ className = "w-12 h-12", size }) => (
+  <svg
+    {...svgBaseProps}
+    className={className}
+    style={size ? { width: size, height: size } : undefined}
+  >
+    {/* Circular Emerald Medallion Base */}
+    <circle cx="32" cy="32" r="28" fill={GREEN_FILL} />
+    <circle cx="32" cy="32" r="24" fill={GREEN_DARK} opacity="0.28" />
+    <circle cx="32" cy="32" r="22.5" stroke="#ffffff" strokeWidth="1.6" opacity="0.9" />
+
+    {/* Inner Crisp Play Circle */}
+    <circle cx="30" cy="31" r="12" fill="#ffffff" />
+    <path d="M27 25.5L36.5 31L27 36.5V25.5Z" fill={GREEN_FILL} />
+
+    {/* Taka Coin Seal at Bottom-Right */}
+    <circle cx="47" cy="46" r="10.5" fill={GREEN_DARK} stroke="#ffffff" strokeWidth="2.5" />
+    <text x="47" y="50.5" textAnchor="middle" fontSize="12" fontWeight="900" fill="#ffffff" fontFamily="Arial, sans-serif">৳</text>
+  </svg>
+);
+

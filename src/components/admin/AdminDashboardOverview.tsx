@@ -127,7 +127,8 @@ import {
   Calendar,
   ChevronLeft,
   CalendarDays,
-  Crown
+  Crown,
+  Play
 } from 'lucide-react';
 import { motion } from 'motion/react';
 import LeafletActiveMap from '../LeafletActiveMap';
@@ -1441,6 +1442,41 @@ export function AdminDashboardOverview(props: any) {
 
 
                 
+                {/* 20. অ্যাড দেখে ইনকাম ও উইথড্র (AdMob Admin) */}
+                {(hasPermission('ad_earn_admin') || hasPermission('bank_admin') || hasPermission('general')) && (() => {
+                  const pendingAdWdCount = transactions.filter(
+                    (t) =>
+                      (t?.category === 'ad_earn_withdraw' || (t?.type === 'withdraw' && (t?.typeLabel || '').includes('অ্যাড ইনকাম'))) &&
+                      String(t?.status || '').toLowerCase() === 'pending'
+                  ).length;
+                  return (
+                    <div
+                      onClick={() => { setAdminTab('ad_earn_admin'); setViewingGrid(false); }}
+                      className="bg-white border border-slate-200 hover:border-emerald-400 rounded-2xl p-2.5 sm:p-3 flex flex-col justify-between hover:shadow-md transition-all duration-200 cursor-pointer text-center items-center group active:scale-95 min-h-[130px] sm:min-h-[145px] shadow-2xs relative overflow-hidden"
+                    >
+                      {pendingAdWdCount > 0 && (
+                        <span className="absolute top-1.5 right-1.5 bg-amber-500 text-slate-950 text-[8px] font-black px-1.5 py-0.5 rounded-full shadow-xs z-10">
+                          {pendingAdWdCount} পেন্ডিং
+                        </span>
+                      )}
+                      <div className="w-11 h-11 sm:w-12 sm:h-12 bg-gradient-to-br from-[#06822e] to-[#00843D] rounded-2xl flex items-center justify-center text-white shadow-md shadow-emerald-100 group-hover:scale-95 transition-transform shrink-0">
+                        <Play className="w-5 h-5 sm:w-6 sm:h-6 text-white fill-white" />
+                      </div>
+                      <div className="space-y-1 w-full text-center mt-2 font-sans">
+                        <span className="text-[8px] sm:text-[9.5px] font-black text-emerald-700 bg-emerald-50 border border-emerald-100 px-1.5 py-0.5 rounded-md inline-block leading-none truncate max-w-full">
+                          AdMob উইথড্র
+                        </span>
+                        <h4 className="text-xs sm:text-sm font-black text-slate-800 leading-tight block tracking-tight text-center truncate">
+                          অ্যাড দেখে ইনকাম
+                        </h4>
+                        <p className="text-[8px] sm:text-[9.5px] text-slate-400 font-extrabold leading-none truncate">
+                          $১+ বিকাশ/নগদ যাচাই
+                        </p>
+                      </div>
+                    </div>
+                  );
+                })()}
+
               </div>
 
             {/* 4. Logo set uploader box */}

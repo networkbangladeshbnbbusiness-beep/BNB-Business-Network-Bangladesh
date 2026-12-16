@@ -35,6 +35,10 @@ export interface User {
   pendingBalance?: number; // Escrow pending balance
   telecomBalance?: number; // BNB Telecom balance
   superShopBalance?: number; // BNB Super Shop balance
+  adEarnTotal?: number; // Lifetime net user earnings (80%) from AdMob Rewarded Ads
+  adEarnWithdrawnTotal?: number; // Total AdMob income already requested/withdrawn
+  adEarnCount?: number; // Total completed AdMob Rewarded Ads watched
+  adEarnCompanyCommissionTotal?: number; // Total 20% company commission generated from user's ad watches
   savings: number; // Accumulated savings
   dueLoan: number; // User's outstanding loan
   nid?: string;
@@ -395,7 +399,7 @@ export interface Transaction {
   userId: string;
   userName: string;
   memberId: string;
-  type: 'deposit' | 'add_money' | 'remittance' | 'loan_repayment' | 'loan_disbursment' | 'coop_loan_apply' | 'interest' | 'telecom_recharge' | 'telecom_add_balance' | 'shop_purchase' | 'utility' | 'fee_payment' | 'balance_transfer' | 'received_transfer' | 'withdraw' | 'transfer' | 'qard_donation' | 'qard_loan_request' | 'qard_loan_disbursment' | 'qard_loan_repayment' | 'money_exchange' | 'qard_withdrawal' | 'coop_savings_deposit' | 'samity_deposit' | string;
+  type: 'deposit' | 'add_money' | 'remittance' | 'loan_repayment' | 'loan_disbursment' | 'coop_loan_apply' | 'interest' | 'telecom_recharge' | 'telecom_add_balance' | 'shop_purchase' | 'utility' | 'fee_payment' | 'balance_transfer' | 'received_transfer' | 'withdraw' | 'transfer' | 'qard_donation' | 'qard_loan_request' | 'qard_loan_disbursment' | 'qard_loan_repayment' | 'money_exchange' | 'qard_withdrawal' | 'coop_savings_deposit' | 'samity_deposit' | 'ad_reward' | string;
   typeLabel: string; // Bengali label of type
   amount: number;
   status: 'pending' | 'success' | 'failed' | 'approved' | 'rejected' | 'completed' | 'on_hold' | 'cancelled' | string;
@@ -481,6 +485,10 @@ export interface Transaction {
   reason?: string;
   payoutMethod?: string;
   payoutAccount?: string;
+  usdAmount?: number;
+  usdToBdtRate?: number;
+  mfsMethod?: string;
+  mfsNumber?: string;
 }
 
 export interface Notice {
@@ -1052,6 +1060,14 @@ export interface AppConfig {
     badgeText?: string;
     description?: string;
   }>;
+  admobConfig?: {
+    enabled?: boolean;
+    grossRewardPerAd?: number;
+    companyCommissionRate?: number;
+    interstitialDailyCap?: number;
+    usdToBdtRate?: number;
+    minWithdrawUsd?: number;
+  };
 }
 
 export interface Product {

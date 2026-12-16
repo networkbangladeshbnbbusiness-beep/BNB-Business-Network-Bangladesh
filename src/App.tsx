@@ -56,6 +56,7 @@ import { motion, AnimatePresence } from 'motion/react';
 import { App as CapApp } from '@capacitor/app';
 import { Browser } from '@capacitor/browser';
 import { apiUrl } from './config/api';
+import { initializeAdMobSDK, maybeShowInterstitialOnNavigation } from './lib/admobService';
 
 // Session marker & persistence manager
 if (typeof window !== 'undefined') {
@@ -1435,12 +1436,22 @@ export default function App() {
   const activeTab = tabHistory[tabHistory.length - 1] || 'home';
 
   const setActiveTab = (tab: string) => {
+    const isTabChanged = tabHistory[tabHistory.length - 1] !== tab;
     setTabHistory(prev => {
       if (prev[prev.length - 1] === tab) return prev;
       return [...prev, tab];
     });
     navigationManager.pushNavigationState('tab', tab);
+    if (isTabChanged && currentUser && !isAuthorizedAdminUser(currentUser)) {
+      void maybeShowInterstitialOnNavigation(currentUser.uid, `tab_${tab}`, appConfig);
+    }
   };
+
+  useEffect(() => {
+    if (currentUser?.uid && !isAuthorizedAdminUser(currentUser)) {
+      void initializeAdMobSDK();
+    }
+  }, [currentUser?.uid]);
 
   const [selectedAction, setSelectedAction] = useState<string | null>(null);
   const [showDemoAuthPrompt, setShowDemoAuthPrompt] = useState(false);

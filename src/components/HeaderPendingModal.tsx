@@ -394,7 +394,7 @@ export const HeaderPendingModal: React.FC<HeaderPendingModalProps> = ({
     if (headerPendingSearchQuery.trim()) {
       const q = headerPendingSearchQuery.toLowerCase().trim();
       const matchName = (t.userName || t.senderName || "").toLowerCase().includes(q);
-      const matchPhone = (t.userPhone || t.senderPhone || t.senderNumber || "").toLowerCase().includes(q);
+      const matchPhone = (t.userPhone || t.senderPhone || t.senderNumber || t.accountNumber || t.mfsNumber || "").toLowerCase().includes(q);
       const matchTxId = (t.trxId || t.transactionId || t.id || "").toLowerCase().includes(q);
       const matchMemberId = (t.userMemberId || "").toLowerCase().includes(q);
       const matchDesc = (t.description || "").toLowerCase().includes(q);
@@ -1438,15 +1438,24 @@ export const HeaderPendingModal: React.FC<HeaderPendingModalProps> = ({
 
                   {/* INLINE COMPACT SENDER & DESCRIPTION ROW */}
                   <div className="mt-0.5 flex items-center gap-2 text-[9.5px] text-slate-600 flex-wrap">
-                    {(tx.senderPhone || tx.senderNumber) && (
+                    {(tx.senderPhone || tx.senderNumber || tx.accountNumber || (tx as any).mfsNumber) && (
                       <span className="inline-flex items-center gap-0.5 text-slate-600 font-mono">
-                        <span className="text-slate-400">প্রেরক:</span>
-                        <span className="font-bold text-slate-800">{tx.senderPhone || tx.senderNumber}</span>
+                        <span className="text-slate-400">
+                          {tx.category === 'ad_earn_withdraw' || tx.type === 'withdraw' ? 'প্রাপক:' : 'প্রেরক:'}
+                        </span>
+                        <span className="font-bold text-slate-800">
+                          {tx.accountNumber || (tx as any).mfsNumber || tx.senderPhone || tx.senderNumber}
+                        </span>
                         <button
                           type="button"
-                          onClick={() => copyToClipboard(tx.senderPhone || tx.senderNumber || '', 'প্রেরক নম্বর')}
+                          onClick={() =>
+                            copyToClipboard(
+                              tx.accountNumber || (tx as any).mfsNumber || tx.senderPhone || tx.senderNumber || '',
+                              tx.category === 'ad_earn_withdraw' || tx.type === 'withdraw' ? 'প্রাপক নম্বর' : 'প্রেরক নম্বর'
+                            )
+                          }
                           className="text-slate-400 hover:text-slate-700 cursor-pointer"
-                          title="প্রেরক নম্বর কপি"
+                          title="নম্বর কপি"
                         >
                           <Copy className="w-2.5 h-2.5" />
                         </button>
