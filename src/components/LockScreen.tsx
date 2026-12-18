@@ -170,6 +170,7 @@ export default function LockScreen({
   const [pin, setPin] = useState('');
   const pinRef = useRef('');
   const prefetchedUserDocRef = useRef<any>(user || null);
+  const [liveLockUser, setLiveLockUser] = useState<User>(user);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
@@ -178,18 +179,23 @@ export default function LockScreen({
   useEffect(() => {
     if (user) {
       prefetchedUserDocRef.current = { ...(prefetchedUserDocRef.current || {}), ...user };
+      setLiveLockUser((prev) => ({ ...(prev || {}), ...user }));
     }
     if (!user?.uid) return;
     let isMounted = true;
     const userRef = doc(db, 'users', user.uid);
     getDoc(userRef).then((snap) => {
       if (isMounted && snap.exists()) {
-        prefetchedUserDocRef.current = { ...user, ...snap.data(), uid: user.uid };
+        const merged = { ...user, ...snap.data(), uid: user.uid };
+        prefetchedUserDocRef.current = merged;
+        setLiveLockUser(merged);
       }
     }).catch(() => {});
     const unsub = onSnapshot(userRef, (snap) => {
       if (isMounted && snap.exists()) {
-        prefetchedUserDocRef.current = { ...user, ...snap.data(), uid: user.uid };
+        const merged = { ...user, ...snap.data(), uid: user.uid };
+        prefetchedUserDocRef.current = merged;
+        setLiveLockUser(merged);
       }
     }, () => {});
     return () => {
@@ -198,7 +204,7 @@ export default function LockScreen({
     };
   }, [user?.uid]);
 
-  const effectiveLockUser = prefetchedUserDocRef.current || user;
+  const effectiveLockUser = liveLockUser || prefetchedUserDocRef.current || user;
   const isOfficialAdminUnlock = Boolean(isOfficialAdminUser(user) && !isLogoutMode);
   const lockActionType = isLogoutMode
     ? 'logout_unlock'

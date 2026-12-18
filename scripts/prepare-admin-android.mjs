@@ -100,7 +100,9 @@ function migrateJavaSources() {
           code = code
             .replace(/^package\s+com\.bnb\.business\.network(\.[a-zA-Z0-9_.]+)?\s*;/m, `package ${ADMIN_APP_ID}$1;`)
             .replace(/com\.bnb\.business\.network\./g, `${ADMIN_APP_ID}.`)
-            .replace(/bnb_native_prefs/g, 'bnb_admin_native_prefs');
+            .replace(/bnb_native_prefs/g, 'bnb_admin_native_prefs')
+            .replace(/bnb_native_bio_prefs/g, 'bnb_admin_native_bio_prefs')
+            .replace(/bnb_admob_prefs/g, 'bnb_admin_admob_prefs');
           fs.writeFileSync(destPath, code, 'utf8');
         } else {
           fs.copyFileSync(srcPath, destPath);

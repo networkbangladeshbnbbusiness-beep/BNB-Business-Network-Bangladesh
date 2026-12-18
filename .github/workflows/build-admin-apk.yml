@@ -48,11 +48,15 @@ jobs:
         run: |
           node scripts/prepare-admin-android.mjs
           ls -la android/app/src/main/java/com/bnb/business/admin/
+          grep -q 'applicationId "com.bnb.business.admin"' android/app/build.gradle
+          test -f android/app/src/main/java/com/bnb/business/admin/NativeBiometricPlugin.java
 
       - name: Sync Capacitor Android (Admin Variant)
         run: npx cap sync android
 
       - name: Setup Release Keystore for Admin APK
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.ADMIN_KEYSTORE_PASSWORD || secrets.KEYSTORE_PASSWORD || 'almayadin123' }}
         run: |
           mkdir -p android/app
           if [ -n "${{ secrets.ADMIN_RELEASE_KEYSTORE_BASE64 }}" ]; then
@@ -68,12 +72,16 @@ jobs:
             keytool -genkeypair -v -keystore android/app/release.keystore -alias almayadin -keypass almayadin123 -storepass almayadin123 -validity 10000 -dname "CN=BNB Admin Panel, O=BNB, C=BD" -keyalg RSA -keysize 2048 -storetype PKCS12
           fi
           echo "=== Keystore Verification ==="
-          keytool -list -v -keystore android/app/release.keystore -storepass "${KEYSTORE_PASSWORD:-almayadin123}" | head -n 15 || true
+          keytool -list -v -keystore android/app/release.keystore -storepass "$KEYSTORE_PASSWORD" | head -n 15
 
       - name: Grant Execute Permission to Gradle Wrapper
         run: chmod +x android/gradlew
 
       - name: Build Signed Standalone Admin APK
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.ADMIN_KEYSTORE_PASSWORD || secrets.KEYSTORE_PASSWORD || 'almayadin123' }}
+          KEY_ALIAS: ${{ secrets.ADMIN_KEY_ALIAS || secrets.KEY_ALIAS || 'almayadin' }}
+          KEY_PASSWORD: ${{ secrets.ADMIN_KEY_PASSWORD || secrets.KEY_PASSWORD || 'almayadin123' }}
         run: |
           cd android
           echo "=== Building Signed Standalone Admin Panel APK ==="

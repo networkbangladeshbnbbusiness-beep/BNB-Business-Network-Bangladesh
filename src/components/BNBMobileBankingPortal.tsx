@@ -17,7 +17,7 @@ import { getSessionAuthHeaders, emitSessionInvalidated } from '../lib/sessionGua
 import { verifyUserPin, verifyUserPinWithServer, convertBengaliToEnglishDigits } from '../lib/memberUtils';
 import { processSendMoneyServer } from '../lib/walletLedger';
 import { DEFAULT_REAL_PAYMENT_BANKS } from '../lib/config';
-import { hasRealBiometricEnrolled, verifyRealBiometric, consumeServerActionToken } from '../lib/biometricAuth';
+import { hasRealBiometricEnrolled, isDeviceBiometricReadyForUser, verifyRealBiometric, consumeServerActionToken } from '../lib/biometricAuth';
 import { BiometricStatusNotice } from './BiometricAutoTrigger';
 
 interface BNBMobileBankingPortalProps {
@@ -104,7 +104,8 @@ export const BNBMobileBankingPortal: React.FC<BNBMobileBankingPortalProps> = ({
   ): Promise<{ ok: boolean; actionToken?: string; error?: string }> => {
     const cleanPin = convertBengaliToEnglishDigits(enteredPin || '').replace(/\D/g, '').trim();
     if (!cleanPin) {
-      if (!hasRealBiometricEnrolled(user)) {
+      const bioReady = await isDeviceBiometricReadyForUser(user);
+      if (!bioReady) {
         return { ok: false, error: 'লেনদেন সম্পন্ন করতে ৪ সংখ্যার ওয়ালেট পিন প্রদান করুন।' };
       }
       setPortalBioChecking(true);
@@ -2561,24 +2562,41 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
       setErrorMsg('দুঃখিত! আপনার ভার্চুয়াল কার্ডটি লক বা নিষ্ক্রিয় রয়েছে। অনুগ্রহ করে কার্ড আনলক করুন।');
       return;
     }
+    if ((appConfig as any)?.billPayActive === false) {
+      setErrorMsg('দুঃখিত! ইউটিলিটি বিল পে সার্ভিস বর্তমানে সাময়িকভাবে বন্ধ রয়েছে।');
+      return;
+    }
 
     const amountNum = Number(billAmount);
     if (!selectedBillProvider) {
       setErrorMsg('অনুগ্রহ করে একটি বিল প্রদানকারী প্রতিষ্ঠান নির্বাচন করুন।');
       return;
     }
-    if (!billAccNo) {
+    if (!billAccNo.trim()) {
       setErrorMsg('বিল একাউন্ট / মিটার / কাস্টমার নম্বর দিন।');
       return;
     }
-    if (!billAmount || amountNum <= 0) {
-      setErrorMsg('সঠিক টাকার পরিমাণ দিন।');
+    const minBillLimit = Math.max(1, Number((appConfig as any)?.billPayMinLimit) || 10);
+    const maxBillLimit = Math.max(minBillLimit, Number((appConfig as any)?.billPayMaxLimit) || 100000);
+    if (!billAmount || !Number.isFinite(amountNum) || amountNum < minBillLimit) {
+      setErrorMsg(`সর্বনিম্ন বিল পরিমাণ ৳${minBillLimit} টাকা হতে হবে।`);
       return;
     }
+    if (amountNum > maxBillLimit) {
+      setErrorMsg(`সর্বোচ্চ বিল পরিমাণ ৳${maxBillLimit.toLocaleString('en-US')} টাকার বেশি হতে পারবে না।`);
+      return;
+    }
+    const serviceFee = Math.max(0, Number((appConfig as any)?.billPayServiceFee) || 0);
+    const totalDeducted = amountNum + serviceFee;
+    if (getEffectiveBalance(user) < totalDeducted) {
+      setErrorMsg(`আপনার ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই! (প্রয়োজন ৳${totalDeducted.toLocaleString('en-US')})`);
+      return;
+    }
+
     const billAuth = await verifyPortalUserActionAuth(
       securityPin,
       'portal_bill_pay',
-      { provider: selectedBillProvider.name, billAccNo, amount: amountNum },
+      { provider: selectedBillProvider.name, billAccNo: billAccNo.trim(), amount: amountNum },
       true
     );
     if (!billAuth.ok) {
@@ -2586,54 +2604,95 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
       return;
     }
 
-     // Instant zero-delay response ⚡
-    setSuccessMsg('আপনার বিল পেমেন্ট রিকোয়েস্ট সফলভাবে সাবমিট হয়েছে!');
-    setBillAmount('');
-    setBillAccNo('');
-    setBillImage('');
-    setSelectedBillProvider(null);
-    setSecurityPin('');
+    const cleanAcc = billAccNo.trim();
+    const nowIso = new Date().toISOString();
+    setLoading(true);
+    try {
+      const userRef = doc(db, 'users', user.uid);
+      await runTransaction(db, async (tx) => {
+        const uSnap = await tx.get(userRef);
+        if (!uSnap.exists()) throw new Error('অ্যাকাউন্ট পাওয়া যায়নি।');
+        const liveBal = getEffectiveBalance(uSnap.data());
+        if (liveBal < totalDeducted) {
+          throw new Error(`আপনার ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই! (প্রয়োজন ৳${totalDeducted.toLocaleString('en-US')})`);
+        }
+        const postBalance = Math.max(0, liveBal - totalDeducted);
+        tx.update(userRef, {
+          balance: postBalance,
+          mainBalance: postBalance,
+          updatedAt: nowIso
+        });
 
-    Promise.all([
-      addDoc(collection(db, 'transactions'), {
-        userId: user.uid,
-        userName: user.name || '',
-        userPhone: user.phone || '',
-        memberId: user.memberId || '',
-        amount: amountNum,
-        type: 'bill_pay',
-        typeLabel: 'ইউটিলিটি বিল',
-        status: 'pending',
-        paymentMethod: selectedBillProvider.name,
-        phone: billAccNo,
-        billImage: billImage || '',
-        createdAt: new Date().toISOString(),
-        description: `${selectedBillProvider.label} (${billAccNo}) এর ${billMonth} মাসের বিল ৳${amountNum.toLocaleString('en-US')} পরিশোধের আবেদন (পেন্ডিং)`
-      }),
-      addDoc(collection(db, 'admin_notifications'), {
-        title: '⚡ নতুন ইউটিলিটি বিল পে আবেদন',
-        message: `${user.name || 'সদস্য'} (${user.memberId || 'N/A'}) ${selectedBillProvider.name} এর ৳${amountNum.toLocaleString('en-US')} টাকা বিল পেমেন্ট রিকোয়েস্ট করেছেন (হিসাব/মিটার: ${billAccNo})।`,
-        userId: user.uid,
-        userName: user.name || '',
-        memberId: user.memberId || '',
-        userPhone: user.phone || '',
-        amount: amountNum,
-        type: 'bill_pay',
-        read: false,
-        createdAt: new Date().toISOString()
-      }).catch(e => console.warn('Admin notif error:', e)),
-      addDoc(collection(db, 'user_notifications'), {
-        userId: user.uid,
-        title: 'বিল পেমেন্ট রিকোয়েস্ট সাবমিট হয়েছে',
-        message: `${selectedBillProvider.label} এর ৳${amountNum.toLocaleString('en-US')} বিল পরিশোধের রিকোয়েস্টটি সাবমিট হয়েছে। এডমিন ভেরিফাই করে পে করবে।`,
-        read: false,
-        createdAt: new Date().toISOString()
-      })
-    ]).then(() => {
+        const txRef = doc(collection(db, 'transactions'));
+        tx.set(txRef, {
+          id: txRef.id,
+          userId: user.uid,
+          userName: user.name || '',
+          userPhone: user.phone || '',
+          memberId: user.memberId || '',
+          amount: amountNum,
+          charge: serviceFee,
+          serviceFee,
+          totalDeducted,
+          balanceDeducted: true,
+          postBalance,
+          type: 'bill_pay',
+          typeLabel: 'ইউটিলিটি বিল',
+          category: 'utility',
+          billCategory: billCategory || 'utility',
+          providerName: selectedBillProvider.name,
+          billerName: selectedBillProvider.label,
+          paymentMethod: selectedBillProvider.name,
+          accountNumber: cleanAcc,
+          meterNumber: cleanAcc,
+          billMonth,
+          phone: cleanAcc,
+          billImage: billImage || '',
+          status: 'pending',
+          createdAt: nowIso,
+          description: `${selectedBillProvider.label} (${cleanAcc}) এর ${billMonth} মাসের বিল ৳${amountNum.toLocaleString('en-US')} পরিশোধের আবেদন (পেন্ডিং)`
+        });
+      });
+
+      await Promise.all([
+        addDoc(collection(db, 'admin_notifications'), {
+          title: '⚡ নতুন ইউটিলিটি বিল পে আবেদন',
+          message: `${user.name || 'সদস্য'} (${user.memberId || 'N/A'}) ${selectedBillProvider.name} এর ৳${amountNum.toLocaleString('en-US')} টাকা বিল পেমেন্ট রিকোয়েস্ট করেছেন (হিসাব/মিটার: ${cleanAcc})।`,
+          userId: user.uid,
+          userName: user.name || '',
+          memberId: user.memberId || '',
+          userPhone: user.phone || '',
+          accountNumber: cleanAcc,
+          providerName: selectedBillProvider.name,
+          amount: amountNum,
+          type: 'bill_pay',
+          read: false,
+          createdAt: nowIso
+        }).catch(e => console.warn('Admin notif error:', e)),
+        addDoc(collection(db, 'user_notifications'), {
+          userId: user.uid,
+          title: 'বিল পেমেন্ট রিকোয়েস্ট সাবমিট হয়েছে',
+          body: `${selectedBillProvider.label} (${cleanAcc}) এর ৳${amountNum.toLocaleString('en-US')} বিল পরিশোধের রিকোয়েস্টটি সাবমিট হয়েছে। এডমিন ভেরিফাই করে পে করবে।`,
+          message: `${selectedBillProvider.label} (${cleanAcc}) এর ৳${amountNum.toLocaleString('en-US')} বিল পরিশোধের রিকোয়েস্টটি সাবমিট হয়েছে। এডমিন ভেরিফাই করে পে করবে।`,
+          category: 'utility',
+          read: false,
+          createdAt: nowIso
+        }).catch(() => {})
+      ]);
+
+      setSuccessMsg('আপনার বিল পেমেন্ট রিকোয়েস্ট সফলভাবে সাবমিট হয়েছে!');
+      setBillAmount('');
+      setBillAccNo('');
+      setBillImage('');
+      setSelectedBillProvider(null);
+      setSecurityPin('');
       if (syncLiveProfile) syncLiveProfile();
-    }).catch((err) => {
-      console.error("Background bill pay error:", err);
-    });
+    } catch (err: any) {
+      console.error("Bill pay error:", err);
+      setErrorMsg(err?.message || 'বিল পেমেন্ট সাবমিট করতে সমস্যা হয়েছে। আবার চেষ্টা করুন।');
+    } finally {
+      setLoading(false);
+    }
   };
 
    // Bill Providers static data list

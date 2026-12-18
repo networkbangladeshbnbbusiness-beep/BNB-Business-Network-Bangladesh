@@ -9234,6 +9234,11 @@ function AdminPanelContent(props: AdminPanelProps) {
       } else if (tx.type === 'telecom_recharge') {
         notifTitle = '📱 মোবাইল রিচার্জ সফল';
         notifBody = `আপনার ৳${tx.amount.toLocaleString('en-US')} মোবাইল রিচার্জ সফলভাবে সম্পন্ন করা হয়েছে।`;
+      } else if (tx.type === ('bill_pay' as any)) {
+        const prov = (tx as any).providerName || (tx as any).billerName || tx.paymentMethod || 'ইউটিলিটি';
+        const acc = tx.accountNumber || (tx as any).meterNumber || (tx as any).phone || '';
+        notifTitle = '💡 ইউটিলিটি বিল সফলভাবে পরিশোধিত!';
+        notifBody = `আপনার ${prov} বিল${acc ? ` (হিসাব নং: ${acc})` : ''} ৳${approvedAmount.toLocaleString('en-US')} সফলভাবে পরিশোধিত হয়েছে।`;
       } else if (tx.type === 'remittance' || tx.category === 'remittance') {
         notifTitle = '💸 প্রবাসী রেমিট্যান্স বিতরণ ও পেমেন্ট সম্পন্ন';
         const benefInfo = tx.beneficiaryName ? `প্রাপক: ${tx.beneficiaryName} (${tx.beneficiaryBankName || ''} - ${tx.beneficiaryAccountNo || ''})` : '';
@@ -9407,11 +9412,16 @@ function AdminPanelContent(props: AdminPanelProps) {
           } : u));
         }
 
+        const billWasDeducted =
+          targetTx.type === ('bill_pay' as any) &&
+          (targetTx as any).balanceDeducted !== false &&
+          ((targetTx as any).balanceDeducted === true || Number(targetTx.totalDeducted) > 0 || (targetTx as any).postBalance !== undefined);
+
         const isDeductedType = 
           (targetTx.type === 'withdraw' && !isSamityWithdrawal) || 
           targetTx.type === 'balance_transfer' || 
           targetTx.type === 'telecom_recharge' || 
-          targetTx.type === 'bill_pay' as any ||
+          billWasDeducted ||
           (targetTx.type === 'coop_savings_deposit' as any && (
             targetTx.paymentMethod === 'Main Balance' || 
             targetTx.paymentMethod === 'BNB Wallet' || 
@@ -9453,7 +9463,9 @@ function AdminPanelContent(props: AdminPanelProps) {
           notifBody = `আপনার ৳${(targetTx.amount || 0).toLocaleString('en-US')} মোবাইল রিচার্জের আবেদনটি বাতিল করা হয়েছে। ৳${actualRefundAmt.toLocaleString('en-US')} ওয়ালেট ব্যালেন্সে রিফান্ড করা হয়েছে।\nকারণ: ${finalReason}`;
         } else if (targetTx.type === 'bill_pay' as any) {
           notifTitle = '❌ বিল পরিশোধ বাতিল';
-          notifBody = `আপনার ${targetTx.typeLabel || 'ইউটিলিটি বিল'} পরিশোধের আবেদনটি বাতিল করা হয়েছে। ৳${(targetTx.amount || 0).toLocaleString('en-US')} আপনার ওয়ালেট ব্যালেন্সে রিফান্ড করা হয়েছে।\nকারণ: ${finalReason}`;
+          notifBody = wasRefunded
+            ? `আপনার ${targetTx.typeLabel || 'ইউটিলিটি বিল'} পরিশোধের আবেদনটি বাতিল করা হয়েছে। ৳${actualRefundAmt.toLocaleString('en-US')} আপনার ওয়ালেট ব্যালেন্সে রিফান্ড করা হয়েছে।\nকারণ: ${finalReason}`
+            : `আপনার ${targetTx.typeLabel || 'ইউটিলিটি বিল'} পরিশোধের আবেদনটি বাতিল করা হয়েছে।\nকারণ: ${finalReason}`;
         } else if (targetTx.category === 'ad_earn_withdraw') {
           notifTitle = '❌ অ্যাড ইনকাম উইথড্র বাতিল ও রিফান্ড';
           notifBody = `আপনার ৳${actualRefundAmt.toFixed(2)} অ্যাড ইনকাম উইথড্র আবেদনটি বাতিল করে ব্যালেন্স ও অ্যাড ইনকামে রিফান্ড করা হয়েছে।\nকারণ: ${finalReason}`;

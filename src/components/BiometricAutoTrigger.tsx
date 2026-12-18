@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { User } from '../types';
 import {
   BiometricVerifyResult,
-  hasRealBiometricEnrolled,
+  isDeviceBiometricReadyForUser,
   verifyRealBiometric
 } from '../lib/biometricAuth';
 import { getStoredLanguage } from '../lib/i18n';
@@ -45,7 +45,9 @@ export function useBiometricAutoPrompt({
   const runPrompt = useCallback(async () => {
     const u = userRef.current;
     if (!u?.uid || isRunningRef.current) return;
-    if (!hasRealBiometricEnrolled(u)) {
+
+    const ready = await isDeviceBiometricReadyForUser(u);
+    if (!ready) {
       setEnrolled(false);
       return;
     }
@@ -66,6 +68,9 @@ export function useBiometricAutoPrompt({
         setErrorMsg('');
         await onVerifiedRef.current(res);
       } else {
+        if (res.unsupported) {
+          setEnrolled(false);
+        }
         setErrorMsg(res.message || 'ফিঙ্গারপ্রিন্ট যাচাই সম্পন্ন হয়নি। অনুগ্রহ করে ৪ সংখ্যার পিন দিন।');
       }
     } catch {
@@ -76,26 +81,36 @@ export function useBiometricAutoPrompt({
     }
   }, [actionType, isAdminUnlock, firebaseAuthUid]);
 
+  const credCount = Array.isArray(user?.biometricCredentials) ? user.biometricCredentials.length : 0;
+
   useEffect(() => {
+    let cancelled = false;
+
     if (!active || !user?.uid) {
       hasAutoTriggeredRef.current = false;
       setErrorMsg('');
       setChecking(false);
-      setEnrolled(hasRealBiometricEnrolled(user));
+      setEnrolled(false);
       return;
     }
 
-    const canUseBio = hasRealBiometricEnrolled(user);
-    setEnrolled(canUseBio);
+    isDeviceBiometricReadyForUser(user).then((ready) => {
+      if (cancelled) return;
+      setEnrolled(ready);
+      if (ready && !hasAutoTriggeredRef.current) {
+        hasAutoTriggeredRef.current = true;
+        setTimeout(() => {
+          if (!cancelled) {
+            runPrompt();
+          }
+        }, 120);
+      }
+    });
 
-    if (canUseBio && !hasAutoTriggeredRef.current) {
-      hasAutoTriggeredRef.current = true;
-      const timer = setTimeout(() => {
-        runPrompt();
-      }, 150);
-      return () => clearTimeout(timer);
-    }
-  }, [active, user?.uid, user?.biometricsEnabled, runPrompt]);
+    return () => {
+      cancelled = true;
+    };
+  }, [active, user?.uid, user?.biometricsEnabled, credCount, runPrompt]);
 
   return {
     enrolled,

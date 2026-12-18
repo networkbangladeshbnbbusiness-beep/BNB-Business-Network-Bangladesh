@@ -22,6 +22,7 @@ import {
   getLocalDeviceBiometricCredentialId,
   clearLocalBiometricCache,
   hasRealBiometricEnrolled,
+  isDeviceBiometricReadyForUser,
   BiometricSupportInfo
 } from '../lib/biometricAuth';
 import { useBiometricAutoPrompt, BiometricStatusNotice } from './BiometricAutoTrigger';
@@ -151,6 +152,9 @@ export const DrawerMenu = React.memo(function DrawerMenu({
   const [biometricEnabledLocal, setBiometricEnabledLocal] = useState<boolean>(() =>
     hasRealBiometricEnrolled(user)
   );
+  const [thisDeviceBiometricReady, setThisDeviceBiometricReady] = useState<boolean>(() =>
+    Boolean(getLocalDeviceBiometricCredentialId(user?.uid))
+  );
   const [changePinActionToken, setChangePinActionToken] = useState('');
   const [twoStepActionToken, setTwoStepActionToken] = useState('');
   const [deleteActionToken, setDeleteActionToken] = useState('');
@@ -270,8 +274,14 @@ export const DrawerMenu = React.memo(function DrawerMenu({
   useEffect(() => {
     if (activePage === 'security' && securityView === 'biometric') {
       setBiometricChecking(true);
-      checkBiometricHardwareSupport(lang)
-        .then((info) => setBiometricSupport(info))
+      Promise.all([
+        checkBiometricHardwareSupport(lang),
+        isDeviceBiometricReadyForUser(user)
+      ])
+        .then(([info, ready]) => {
+          setBiometricSupport(info);
+          setThisDeviceBiometricReady(ready);
+        })
         .catch(() =>
           setBiometricSupport({
             supported: false,
@@ -281,7 +291,7 @@ export const DrawerMenu = React.memo(function DrawerMenu({
         )
         .finally(() => setBiometricChecking(false));
     }
-  }, [activePage, securityView, lang]);
+  }, [activePage, securityView, lang, user?.uid, user?.biometricCredentials]);
 
   // Fetch live logged-in devices list for the account owner
   const fetchActiveDevices = async () => {
@@ -436,6 +446,7 @@ export const DrawerMenu = React.memo(function DrawerMenu({
       const res = await registerRealBiometric(user, lang);
       if (res.success) {
         setBiometricEnabledLocal(true);
+        setThisDeviceBiometricReady(true);
         setFeedback({ type: 'success', message: res.message });
       } else {
         setFeedback({ type: 'error', message: res.message });
@@ -453,6 +464,9 @@ export const DrawerMenu = React.memo(function DrawerMenu({
         actionType: 'biometric_test',
         actionPayload: { uid: user.uid }
       });
+      if (res.unsupported) {
+        setThisDeviceBiometricReady(false);
+      }
       setFeedback({ type: res.verified ? 'success' : 'error', message: res.message });
     } finally {
       setIsSubmitting(false);
@@ -463,9 +477,15 @@ export const DrawerMenu = React.memo(function DrawerMenu({
     setFeedback(null);
     setIsSubmitting(true);
     try {
+      const localId = getLocalDeviceBiometricCredentialId(user?.uid);
       const res = await disableRealBiometric(user, lang, credentialId);
-      if (res.success && (!credentialId || Number(res.remainingCount || 0) === 0)) {
-        setBiometricEnabledLocal(false);
+      if (res.success) {
+        if (!credentialId || credentialId === localId || Number(res.remainingCount || 0) === 0) {
+          setThisDeviceBiometricReady(false);
+        }
+        if (!credentialId || Number(res.remainingCount || 0) === 0) {
+          setBiometricEnabledLocal(false);
+        }
       }
       setFeedback({ type: res.success ? 'success' : 'error', message: res.message });
     } finally {
@@ -1411,7 +1431,7 @@ export const DrawerMenu = React.memo(function DrawerMenu({
                   )}
 
                   <div className="space-y-2.5 pt-1">
-                    {!getLocalDeviceBiometricCredentialId(user?.uid) && (
+                    {!thisDeviceBiometricReady && (
                       <button
                         type="button"
                         disabled={isSubmitting || biometricChecking || !biometricSupport?.supported}
@@ -1424,15 +1444,17 @@ export const DrawerMenu = React.memo(function DrawerMenu({
                     )}
                     {biometricEnabledLocal && (
                       <>
-                        <button
-                          type="button"
-                          disabled={isSubmitting || !biometricSupport?.supported}
-                          onClick={handleTestBiometric}
-                          className="w-full py-3.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-black transition cursor-pointer disabled:opacity-50 flex items-center justify-center gap-2"
-                        >
-                          {isSubmitting && <RefreshCw className="w-4 h-4 animate-spin" />}
-                          <span>{i18nT('biometricTestBtn', lang)}</span>
-                        </button>
+                        {thisDeviceBiometricReady && (
+                          <button
+                            type="button"
+                            disabled={isSubmitting || !biometricSupport?.supported}
+                            onClick={handleTestBiometric}
+                            className="w-full py-3.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-black transition cursor-pointer disabled:opacity-50 flex items-center justify-center gap-2"
+                          >
+                            {isSubmitting && <RefreshCw className="w-4 h-4 animate-spin" />}
+                            <span>{i18nT('biometricTestBtn', lang)}</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           disabled={isSubmitting}

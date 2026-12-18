@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { db } from '../../lib/firebase';
 import { 
   collection, 
@@ -6,9 +6,9 @@ import {
   updateDoc, 
   addDoc, 
   serverTimestamp, 
-  increment 
+  runTransaction 
 } from 'firebase/firestore';
-import { User, Transaction, AppConfig } from '../../types';
+import { User, Transaction, AppConfig, getEffectiveBalance } from '../../types';
 import { 
   Receipt, 
   Lightbulb, 
@@ -58,8 +58,8 @@ export default function AdminBillPaySection({
   users,
   transactions,
   appConfig,
-  requestAlert = (title, msg) => alert(`${title}: ${msg}`),
-  requestConfirm = async (title, msg) => window.confirm(`${title}\n${msg}`),
+  requestAlert = () => {},
+  requestConfirm,
   isMasterAdmin = true
 }: AdminBillPaySectionProps) {
   const [activeSubTab, setActiveSubTab] = useState<'requests' | 'archive' | 'settings'>('requests');
@@ -96,6 +96,22 @@ export default function AdminBillPaySection({
     (appConfig as any)?.billPayPolicy || '১. বিলের সঠিক একাউন্ট নম্বর ও কপি যাচাই করে সাবমিট করুন।\n২. বিল অনুমোদিত হলে ডিজিটাল রসিদ জেনারেট হবে।\n৩. বিল বাতিল হলে টাকা স্বয়ংক্রিয়ভাবে মূল ওয়ালেটে রিফান্ড করা হয়।'
   );
 
+  useEffect(() => {
+    setBillPayActive((appConfig as any)?.billPayActive !== false);
+    setServiceFee(String((appConfig as any)?.billPayServiceFee ?? '0'));
+    setMinBillLimit(String((appConfig as any)?.billPayMinLimit ?? '50'));
+    setMaxBillLimit(String((appConfig as any)?.billPayMaxLimit ?? '100000'));
+    if ((appConfig as any)?.billPayTicker) setBillTicker((appConfig as any).billPayTicker);
+    if ((appConfig as any)?.billPayPolicy) setBillPolicyText((appConfig as any).billPayPolicy);
+  }, [
+    (appConfig as any)?.billPayActive,
+    (appConfig as any)?.billPayServiceFee,
+    (appConfig as any)?.billPayMinLimit,
+    (appConfig as any)?.billPayMaxLimit,
+    (appConfig as any)?.billPayTicker,
+    (appConfig as any)?.billPayPolicy
+  ]);
+
   // Filter Utility Bill Transactions
   const billTransactions = useMemo(() => {
     return transactions.filter(t => {
@@ -121,19 +137,18 @@ export default function AdminBillPaySection({
   const filteredBills = useMemo(() => {
     return billTransactions.filter(t => {
       if (statusFilter !== 'all' && t.status !== statusFilter) return false;
+      const resolvedProv = (t.providerName || (t as any).billerName || t.paymentMethod || t.senderName || '').toLowerCase();
+      const resolvedCat = (t.billCategory || (t as any).subCategory || '').toLowerCase();
       if (categoryFilter !== 'all') {
-        const cat = (t.billCategory || (t as any).subCategory || '').toLowerCase();
-        const pName = (t.providerName || t.senderName || '').toLowerCase();
-        if (!cat.includes(categoryFilter) && !pName.includes(categoryFilter)) return false;
+        if (!resolvedCat.includes(categoryFilter) && !resolvedProv.includes(categoryFilter)) return false;
       }
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase();
-        const acc = (t.accountNumber || t.meterNumber || (t as any).billAccount || '').toLowerCase();
+        const acc = (t.accountNumber || t.meterNumber || (t as any).billAccount || t.phone || '').toLowerCase();
         const uPhone = (t.userPhone || t.phoneNumber || t.recipientNumber || '').toLowerCase();
         const uName = (t.userName || '').toLowerCase();
         const trx = (t.trxId || t.id || '').toLowerCase();
-        const prov = (t.providerName || '').toLowerCase();
-        return acc.includes(q) || uPhone.includes(q) || uName.includes(q) || trx.includes(q) || prov.includes(q);
+        return acc.includes(q) || uPhone.includes(q) || uName.includes(q) || trx.includes(q) || resolvedProv.includes(q);
       }
       return true;
     });
@@ -164,29 +179,34 @@ export default function AdminBillPaySection({
 
   // Approve Bill Request
   const handleApproveBill = async (tx: Transaction) => {
-    const prov = (tx as any).providerName || 'ইউটিলিটি';
-    const acc = tx.accountNumber || (tx as any).meterNumber || (tx as any).billAccount || 'N/A';
+    const prov = tx.providerName || (tx as any).billerName || tx.paymentMethod || 'ইউটিলিটি';
+    const acc = tx.accountNumber || tx.meterNumber || (tx as any).billAccount || tx.phone || 'N/A';
     const doApprove = async () => {
       setActionLoadingId(tx.id);
       try {
-        // 1. Update Transaction
+        const nowIso = new Date().toISOString();
         await updateDoc(doc(db, 'transactions', tx.id), {
           status: 'success',
+          isApproved: true,
           processedBy: 'admin',
+          approvedAt: nowIso,
+          updatedAt: nowIso,
           processedAt: serverTimestamp(),
           gatewayMessage: 'এডমিন কর্তৃক বিলটি ভেরিফাই ও সফলভাবে পরিশোধ করা হয়েছে'
         });
 
-        // 2. Dispatch User Notification
         if (tx.userId) {
+          const notifText = `আপনার ${prov} বিল (অ্যাকাউন্ট নং: ${acc}) ৳${(Number(tx.amount) || 0).toLocaleString('bn-BD')} সফলভাবে পরিশোধিত হয়েছে। ডিজিটাল রসিদ দেখতে রসিদ মেনুতে যান।`;
           await addDoc(collection(db, 'user_notifications'), {
             userId: tx.userId,
             title: '💡 ইউটিলিটি বিল সফলভাবে পরিশোধিত!',
-            message: `আপনার ${prov} বিল (অ্যাকাউন্ট নং: ${acc}) ৳${(Number(tx.amount) || 0).toLocaleString('bn-BD')} সফলভাবে পরিশোধিত হয়েছে। ডিজিটাল রসিদ দেখতে রসিদ মেনুতে যান।`,
+            body: notifText,
+            message: notifText,
             type: 'success',
             category: 'utility',
+            isTransactionHistory: true,
             read: false,
-            createdAt: serverTimestamp()
+            createdAt: nowIso
           });
         }
 
@@ -206,13 +226,11 @@ export default function AdminBillPaySection({
         doApprove
       );
     } else {
-      if (window.confirm(`আপনি কি নিশ্চিত যে ${prov} বিলের ৳${(Number(tx.amount) || 0).toLocaleString('bn-BD')} অনুমোদন ও পরিশোধ সম্পন্ন করতে চান?`)) {
-        await doApprove();
-      }
+      await doApprove();
     }
   };
 
-  // Reject Bill & Refund
+  // Reject Bill & Safe Atomic Refund
   const handleRejectBill = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!rejectingBillTx) return;
@@ -220,39 +238,81 @@ export default function AdminBillPaySection({
     const tx = rejectingBillTx;
     setActionLoadingId(tx.id);
     try {
-      const refundAmount = Number(tx.amount) || 0;
+      const txDocRef = doc(db, 'transactions', tx.id);
+      const nowIso = new Date().toISOString();
+      let refundedAmount = 0;
+      let wasDeducted = false;
 
-      // 1. Refund to User's Main Wallet
-      if (tx.userId && refundAmount > 0) {
-        const uDocRef = doc(db, 'users', tx.userId);
-        await updateDoc(uDocRef, {
-          balance: increment(refundAmount)
+      await runTransaction(db, async (t) => {
+        const txSnap = await t.get(txDocRef);
+        if (!txSnap.exists()) {
+          throw new Error('লেনদেনের তথ্য পাওয়া যায়নি।');
+        }
+        const liveTx = txSnap.data() as any;
+        if (liveTx.status === 'rejected' || liveTx.refunded === true) {
+          throw new Error('এই বিল আবেদনটি ইতিমধ্যে বাতিল করা হয়েছে।');
+        }
+
+        const hasDeductedFlag =
+          liveTx.balanceDeducted !== false &&
+          (liveTx.balanceDeducted === true || Number(liveTx.totalDeducted) > 0 || liveTx.postBalance !== undefined);
+
+        const candidateRefund = Number(liveTx.totalDeducted) || (Number(liveTx.amount) || 0) + (Number(liveTx.charge) || 0);
+
+        if (hasDeductedFlag && liveTx.userId && candidateRefund > 0) {
+          const uDocRef = doc(db, 'users', liveTx.userId);
+          const uSnap = await t.get(uDocRef);
+          if (uSnap.exists()) {
+            const curBal = getEffectiveBalance(uSnap.data());
+            const nextBal = curBal + candidateRefund;
+            t.update(uDocRef, {
+              balance: nextBal,
+              mainBalance: nextBal,
+              updatedAt: nowIso
+            });
+            wasDeducted = true;
+            refundedAmount = candidateRefund;
+          }
+        }
+
+        t.update(txDocRef, {
+          status: 'rejected',
+          isApproved: false,
+          rejectReason,
+          rejectionReason: rejectReason,
+          refunded: wasDeducted,
+          refundAmount: refundedAmount,
+          processedBy: 'admin',
+          updatedAt: nowIso,
+          processedAt: serverTimestamp()
         });
-      }
-
-      // 2. Update Transaction Status
-      await updateDoc(doc(db, 'transactions', tx.id), {
-        status: 'rejected',
-        rejectionReason: rejectReason,
-        refunded: true,
-        processedBy: 'admin',
-        processedAt: serverTimestamp()
       });
 
-      // 3. Dispatch Notification
       if (tx.userId) {
+        const provLabel = tx.providerName || (tx as any).billerName || tx.paymentMethod || 'ইউটিলিটি';
+        const notifText = wasDeducted
+          ? `আপনার ${provLabel} বিল আবেদনটি বাতিল করা হয়েছে। কারণ: "${rejectReason}"। বিলের ৳${refundedAmount.toLocaleString('bn-BD')} আপনার মূল ওয়ালেটে রিফান্ড করা হয়েছে।`
+          : `আপনার ${provLabel} বিল আবেদনটি বাতিল করা হয়েছে। কারণ: "${rejectReason}"।`;
+
         await addDoc(collection(db, 'user_notifications'), {
           userId: tx.userId,
-          title: '❌ বিল পেমেন্ট বাতিল ও টাকা রিফান্ড',
-          message: `আপনার ${tx.providerName || 'ইউটিলিটি'} বিল আবেদনটি বাতিল করা হয়েছে। কারণ: "${rejectReason}"। বিলের ৳${refundAmount.toLocaleString('bn-BD')} আপনার মূল ওয়ালেটে রিফান্ড করা হয়েছে।`,
+          title: wasDeducted ? '❌ বিল পেমেন্ট বাতিল ও টাকা রিফান্ড' : '❌ বিল পেমেন্ট বাতিল',
+          body: notifText,
+          message: notifText,
           type: 'error',
           category: 'utility',
+          isTransactionHistory: true,
           read: false,
-          createdAt: serverTimestamp()
+          createdAt: nowIso
         });
       }
 
-      requestAlert('সফল', 'বিল বাতিল হয়েছে এবং গ্রাহকের ওয়ালেটে টাকা ফেরত দেওয়া হয়েছে!');
+      requestAlert(
+        'সফল',
+        wasDeducted
+          ? 'বিল বাতিল হয়েছে এবং গ্রাহকের ওয়ালেটে টাকা ফেরত দেওয়া হয়েছে!'
+          : 'বিল আবেদনটি বাতিল করা হয়েছে!'
+      );
       setRejectingBillTx(null);
     } catch (e: any) {
       console.error('Error rejecting bill:', e);
@@ -524,7 +584,9 @@ export default function AdminBillPaySection({
                 const isSuccess = tx.status === 'success' || (tx.status as any) === 'approved';
                 const isRejected = (tx.status as any) === 'rejected' || (tx.status as any) === 'failed';
                 const u = users.find(usr => usr.uid === tx.userId || usr.phone === tx.userPhone);
-                const badge = getProviderBadge(tx.providerName, tx.billCategory);
+                const provDisplay = tx.providerName || (tx as any).billerName || tx.paymentMethod || 'ইউটিলিটি বিল';
+                const accDisplay = tx.accountNumber || tx.meterNumber || (tx as any).billAccount || tx.phone || 'উপলব্ধ নয়';
+                const badge = getProviderBadge(provDisplay, tx.billCategory);
                 const BadgeIcon = badge.icon;
                 const billPhoto = (tx as any).billImage || (tx as any).receiptUrl || (tx as any).attachmentUrl;
 
@@ -544,7 +606,7 @@ export default function AdminBillPaySection({
                         <div>
                           <div className="flex items-center gap-2 flex-wrap">
                             <h4 className="text-xs sm:text-sm font-black text-slate-900 leading-tight">
-                              {tx.providerName || (tx as any).billerName || 'ইউটিলিটি বিল'}
+                              {provDisplay}
                             </h4>
                             <span className={`px-2 py-0.5 rounded-md text-[10px] font-black border ${badge.color}`}>
                               {badge.label}
@@ -576,7 +638,7 @@ export default function AdminBillPaySection({
                       <div>
                         <span className="block text-[10px] text-slate-400 font-bold">মিটার / গ্রাহক হিসাব নম্বর</span>
                         <span className="font-black text-slate-800 font-mono text-xs select-all">
-                          {tx.accountNumber || tx.meterNumber || (tx as any).billAccount || 'উপলব্ধ নয়'}
+                          {accDisplay}
                         </span>
                       </div>
 
@@ -599,7 +661,10 @@ export default function AdminBillPaySection({
                     {isRejected && (tx as any).rejectionReason && (
                       <div className="bg-rose-50 text-rose-800 text-[11px] p-2 rounded-xl border border-rose-200 flex items-center gap-1.5 font-bold">
                         <AlertCircle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
-                        <span>বাতিলের কারণ: "{(tx as any).rejectionReason}" (টাকা মূল ওয়ালেটে রিফান্ড করা হয়েছে)</span>
+                        <span>
+                          বাতিলের কারণ: &quot;{(tx as any).rejectionReason}&quot;
+                          {(tx as any).refunded ? ' (টাকা মূল ওয়ালেটে রিফান্ড করা হয়েছে)' : ''}
+                        </span>
                       </div>
                     )}
 

@@ -2841,7 +2841,7 @@ async function startServer() {
     uid: string;
     actionType: string;
     actionPayload?: any;
-    method: 'webauthn' | 'pin';
+    method: 'webauthn' | 'android_biometric' | 'pin';
   }): Promise<{ actionToken: string; actionPayloadHash: string; expiresAt: number }> {
     const tokenId = `ACT_${crypto.randomBytes(24).toString('hex')}`;
     const now = Date.now();
@@ -3617,7 +3617,38 @@ async function startServer() {
     }
   });
 
-  // Production WebAuthn Biometrics via @simplewebauthn/server (5-minute single-use Firestore challenges)
+  const verifyAndroidBiometricSignature = (params: {
+    publicKeyBase64: string;
+    challenge: string;
+    signatureBase64: string;
+  }): { ok: boolean; normalizedPublicKeyBase64?: string; error?: string } => {
+    try {
+      const cleanPub = String(params.publicKeyBase64 || '').replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+      const cleanSig = String(params.signatureBase64 || '').replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+      if (!cleanPub || !cleanSig || !params.challenge) {
+        return { ok: false, error: 'missing_signature_or_key' };
+      }
+      const pubDer = Buffer.from(cleanPub, 'base64');
+      const sigDer = Buffer.from(cleanSig, 'base64');
+      if (pubDer.length < 32 || sigDer.length < 16) {
+        return { ok: false, error: 'malformed_key_or_signature' };
+      }
+      const keyObj = crypto.createPublicKey({ key: pubDer, format: 'der', type: 'spki' });
+      const curve = String(keyObj.asymmetricKeyDetails?.namedCurve || '').toLowerCase();
+      if (keyObj.asymmetricKeyType !== 'ec' || !['prime256v1', 'secp256r1', 'p-256'].includes(curve)) {
+        return { ok: false, error: 'unsupported_curve' };
+      }
+      const isValid = crypto.verify('sha256', Buffer.from(params.challenge, 'utf8'), keyObj, sigDer);
+      if (!isValid) {
+        return { ok: false, error: 'invalid_ecdsa_signature' };
+      }
+      return { ok: true, normalizedPublicKeyBase64: pubDer.toString('base64') };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || 'signature_verify_exception' };
+    }
+  };
+
+  // Production WebAuthn & Android Native Keystore Biometrics (5-minute single-use Firestore challenges)
   app.post('/api/biometric/challenge', async (req, res) => {
     try {
       await ensureServerFirestoreAuth();
@@ -3626,6 +3657,8 @@ async function startServer() {
       const uid = String(req.body?.uid || req.body?.userId || '').trim();
       const purposeRaw = String(req.body?.purpose || 'verify').trim();
       const purpose = (['register', 'verify', 'admin_unlock'].includes(purposeRaw) ? purposeRaw : 'verify') as 'register' | 'verify' | 'admin_unlock';
+      const mode = String(req.body?.mode || 'webauthn').trim() === 'native-android' ? 'native-android' : 'webauthn';
+      const requestedCredentialId = String(req.body?.credentialId || '').trim();
       const actionType = String(req.body?.actionType || (purpose === 'register' ? 'biometric_register' : purpose === 'admin_unlock' ? 'admin_unlock' : 'pin_unlock')).trim();
       const actionPayload = req.body?.actionPayload ?? {};
       const providedToken = String(req.headers['x-session-token'] || req.body?.activeSessionToken || '').trim();
@@ -3651,7 +3684,6 @@ async function startServer() {
         return res.status(403).json({ success: false, error: 'শুধুমাত্র অফিসিয়াল এডমিন এই অপারেশন চালাতে পারবেন।' });
       }
 
-      const { rpID, expectedRPIDs, expectedOrigins, rpName } = resolveWebAuthnConfig(req);
       const challengeId = `WCH_${crypto.randomBytes(20).toString('hex')}`;
       const now = Date.now();
       const expiresAt = now + 5 * 60 * 1000; // 5 minutes single-use expiry
@@ -3660,6 +3692,49 @@ async function startServer() {
       const storedCreds = Array.isArray(userData?.biometricCredentials)
         ? userData.biometricCredentials.filter((c: any) => c && typeof c.id === 'string' && typeof c.publicKey === 'string' && c.publicKey.length > 0)
         : [];
+
+      if (mode === 'native-android') {
+        const nativeCreds = storedCreds.filter((c: any) => c.keyType === 'android-ecdsa-spki');
+        if (purpose !== 'register') {
+          const hasMatchingNativeCred = requestedCredentialId
+            ? nativeCreds.some((c: any) => c.id === requestedCredentialId)
+            : nativeCreds.length > 0;
+          if (!hasMatchingNativeCred) {
+            return res.status(404).json({
+              success: false,
+              noCredentials: true,
+              error: 'এই ডিভাইসের ফিঙ্গারপ্রিন্ট নিবন্ধন পাওয়া যায়নি। ৪ সংখ্যার পিন ব্যবহার করুন।'
+            });
+          }
+        }
+
+        const nativeChallenge = crypto.randomBytes(32).toString('base64url');
+        await setDoc(doc(db, 'webauthn_challenges', challengeId), {
+          challengeId,
+          challenge: nativeChallenge,
+          uid,
+          purpose,
+          mode: 'native-android',
+          actionType,
+          actionPayloadHash,
+          used: false,
+          createdAtMs: now,
+          expiresAt,
+          createdAt: new Date(now).toISOString()
+        });
+
+        return res.json({
+          success: true,
+          mode: 'native-android',
+          challengeId,
+          challenge: nativeChallenge,
+          options: { challenge: nativeChallenge },
+          expiresAt
+        });
+      }
+
+      const { rpID, expectedRPIDs, expectedOrigins, rpName } = resolveWebAuthnConfig(req);
+      const webauthnCreds = storedCreds.filter((c: any) => c.keyType !== 'android-ecdsa-spki');
 
       let options: any;
       if (purpose === 'register') {
@@ -3679,7 +3754,7 @@ async function startServer() {
           }
         });
       } else {
-        if (storedCreds.length === 0) {
+        if (webauthnCreds.length === 0) {
           return res.status(404).json({
             success: false,
             noCredentials: true,
@@ -3690,7 +3765,7 @@ async function startServer() {
           rpID,
           timeout: 60000,
           userVerification: 'required',
-          allowCredentials: storedCreds.map((c: any) => ({
+          allowCredentials: webauthnCreds.map((c: any) => ({
             id: String(c.id),
             ...(Array.isArray(c.transports) && c.transports.length > 0 ? { transports: c.transports } : { transports: ['internal'] })
           }))
@@ -3702,6 +3777,7 @@ async function startServer() {
         challenge: options.challenge,
         uid,
         purpose,
+        mode: 'webauthn',
         actionType,
         actionPayloadHash,
         rpID,
@@ -3715,6 +3791,7 @@ async function startServer() {
 
       return res.json({
         success: true,
+        mode: 'webauthn',
         challengeId,
         challenge: options.challenge,
         rpId: rpID,
@@ -3734,12 +3811,20 @@ async function startServer() {
 
       const targetUid = String(req.body?.uid || req.body?.userId || '').trim();
       const challengeId = String(req.body?.challengeId || '').trim();
+      const mode = String(req.body?.mode || 'webauthn').trim() === 'native-android' ? 'native-android' : 'webauthn';
       const regResponse = req.body?.attestationResponse || req.body?.response;
-      const deviceLabel = String(req.body?.deviceLabel || 'Device Biometric').slice(0, 80);
-      const platform = String(req.body?.platform || 'mobile').slice(0, 40);
+      const nativeCredId = String(req.body?.credentialId || '').trim();
+      const nativePublicKey = String(req.body?.publicKey || '').trim();
+      const nativeSignature = String(req.body?.signature || '').trim();
+      const deviceLabel = String(req.body?.deviceLabel || (mode === 'native-android' ? 'Android Fingerprint / Biometric' : 'Device Biometric')).slice(0, 80);
+      const platform = String(req.body?.platform || (mode === 'native-android' ? 'android' : 'mobile')).slice(0, 40);
       const providedToken = String(req.headers['x-session-token'] || req.body?.activeSessionToken || '').trim();
 
-      if (!targetUid || !challengeId || !regResponse?.id || !regResponse?.response?.clientDataJSON || !regResponse?.response?.attestationObject) {
+      if (mode === 'native-android') {
+        if (!targetUid || !challengeId || !nativeCredId || !nativePublicKey || !nativeSignature) {
+          return res.status(400).json({ success: false, error: 'বায়োমেট্রিক নিবন্ধনের তথ্য অসম্পূর্ণ।' });
+        }
+      } else if (!targetUid || !challengeId || !regResponse?.id || !regResponse?.response?.clientDataJSON || !regResponse?.response?.attestationObject) {
         return res.status(400).json({ success: false, error: 'বায়োমেট্রিক নিবন্ধনের তথ্য অসম্পূর্ণ।' });
       }
 
@@ -3759,33 +3844,59 @@ async function startServer() {
         if (data.used === true) throw new Error('challenge_used');
         if (Date.now() > Number(data.expiresAt || 0)) throw new Error('challenge_expired');
         if (String(data.uid || '') !== targetUid || data.purpose !== 'register') throw new Error('challenge_mismatch');
+        if (mode === 'native-android' && data.mode !== 'native-android') throw new Error('challenge_mismatch');
         t.update(chRef, { used: true, usedAt: new Date().toISOString() });
         return data;
       });
 
-      const cfg = resolveWebAuthnConfig(req);
-      const expectedOrigins = Array.from(new Set([...(Array.isArray(chData.expectedOrigins) ? chData.expectedOrigins : []), ...cfg.expectedOrigins]));
-      const expectedRPIDs = Array.from(new Set([...(Array.isArray(chData.expectedRPIDs) ? chData.expectedRPIDs : []), ...(chData.rpID ? [chData.rpID] : []), ...cfg.expectedRPIDs]));
+      let credentialId = '';
+      let storedPubKey = '';
+      let initialCounter = 0;
+      let transports: string[] = ['internal'];
+      let deviceType = 'singleDevice';
+      let backedUp = false;
+      let keyType: 'webauthn' | 'android-ecdsa-spki' = 'webauthn';
 
-      const verification = await verifyRegistrationResponse({
-        response: regResponse,
-        expectedChallenge: chData.challenge,
-        expectedOrigin: expectedOrigins,
-        expectedRPID: expectedRPIDs,
-        requireUserVerification: true,
-        requireUserPresence: true
-      });
+      if (mode === 'native-android') {
+        const sigCheck = verifyAndroidBiometricSignature({
+          publicKeyBase64: nativePublicKey,
+          challenge: String(chData.challenge || ''),
+          signatureBase64: nativeSignature
+        });
+        if (!sigCheck.ok || !sigCheck.normalizedPublicKeyBase64) {
+          return res.status(401).json({ success: false, error: 'অ্যান্ড্রয়েড ফিঙ্গারপ্রিন্ট ক্রিপ্টোগ্রাফিক যাচাই ব্যর্থ হয়েছে।' });
+        }
+        credentialId = nativeCredId;
+        storedPubKey = sigCheck.normalizedPublicKeyBase64;
+        keyType = 'android-ecdsa-spki';
+      } else {
+        const cfg = resolveWebAuthnConfig(req);
+        const expectedOrigins = Array.from(new Set([...(Array.isArray(chData.expectedOrigins) ? chData.expectedOrigins : []), ...cfg.expectedOrigins]));
+        const expectedRPIDs = Array.from(new Set([...(Array.isArray(chData.expectedRPIDs) ? chData.expectedRPIDs : []), ...(chData.rpID ? [chData.rpID] : []), ...cfg.expectedRPIDs]));
 
-      if (!verification.verified || !verification.registrationInfo) {
-        return res.status(401).json({ success: false, error: 'বায়োমেট্রিক ক্রিপ্টোগ্রাফিক যাচাই ব্যর্থ হয়েছে।' });
+        const verification = await verifyRegistrationResponse({
+          response: regResponse,
+          expectedChallenge: chData.challenge,
+          expectedOrigin: expectedOrigins,
+          expectedRPID: expectedRPIDs,
+          requireUserVerification: true,
+          requireUserPresence: true
+        });
+
+        if (!verification.verified || !verification.registrationInfo) {
+          return res.status(401).json({ success: false, error: 'বায়োমেট্রিক ক্রিপ্টোগ্রাফিক যাচাই ব্যর্থ হয়েছে।' });
+        }
+
+        const { credential, credentialDeviceType, credentialBackedUp } = verification.registrationInfo;
+        credentialId = String(credential.id);
+        storedPubKey = Buffer.from(credential.publicKey).toString('base64url');
+        initialCounter = Number(credential.counter) || 0;
+        transports = Array.isArray(regResponse.response?.transports) && regResponse.response.transports.length > 0
+          ? regResponse.response.transports.map((t: any) => String(t))
+          : (Array.isArray(credential.transports) && credential.transports.length > 0 ? credential.transports : ['internal']);
+        deviceType = credentialDeviceType;
+        backedUp = Boolean(credentialBackedUp);
       }
-
-      const { credential, credentialDeviceType, credentialBackedUp } = verification.registrationInfo;
-      const credentialId = String(credential.id);
-      const publicKeyB64Url = Buffer.from(credential.publicKey).toString('base64url');
-      const transports = Array.isArray(regResponse.response?.transports) && regResponse.response.transports.length > 0
-        ? regResponse.response.transports.map((t: any) => String(t))
-        : (Array.isArray(credential.transports) && credential.transports.length > 0 ? credential.transports : ['internal']);
 
       const userRef = doc(db, 'users', targetUid);
       const uSnap = await getDoc(userRef);
@@ -3799,11 +3910,12 @@ async function startServer() {
       filtered.push({
         id: credentialId,
         rawId: credentialId,
-        publicKey: publicKeyB64Url,
-        counter: Number(credential.counter) || 0,
+        keyType,
+        publicKey: storedPubKey,
+        counter: initialCounter,
         transports,
-        deviceType: credentialDeviceType,
-        backedUp: Boolean(credentialBackedUp),
+        deviceType,
+        backedUp,
         deviceLabel,
         platform,
         createdAt: nowIso,
@@ -3820,6 +3932,7 @@ async function startServer() {
       return res.json({
         success: true,
         verified: true,
+        mode,
         credentialId,
         deviceCount: filtered.length
       });
@@ -3828,7 +3941,7 @@ async function startServer() {
       if (code === 'challenge_used' || code === 'challenge_expired' || code === 'challenge_not_found' || code === 'challenge_mismatch') {
         return res.status(401).json({ success: false, error: 'বায়োমেট্রিক সেশন চ্যালেঞ্জ মেয়াদোত্তীর্ণ বা ব্যবহৃত হয়েছে। আবার চেষ্টা করুন।' });
       }
-      console.error('[WebAuthn Register Error]:', err);
+      console.error('[Biometric Register Error]:', err);
       return res.status(401).json({ success: false, error: 'বায়োমেট্রিক নিবন্ধন যাচাই ব্যর্থ হয়েছে।' });
     }
   });
@@ -3840,12 +3953,19 @@ async function startServer() {
 
       const targetUid = String(req.body?.uid || req.body?.userId || '').trim();
       const challengeId = String(req.body?.challengeId || '').trim();
+      const mode = String(req.body?.mode || 'webauthn').trim() === 'native-android' ? 'native-android' : 'webauthn';
       const authResponse = req.body?.assertionResponse || req.body?.response;
+      const nativeCredId = String(req.body?.credentialId || '').trim();
+      const nativeSignature = String(req.body?.signature || '').trim();
       const actionType = String(req.body?.actionType || 'pin_unlock').trim() || 'pin_unlock';
       const actionPayload = req.body?.actionPayload ?? {};
       const providedToken = String(req.headers['x-session-token'] || req.body?.activeSessionToken || '').trim();
 
-      if (!targetUid || !challengeId || !authResponse?.id || !authResponse?.response?.clientDataJSON || !authResponse?.response?.authenticatorData || !authResponse?.response?.signature) {
+      if (mode === 'native-android') {
+        if (!targetUid || !challengeId || !nativeCredId || !nativeSignature) {
+          return res.status(400).json({ verified: false, error: 'বায়োমেট্রিক যাচাইয়ের তথ্য অসম্পূর্ণ।' });
+        }
+      } else if (!targetUid || !challengeId || !authResponse?.id || !authResponse?.response?.clientDataJSON || !authResponse?.response?.authenticatorData || !authResponse?.response?.signature) {
         return res.status(400).json({ verified: false, error: 'বায়োমেট্রিক যাচাইয়ের তথ্য অসম্পূর্ণ।' });
       }
 
@@ -3867,6 +3987,7 @@ async function startServer() {
         if (data.used === true) throw new Error('challenge_used');
         if (Date.now() > Number(data.expiresAt || 0)) throw new Error('challenge_expired');
         if (String(data.uid || '') !== targetUid || data.purpose !== 'verify') throw new Error('challenge_mismatch');
+        if (mode === 'native-android' && data.mode !== 'native-android') throw new Error('challenge_mismatch');
         if (String(data.actionType || '') !== actionType || String(data.actionPayloadHash || '') !== expectedPayloadHash) {
           throw new Error('action_binding_mismatch');
         }
@@ -3884,38 +4005,59 @@ async function startServer() {
       }
 
       const storedList: any[] = Array.isArray(uData?.biometricCredentials) ? uData.biometricCredentials : [];
+      const lookupId = mode === 'native-android' ? nativeCredId : authResponse.id;
       const matchedCred = storedList.find(
-        (c) => c && typeof c.publicKey === 'string' && c.publicKey.length > 0 && (c.id === authResponse.id || c.rawId === authResponse.rawId || c.id === authResponse.rawId)
+        (c) =>
+          c &&
+          typeof c.publicKey === 'string' &&
+          c.publicKey.length > 0 &&
+          (c.id === lookupId || c.rawId === lookupId || (!mode.includes('native') && (c.rawId === authResponse?.rawId || c.id === authResponse?.rawId)))
       );
 
       if (!matchedCred) {
-        return res.status(401).json({ verified: false, error: 'নিবন্ধিত ডিভাইস বায়োমেট্রিকের সাথে মিল পাওয়া যায়নি। পিন দিয়ে চেষ্টা করুন।' });
+        return res.status(401).json({ verified: false, noCredentials: true, error: 'নিবন্ধিত ডিভাইস বায়োমেট্রিকের সাথে মিল পাওয়া যায়নি। পিন দিয়ে চেষ্টা করুন।' });
       }
 
-      const cfg = resolveWebAuthnConfig(req);
-      const expectedOrigins = Array.from(new Set([...(Array.isArray(chData.expectedOrigins) ? chData.expectedOrigins : []), ...cfg.expectedOrigins]));
-      const expectedRPIDs = Array.from(new Set([...(Array.isArray(chData.expectedRPIDs) ? chData.expectedRPIDs : []), ...(chData.rpID ? [chData.rpID] : []), ...cfg.expectedRPIDs]));
+      let newCounter = Number(matchedCred.counter) || 0;
+      if (mode === 'native-android' || matchedCred.keyType === 'android-ecdsa-spki') {
+        if (mode !== 'native-android' || matchedCred.keyType !== 'android-ecdsa-spki') {
+          return res.status(401).json({ verified: false, error: 'বায়োমেট্রিক কী ফরম্যাট মিলছে না।' });
+        }
+        const sigCheck = verifyAndroidBiometricSignature({
+          publicKeyBase64: matchedCred.publicKey,
+          challenge: String(chData.challenge || ''),
+          signatureBase64: nativeSignature
+        });
+        if (!sigCheck.ok) {
+          return res.status(401).json({ verified: false, error: 'অ্যান্ড্রয়েড ফিঙ্গারপ্রিন্ট স্বাক্ষর যাচাই ব্যর্থ হয়েছে।' });
+        }
+        newCounter += 1;
+      } else {
+        const cfg = resolveWebAuthnConfig(req);
+        const expectedOrigins = Array.from(new Set([...(Array.isArray(chData.expectedOrigins) ? chData.expectedOrigins : []), ...cfg.expectedOrigins]));
+        const expectedRPIDs = Array.from(new Set([...(Array.isArray(chData.expectedRPIDs) ? chData.expectedRPIDs : []), ...(chData.rpID ? [chData.rpID] : []), ...cfg.expectedRPIDs]));
 
-      const verification = await verifyAuthenticationResponse({
-        response: authResponse,
-        expectedChallenge: chData.challenge,
-        expectedOrigin: expectedOrigins,
-        expectedRPID: expectedRPIDs,
-        credential: {
-          id: String(matchedCred.id),
-          publicKey: new Uint8Array(Buffer.from(matchedCred.publicKey, 'base64url')),
-          counter: Number(matchedCred.counter) || 0,
-          transports: Array.isArray(matchedCred.transports) ? matchedCred.transports : ['internal']
-        },
-        requireUserVerification: true
-      });
+        const verification = await verifyAuthenticationResponse({
+          response: authResponse,
+          expectedChallenge: chData.challenge,
+          expectedOrigin: expectedOrigins,
+          expectedRPID: expectedRPIDs,
+          credential: {
+            id: String(matchedCred.id),
+            publicKey: new Uint8Array(Buffer.from(matchedCred.publicKey, 'base64url')),
+            counter: Number(matchedCred.counter) || 0,
+            transports: Array.isArray(matchedCred.transports) ? matchedCred.transports : ['internal']
+          },
+          requireUserVerification: true
+        });
 
-      if (!verification.verified) {
-        return res.status(401).json({ verified: false, error: 'বায়োমেট্রিক স্বাক্ষর যাচাই ব্যর্থ হয়েছে।' });
+        if (!verification.verified) {
+          return res.status(401).json({ verified: false, error: 'বায়োমেট্রিক স্বাক্ষর যাচাই ব্যর্থ হয়েছে।' });
+        }
+        newCounter = Number(verification.authenticationInfo.newCounter) || newCounter;
       }
 
       const nowIso = new Date().toISOString();
-      const newCounter = Number(verification.authenticationInfo.newCounter) || 0;
       const updatedList = storedList.map((c) =>
         c?.id === matchedCred.id ? { ...c, counter: newCounter, lastUsedAt: nowIso } : c
       );
@@ -3928,7 +4070,7 @@ async function startServer() {
         uid: targetUid,
         actionType,
         actionPayload,
-        method: 'webauthn'
+        method: mode === 'native-android' ? 'android_biometric' : 'webauthn'
       });
 
       return res.json({
@@ -3946,7 +4088,7 @@ async function startServer() {
       if (code === 'action_binding_mismatch') {
         return res.status(401).json({ verified: false, error: 'এই বায়োমেট্রিক যাচাইটি বর্তমান অ্যাকশনের সাথে মিলছে না।' });
       }
-      console.error('[WebAuthn Verify Error]:', err);
+      console.error('[Biometric Verify Error]:', err);
       return res.status(401).json({ verified: false, error: 'বায়োমেট্রিক যাচাই ব্যর্থ হয়েছে। পিন ব্যবহার করুন।' });
     }
   });
@@ -6804,7 +6946,7 @@ async function startServer() {
     }
   });
 
-  // Post-login Official Admin WebAuthn unlock endpoint (requires active single-device session + @simplewebauthn verification)
+  // Post-login Official Admin WebAuthn & Android Native Biometric unlock endpoint
   app.post('/api/admin/auth/biometric-session', async (req, res) => {
     try {
       await ensureServerFirestoreAuth();
@@ -6814,13 +6956,20 @@ async function startServer() {
 
       const targetUid = String(req.body?.uid || req.body?.userId || '').trim();
       const challengeId = String(req.body?.challengeId || '').trim();
+      const mode = String(req.body?.mode || 'webauthn').trim() === 'native-android' ? 'native-android' : 'webauthn';
       const authResponse = req.body?.assertionResponse || req.body?.response;
+      const nativeCredId = String(req.body?.credentialId || '').trim();
+      const nativeSignature = String(req.body?.signature || '').trim();
       const actionType = String(req.body?.actionType || 'admin_unlock').trim() || 'admin_unlock';
       const actionPayload = req.body?.actionPayload ?? {};
       const providedToken = String(req.headers['x-session-token'] || req.body?.activeSessionToken || '').trim();
       const cleanFirebaseAuthUid = String(req.body?.firebaseAuthUid || '').trim();
 
-      if (!targetUid || !challengeId || !authResponse?.id || !authResponse?.response?.clientDataJSON || !authResponse?.response?.authenticatorData || !authResponse?.response?.signature) {
+      if (mode === 'native-android') {
+        if (!targetUid || !challengeId || !nativeCredId || !nativeSignature) {
+          return res.status(400).json({ verified: false, success: false, error: 'বায়োমেট্রিক যাচাইয়ের তথ্য অসম্পূর্ণ।' });
+        }
+      } else if (!targetUid || !challengeId || !authResponse?.id || !authResponse?.response?.clientDataJSON || !authResponse?.response?.authenticatorData || !authResponse?.response?.signature) {
         return res.status(400).json({ verified: false, success: false, error: 'বায়োমেট্রিক যাচাইয়ের তথ্য অসম্পূর্ণ।' });
       }
 
@@ -6848,6 +6997,7 @@ async function startServer() {
         if (data.used === true) throw new Error('challenge_used');
         if (Date.now() > Number(data.expiresAt || 0)) throw new Error('challenge_expired');
         if (String(data.uid || '') !== targetUid || data.purpose !== 'admin_unlock') throw new Error('challenge_mismatch');
+        if (mode === 'native-android' && data.mode !== 'native-android') throw new Error('challenge_mismatch');
         if (String(data.actionType || '') !== actionType || String(data.actionPayloadHash || '') !== expectedPayloadHash) {
           throw new Error('action_binding_mismatch');
         }
@@ -6856,38 +7006,59 @@ async function startServer() {
       });
 
       const storedList: any[] = Array.isArray(officialAdminDoc.biometricCredentials) ? officialAdminDoc.biometricCredentials : [];
+      const lookupId = mode === 'native-android' ? nativeCredId : authResponse.id;
       const matchedCred = storedList.find(
-        (c) => c && typeof c.publicKey === 'string' && c.publicKey.length > 0 && (c.id === authResponse.id || c.rawId === authResponse.rawId || c.id === authResponse.rawId)
+        (c) =>
+          c &&
+          typeof c.publicKey === 'string' &&
+          c.publicKey.length > 0 &&
+          (c.id === lookupId || c.rawId === lookupId || (!mode.includes('native') && (c.rawId === authResponse?.rawId || c.id === authResponse?.rawId)))
       );
       if (!matchedCred) {
-        return res.status(401).json({ verified: false, success: false, error: 'নিবন্ধিত এডমিন বায়োমেট্রিকের সাথে মিল পাওয়া যায়নি। পিন ব্যবহার করুন।' });
+        return res.status(401).json({ verified: false, noCredentials: true, success: false, error: 'নিবন্ধিত এডমিন বায়োমেট্রিকের সাথে মিল পাওয়া যায়নি। পিন ব্যবহার করুন।' });
       }
 
-      const cfg = resolveWebAuthnConfig(req);
-      const expectedOrigins = Array.from(new Set([...(Array.isArray(chData.expectedOrigins) ? chData.expectedOrigins : []), ...cfg.expectedOrigins]));
-      const expectedRPIDs = Array.from(new Set([...(Array.isArray(chData.expectedRPIDs) ? chData.expectedRPIDs : []), ...(chData.rpID ? [chData.rpID] : []), ...cfg.expectedRPIDs]));
+      let newCounter = Number(matchedCred.counter) || 0;
+      if (mode === 'native-android' || matchedCred.keyType === 'android-ecdsa-spki') {
+        if (mode !== 'native-android' || matchedCred.keyType !== 'android-ecdsa-spki') {
+          return res.status(401).json({ verified: false, success: false, error: 'এডমিন বায়োমেট্রিক কী ফরম্যাট মিলছে না।' });
+        }
+        const sigCheck = verifyAndroidBiometricSignature({
+          publicKeyBase64: matchedCred.publicKey,
+          challenge: String(chData.challenge || ''),
+          signatureBase64: nativeSignature
+        });
+        if (!sigCheck.ok) {
+          return res.status(401).json({ verified: false, success: false, error: 'অ্যান্ড্রয়েড এডমিন বায়োমেট্রিক স্বাক্ষর যাচাই ব্যর্থ হয়েছে।' });
+        }
+        newCounter += 1;
+      } else {
+        const cfg = resolveWebAuthnConfig(req);
+        const expectedOrigins = Array.from(new Set([...(Array.isArray(chData.expectedOrigins) ? chData.expectedOrigins : []), ...cfg.expectedOrigins]));
+        const expectedRPIDs = Array.from(new Set([...(Array.isArray(chData.expectedRPIDs) ? chData.expectedRPIDs : []), ...(chData.rpID ? [chData.rpID] : []), ...cfg.expectedRPIDs]));
 
-      const verification = await verifyAuthenticationResponse({
-        response: authResponse,
-        expectedChallenge: chData.challenge,
-        expectedOrigin: expectedOrigins,
-        expectedRPID: expectedRPIDs,
-        credential: {
-          id: String(matchedCred.id),
-          publicKey: new Uint8Array(Buffer.from(matchedCred.publicKey, 'base64url')),
-          counter: Number(matchedCred.counter) || 0,
-          transports: Array.isArray(matchedCred.transports) ? matchedCred.transports : ['internal']
-        },
-        requireUserVerification: true
-      });
+        const verification = await verifyAuthenticationResponse({
+          response: authResponse,
+          expectedChallenge: chData.challenge,
+          expectedOrigin: expectedOrigins,
+          expectedRPID: expectedRPIDs,
+          credential: {
+            id: String(matchedCred.id),
+            publicKey: new Uint8Array(Buffer.from(matchedCred.publicKey, 'base64url')),
+            counter: Number(matchedCred.counter) || 0,
+            transports: Array.isArray(matchedCred.transports) ? matchedCred.transports : ['internal']
+          },
+          requireUserVerification: true
+        });
 
-      if (!verification.verified) {
-        return res.status(401).json({ verified: false, success: false, error: 'এডমিন বায়োমেট্রিক স্বাক্ষর যাচাই ব্যর্থ হয়েছে।' });
+        if (!verification.verified) {
+          return res.status(401).json({ verified: false, success: false, error: 'এডমিন বায়োমেট্রিক স্বাক্ষর যাচাই ব্যর্থ হয়েছে।' });
+        }
+        newCounter = Number(verification.authenticationInfo.newCounter) || newCounter;
       }
 
       const now = Date.now();
       const nowIso = new Date(now).toISOString();
-      const newCounter = Number(verification.authenticationInfo.newCounter) || 0;
       const updatedList = storedList.map((c) =>
         c?.id === matchedCred.id ? { ...c, counter: newCounter, lastUsedAt: nowIso } : c
       );
@@ -6929,7 +7100,7 @@ async function startServer() {
         uid: targetUid,
         actionType,
         actionPayload,
-        method: 'webauthn'
+        method: mode === 'native-android' ? 'android_biometric' : 'webauthn'
       });
 
       return res.json({

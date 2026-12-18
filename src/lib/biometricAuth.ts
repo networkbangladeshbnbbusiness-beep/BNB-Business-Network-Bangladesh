@@ -1,3 +1,4 @@
+import { Capacitor, CapacitorHttp, registerPlugin } from '@capacitor/core';
 import { User } from '../types';
 import { apiUrl } from '../config/api';
 import { getSessionAuthHeaders } from './sessionGuard';
@@ -29,8 +30,109 @@ export interface BiometricVerifyResult {
   unsupported?: boolean;
 }
 
+interface NativeBiometricPluginInterface {
+  isAvailable(): Promise<{
+    available: boolean;
+    status?: number;
+    biometryType?: string;
+    noneEnrolled?: boolean;
+    reason?: string;
+    error?: string;
+  }>;
+  hasCredential(options: { uid: string }): Promise<{
+    exists: boolean;
+    credentialId?: string;
+    invalidated?: boolean;
+  }>;
+  createCredential(options: {
+    uid: string;
+    challenge: string;
+    title?: string;
+    subtitle?: string;
+    negativeText?: string;
+  }): Promise<{
+    success: boolean;
+    credentialId?: string;
+    publicKey?: string;
+    signature?: string;
+    challenge?: string;
+    cancelled?: boolean;
+    unsupported?: boolean;
+    errorCode?: number;
+    message?: string;
+  }>;
+  authenticate(options: {
+    uid: string;
+    challenge: string;
+    title?: string;
+    subtitle?: string;
+    negativeText?: string;
+  }): Promise<{
+    verified: boolean;
+    credentialId?: string;
+    signature?: string;
+    challenge?: string;
+    cancelled?: boolean;
+    unsupported?: boolean;
+    noCredential?: boolean;
+    invalidated?: boolean;
+    errorCode?: number;
+    message?: string;
+  }>;
+  removeCredential(options: {
+    uid: string;
+    credentialId?: string;
+  }): Promise<{ success: boolean }>;
+}
+
+const NativeBiometric = registerPlugin<NativeBiometricPluginInterface>('NativeBiometric');
+
 const LOCAL_CRED_STORAGE_PREFIX = 'bnb_biometric_cred_';
 const LOCAL_FIRST_PIN_PROMPT_PREFIX = 'bnb_fp_prompted_';
+
+export function isNativeAndroidBiometricRuntime(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    if (Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android') return true;
+  } catch {}
+  return (window as any).Capacitor?.getPlatform?.() === 'android';
+}
+
+async function apiPostJson(endpoint: string, body: Record<string, any>): Promise<{ ok: boolean; status: number; data: any }> {
+  const url = apiUrl(endpoint);
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...getSessionAuthHeaders()
+  };
+
+  if (typeof window !== 'undefined' && Capacitor.isNativePlatform()) {
+    try {
+      const resp = await CapacitorHttp.post({
+        url,
+        headers,
+        data: body,
+        connectTimeout: 12000,
+        readTimeout: 12000
+      });
+      const parsed = typeof resp.data === 'string' ? JSON.parse(resp.data) : resp.data;
+      return {
+        ok: resp.status >= 200 && resp.status < 300,
+        status: resp.status,
+        data: parsed
+      };
+    } catch {
+      // Fall through to standard fetch below
+    }
+  }
+
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body)
+  });
+  const data = await resp.json().catch(() => null);
+  return { ok: resp.ok, status: resp.status, data };
+}
 
 function bufferToBase64Url(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
@@ -96,6 +198,9 @@ export function clearLocalBiometricCache(uid?: string): void {
     if (uid) {
       localStorage.removeItem(`${LOCAL_CRED_STORAGE_PREFIX}${uid}`);
       localStorage.removeItem(`${LOCAL_FIRST_PIN_PROMPT_PREFIX}${uid}`);
+      if (isNativeAndroidBiometricRuntime()) {
+        NativeBiometric.removeCredential({ uid }).catch(() => {});
+      }
     } else {
       for (let i = localStorage.length - 1; i >= 0; i--) {
         const key = localStorage.key(i);
@@ -108,29 +213,98 @@ export function clearLocalBiometricCache(uid?: string): void {
 }
 
 /**
- * Checks whether the user currently has real WebAuthn credentials enrolled.
+ * Checks whether the user currently has real biometric credentials enrolled for THIS runtime type.
  */
 export function hasRealBiometricEnrolled(user?: Partial<User> | null): boolean {
   if (!user?.uid) return false;
-  if (user.biometricsEnabled === false && (!Array.isArray(user.biometricCredentials) || user.biometricCredentials.length === 0)) {
+  const creds = Array.isArray(user.biometricCredentials) ? user.biometricCredentials : [];
+  if (user.biometricsEnabled === false && creds.length === 0) {
     return false;
   }
-  const hasServerCreds =
-    Array.isArray(user.biometricCredentials) &&
-    user.biometricCredentials.some((c: any) => c && typeof c.id === 'string' && typeof c.publicKey === 'string' && c.publicKey.length > 0);
-  if (hasServerCreds) return true;
-  if (user.biometricsEnabled === true && getLocalDeviceBiometricCredentialId(user.uid)) return true;
+
+  const isNative = isNativeAndroidBiometricRuntime();
+  const localId = getLocalDeviceBiometricCredentialId(user.uid);
+
+  if (isNative) {
+    const nativeCreds = creds.filter(
+      (c: any) => c && c.keyType === 'android-ecdsa-spki' && typeof c.id === 'string' && typeof c.publicKey === 'string' && c.publicKey.length > 0
+    );
+    if (localId) {
+      if (nativeCreds.length > 0) {
+        return nativeCreds.some((c: any) => c.id === localId);
+      }
+      return user.biometricsEnabled === true;
+    }
+    return nativeCreds.length > 0;
+  }
+
+  const webauthnCreds = creds.filter(
+    (c: any) => c && c.keyType !== 'android-ecdsa-spki' && typeof c.id === 'string' && typeof c.publicKey === 'string' && c.publicKey.length > 0
+  );
+  if (webauthnCreds.length > 0) return true;
+  if (user.biometricsEnabled === true && localId && !localId.startsWith('BNB_BIOMETRIC_KEY_')) return true;
   return false;
 }
 
 /**
- * Determines whether we should show the system OS WebAuthn registration prompt right after the first correct PIN unlock.
+ * Async device-level readiness check so a credential enrolled on another device
+ * does not wrongly auto-trigger biometric prompt on a fresh Android phone.
+ */
+export async function isDeviceBiometricReadyForUser(
+  user?: Partial<User> | null
+): Promise<boolean> {
+  if (!user?.uid) return false;
+  if (user.biometricsEnabled === false) return false;
+
+  const creds = Array.isArray(user.biometricCredentials) ? user.biometricCredentials : [];
+
+  if (isNativeAndroidBiometricRuntime()) {
+    try {
+      const avail = await NativeBiometric.isAvailable();
+      if (!avail?.available) return false;
+      const localCheck = await NativeBiometric.hasCredential({ uid: user.uid });
+      if (!localCheck?.exists || !localCheck.credentialId) {
+        setLocalDeviceBiometricCredentialId(user.uid, '');
+        return false;
+      }
+      const nativeCreds = creds.filter((c: any) => c && c.keyType === 'android-ecdsa-spki' && typeof c.publicKey === 'string' && c.publicKey.length > 0);
+      if (creds.length > 0 && !nativeCreds.some((c: any) => c.id === localCheck.credentialId)) {
+        // Key exists locally but was wiped on server (e.g. PIN reset) -> clean up local orphan
+        await NativeBiometric.removeCredential({ uid: user.uid }).catch(() => {});
+        setLocalDeviceBiometricCredentialId(user.uid, '');
+        return false;
+      }
+      setLocalDeviceBiometricCredentialId(user.uid, localCheck.credentialId);
+      return creds.length > 0 || user.biometricsEnabled === true;
+    } catch {
+      return false;
+    }
+  }
+
+  return hasRealBiometricEnrolled(user);
+}
+
+/**
+ * Determines whether we should show the system OS biometric registration prompt right after the first correct PIN unlock.
  */
 export async function shouldPromptBiometricAfterFirstPin(
   user?: Partial<User> | null,
   lang: Language = getStoredLanguage()
 ): Promise<boolean> {
   if (!user?.uid) return false;
+
+  if (isNativeAndroidBiometricRuntime()) {
+    try {
+      const ready = await isDeviceBiometricReadyForUser(user);
+      if (ready) return false;
+      if (hasBiometricFirstPinPromptDone(user.uid)) return false;
+      const support = await checkBiometricHardwareSupport(lang);
+      return support.supported;
+    } catch {
+      return false;
+    }
+  }
+
   if (hasBiometricFirstPinPromptDone(user.uid)) return false;
   if (getLocalDeviceBiometricCredentialId(user.uid)) return false;
   const support = await checkBiometricHardwareSupport(lang);
@@ -138,14 +312,47 @@ export async function shouldPromptBiometricAfterFirstPin(
 }
 
 /**
- * Checks whether genuine platform biometric hardware (WebAuthn Platform Authenticator:
- * Android Fingerprint/Biometric, iOS Touch ID/Face ID, Windows Hello, Mac Touch ID)
- * is supported on this device & browser context.
+ * Checks whether genuine platform biometric hardware is supported:
+ * - Play Store Android APK: androidx.biometric.BiometricManager (BIOMETRIC_STRONG) + AndroidKeyStore
+ * - HTTPS Web Browser: WebAuthn Platform Authenticator
  */
 export async function checkBiometricHardwareSupport(
   lang: Language = getStoredLanguage()
 ): Promise<BiometricSupportInfo> {
   const isBn = lang === 'bn';
+
+  if (isNativeAndroidBiometricRuntime()) {
+    try {
+      const res = await NativeBiometric.isAvailable();
+      if (res?.available) {
+        return {
+          supported: true,
+          platformAvailable: true,
+          isEmbeddedIframeBlocked: false
+        };
+      }
+      return {
+        supported: false,
+        platformAvailable: false,
+        isEmbeddedIframeBlocked: false,
+        reason:
+          res?.reason ||
+          (isBn
+            ? 'এই ডিভাইসে হার্ডওয়্যার ফিঙ্গারপ্রিন্ট সেন্সর সক্রিয় পাওয়া যায়নি। ৪ সংখ্যার পিন ব্যবহার করুন।'
+            : 'No hardware fingerprint biometric is enrolled on this device. Use 4-digit PIN.')
+      };
+    } catch {
+      return {
+        supported: false,
+        platformAvailable: false,
+        isEmbeddedIframeBlocked: false,
+        reason: isBn
+          ? 'ডিভাইসের ফিঙ্গারপ্রিন্ট সেন্সর পরীক্ষা করা যায়নি। ৪ সংখ্যার পিন ব্যবহার করুন।'
+          : 'Could not access device biometric sensor. Use PIN.'
+      };
+    }
+  }
+
   if (typeof window === 'undefined' || !window.PublicKeyCredential || !navigator.credentials) {
     return {
       supported: false,
@@ -195,8 +402,9 @@ export async function checkBiometricHardwareSupport(
 }
 
 /**
- * Enrolls an existing phone platform biometric (never asks user to add a new OS fingerprint)
- * using WebAuthn navigator.credentials.create() + server-side @simplewebauthn verification.
+ * Enrolls the existing phone hardware biometric (never asks user to add a new OS fingerprint):
+ * - Android APK: AndroidKeyStore EC KeyPair + BiometricPrompt signature verification on server
+ * - HTTPS Web: navigator.credentials.create() + @simplewebauthn/server verification
  */
 export async function registerRealBiometric(
   user: User,
@@ -208,22 +416,91 @@ export async function registerRealBiometric(
     return { success: false, message: support.reason || (isBn ? 'বায়োমেট্রিক সমর্থিত নয়।' : 'Biometric not supported.') };
   }
 
-  try {
-    const chResp = await fetch(apiUrl('/api/biometric/challenge'), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...getSessionAuthHeaders()
-      },
-      body: JSON.stringify({
+  if (isNativeAndroidBiometricRuntime()) {
+    try {
+      const chRes = await apiPostJson('/api/biometric/challenge', {
         uid: user.uid,
         purpose: 'register',
+        mode: 'native-android',
         actionType: 'biometric_register',
         actionPayload: { uid: user.uid }
-      })
+      });
+      const chData = chRes.data;
+      if (!chRes.ok || !chData?.challengeId || !chData?.challenge) {
+        return {
+          success: false,
+          message: chData?.error || (isBn ? 'বায়োমেট্রিক চ্যালেঞ্জ তৈরি করা যায়নি। পিন ব্যবহার করুন।' : 'Failed to start biometric setup.')
+        };
+      }
+
+      const nativeRes = await NativeBiometric.createCredential({
+        uid: user.uid,
+        challenge: chData.challenge,
+        title: isBn ? 'ফিঙ্গারপ্রিন্ট নিরাপত্তা সক্রিয় করুন' : 'Enable Fingerprint Lock',
+        subtitle: isBn ? 'ফোনের সিস্টেম ফিঙ্গারপ্রিন্ট সেন্সরে আঙুল স্পর্শ করুন' : 'Touch the phone fingerprint sensor to enable',
+        negativeText: isBn ? 'এখন নয়' : 'Not now'
+      });
+
+      if (!nativeRes?.success || !nativeRes.credentialId || !nativeRes.publicKey || !nativeRes.signature) {
+        return {
+          success: false,
+          cancelled: Boolean(nativeRes?.cancelled),
+          message:
+            nativeRes?.message ||
+            (isBn
+              ? 'ফিঙ্গারপ্রিন্ট যুক্ত করা সম্পন্ন হয়নি। আপনি ৪ সংখ্যার পিন ব্যবহার করতে পারেন।'
+              : 'Fingerprint setup was not completed.')
+        };
+      }
+
+      const regRes = await apiPostJson('/api/biometric/register', {
+        uid: user.uid,
+        challengeId: chData.challengeId,
+        mode: 'native-android',
+        credentialId: nativeRes.credentialId,
+        publicKey: nativeRes.publicKey,
+        signature: nativeRes.signature,
+        deviceLabel: 'Android Fingerprint / Biometric',
+        platform: 'android'
+      });
+      const regData = regRes.data;
+      if (!regRes.ok || !regData?.success) {
+        await NativeBiometric.removeCredential({ uid: user.uid, credentialId: nativeRes.credentialId }).catch(() => {});
+        return {
+          success: false,
+          message: regData?.error || (isBn ? 'সার্ভারে ফিঙ্গারপ্রিন্ট যাচাই ও সংরক্ষণ ব্যর্থ হয়েছে।' : 'Failed to verify and save biometric credential.')
+        };
+      }
+
+      setLocalDeviceBiometricCredentialId(user.uid, nativeRes.credentialId);
+      markBiometricFirstPinPromptDone(user.uid);
+      return {
+        success: true,
+        credentialId: nativeRes.credentialId,
+        message: isBn
+          ? 'আপনার ফোনের সিস্টেম ফিঙ্গারপ্রিন্ট সফলভাবে সক্রিয় হয়েছে।'
+          : 'Phone fingerprint authentication enabled successfully.'
+      };
+    } catch {
+      return {
+        success: false,
+        message: isBn
+          ? 'ফোনের ফিঙ্গারপ্রিন্ট সক্রিয় করা যায়নি। ৪ সংখ্যার পিন ব্যবহার করুন।'
+          : 'Could not enable fingerprint authentication. Use 4-digit PIN.'
+      };
+    }
+  }
+
+  try {
+    const chRes = await apiPostJson('/api/biometric/challenge', {
+      uid: user.uid,
+      purpose: 'register',
+      mode: 'webauthn',
+      actionType: 'biometric_register',
+      actionPayload: { uid: user.uid }
     });
-    const chData = await chResp.json().catch(() => null);
-    if (!chResp.ok || !chData?.challengeId || !chData?.options?.challenge) {
+    const chData = chRes.data;
+    if (!chRes.ok || !chData?.challengeId || !chData?.options?.challenge) {
       return {
         success: false,
         message: chData?.error || (isBn ? 'বায়োমেট্রিক চ্যালেঞ্জ তৈরি করা যায়নি। পিন ব্যবহার করুন।' : 'Failed to start biometric setup.')
@@ -294,22 +571,16 @@ export async function registerRealBiometric(
       ? 'Apple Touch ID / Face ID'
       : 'Device Biometric';
 
-    const regResp = await fetch(apiUrl('/api/biometric/register'), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...getSessionAuthHeaders()
-      },
-      body: JSON.stringify({
-        uid: user.uid,
-        challengeId: chData.challengeId,
-        attestationResponse,
-        deviceLabel,
-        platform: navigator.platform || 'mobile'
-      })
+    const regRes = await apiPostJson('/api/biometric/register', {
+      uid: user.uid,
+      challengeId: chData.challengeId,
+      mode: 'webauthn',
+      attestationResponse,
+      deviceLabel,
+      platform: navigator.platform || 'mobile'
     });
-    const regData = await regResp.json().catch(() => null);
-    if (!regResp.ok || !regData?.success) {
+    const regData = regRes.data;
+    if (!regRes.ok || !regData?.success) {
       return {
         success: false,
         message: regData?.error || (isBn ? 'সার্ভারে বায়োমেট্রিক যাচাই ও সংরক্ষণ ব্যর্থ হয়েছে।' : 'Failed to verify and save biometric credential.')
@@ -360,8 +631,9 @@ export async function registerRealBiometric(
 }
 
 /**
- * Verifies user's identity via real OS Biometric / Fingerprint sensor (navigator.credentials.get)
- * and server-side @simplewebauthn/server signature verification bound to the exact action & payload.
+ * Verifies user's identity via real OS Biometric / Fingerprint sensor:
+ * - Android APK: Native BiometricPrompt (CryptoObject ECDSA signature) + server verification
+ * - HTTPS Web: navigator.credentials.get() + @simplewebauthn/server verification
  */
 export async function verifyRealBiometric(
   user: Partial<User> & { uid: string },
@@ -378,6 +650,108 @@ export async function verifyRealBiometric(
     };
   }
 
+  const purpose = binding?.isAdminUnlock ? 'admin_unlock' : 'verify';
+  const actionType = binding?.actionType || (binding?.isAdminUnlock ? 'admin_unlock' : 'pin_unlock');
+  const actionPayload = binding?.actionPayload ?? {};
+  const verifyEndpoint = binding?.isAdminUnlock ? '/api/admin/auth/biometric-session' : '/api/biometric/verify';
+
+  if (isNativeAndroidBiometricRuntime()) {
+    try {
+      const localCheck = await NativeBiometric.hasCredential({ uid: user.uid });
+      if (!localCheck?.exists || !localCheck.credentialId) {
+        setLocalDeviceBiometricCredentialId(user.uid, '');
+        return {
+          verified: false,
+          unsupported: true,
+          message: localCheck?.invalidated
+            ? (isBn ? 'ফোনের ফিঙ্গারপ্রিন্ট পরিবর্তন হওয়ায় নিরাপত্তা কী রিসেট হয়েছে। ৪ সংখ্যার পিন দিন।' : 'Device fingerprints changed. Please use PIN.')
+            : (isBn ? 'এই ডিভাইসে এখনও ফিঙ্গারপ্রিন্ট সক্রিয় করা হয়নি। ৪ সংখ্যার পিন দিন।' : 'No biometric credential on this phone. Use PIN.')
+        };
+      }
+
+      const chRes = await apiPostJson('/api/biometric/challenge', {
+        uid: user.uid,
+        purpose,
+        mode: 'native-android',
+        credentialId: localCheck.credentialId,
+        actionType,
+        actionPayload
+      });
+      const chData = chRes.data;
+      if (!chRes.ok || !chData?.challengeId || !chData?.challenge) {
+        if (chData?.noCredentials) {
+          await NativeBiometric.removeCredential({ uid: user.uid }).catch(() => {});
+          setLocalDeviceBiometricCredentialId(user.uid, '');
+        }
+        return {
+          verified: false,
+          unsupported: Boolean(chData?.noCredentials),
+          message: chData?.error || (isBn ? 'বায়োমেট্রিক চ্যালেঞ্জ শুরু করা যায়নি। ৪ সংখ্যার পিন ব্যবহার করুন।' : 'Could not initiate biometric challenge.')
+        };
+      }
+
+      const nativeAuth = await NativeBiometric.authenticate({
+        uid: user.uid,
+        challenge: chData.challenge,
+        title: isBn ? 'ফিঙ্গারপ্রিন্ট যাচাই' : 'Fingerprint Verification',
+        subtitle: isBn ? 'নিরাপত্তা নিশ্চিত করতে ফোনের ফিঙ্গারপ্রিন্ট সেন্সরে আঙুল স্পর্শ করুন' : 'Touch your fingerprint sensor to verify',
+        negativeText: isBn ? '৪ সংখ্যার পিন ব্যবহার করুন' : 'Use 4-digit PIN'
+      });
+
+      if (!nativeAuth?.verified || !nativeAuth.signature || !nativeAuth.credentialId) {
+        if (nativeAuth?.noCredential || nativeAuth?.invalidated) {
+          setLocalDeviceBiometricCredentialId(user.uid, '');
+        }
+        return {
+          verified: false,
+          cancelled: Boolean(nativeAuth?.cancelled),
+          unsupported: Boolean(nativeAuth?.noCredential || nativeAuth?.unsupported),
+          message:
+            nativeAuth?.message ||
+            (isBn ? 'ফিঙ্গারপ্রিন্ট যাচাই বাতিল বা ব্যর্থ হয়েছে। ৪ সংখ্যার পিন দিন।' : 'Biometric verification cancelled or failed.')
+        };
+      }
+
+      const verifyRes = await apiPostJson(verifyEndpoint, {
+        uid: user.uid,
+        challengeId: chData.challengeId,
+        mode: 'native-android',
+        credentialId: nativeAuth.credentialId,
+        signature: nativeAuth.signature,
+        actionType,
+        actionPayload,
+        ...(binding?.firebaseAuthUid ? { firebaseAuthUid: binding.firebaseAuthUid } : {})
+      });
+      const verifyData = verifyRes.data;
+      if (!verifyRes.ok || !verifyData?.verified) {
+        if (verifyData?.noCredentials) {
+          await NativeBiometric.removeCredential({ uid: user.uid }).catch(() => {});
+          setLocalDeviceBiometricCredentialId(user.uid, '');
+        }
+        return {
+          verified: false,
+          message: verifyData?.error || (isBn ? 'ফিঙ্গারপ্রিন্ট যাচাই ব্যর্থ হয়েছে। ৪ সংখ্যার পিন ব্যবহার করুন।' : 'Biometric verification failed.')
+        };
+      }
+
+      setLocalDeviceBiometricCredentialId(user.uid, verifyData.credentialId || nativeAuth.credentialId);
+      return {
+        verified: true,
+        actionToken: verifyData.actionToken,
+        credentialId: verifyData.credentialId || nativeAuth.credentialId,
+        adminToken: verifyData.adminToken,
+        adminUid: verifyData.adminUid,
+        user: verifyData.user,
+        message: isBn ? 'ফিঙ্গারপ্রিন্ট সফলভাবে যাচাই হয়েছে।' : 'Biometric verification succeeded.'
+      };
+    } catch {
+      return {
+        verified: false,
+        message: isBn ? 'ফিঙ্গারপ্রিন্ট যাচাই সম্পন্ন করা যায়নি। ৪ সংখ্যার পিন ব্যবহার করুন।' : 'Biometric verification failed.'
+      };
+    }
+  }
+
   if (!hasRealBiometricEnrolled(user)) {
     return {
       verified: false,
@@ -388,26 +762,16 @@ export async function verifyRealBiometric(
     };
   }
 
-  const purpose = binding?.isAdminUnlock ? 'admin_unlock' : 'verify';
-  const actionType = binding?.actionType || (binding?.isAdminUnlock ? 'admin_unlock' : 'pin_unlock');
-  const actionPayload = binding?.actionPayload ?? {};
-
   try {
-    const chResp = await fetch(apiUrl('/api/biometric/challenge'), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...getSessionAuthHeaders()
-      },
-      body: JSON.stringify({
-        uid: user.uid,
-        purpose,
-        actionType,
-        actionPayload
-      })
+    const chRes = await apiPostJson('/api/biometric/challenge', {
+      uid: user.uid,
+      purpose,
+      mode: 'webauthn',
+      actionType,
+      actionPayload
     });
-    const chData = await chResp.json().catch(() => null);
-    if (!chResp.ok || !chData?.challengeId || !chData?.options?.challenge) {
+    const chData = chRes.data;
+    if (!chRes.ok || !chData?.challengeId || !chData?.options?.challenge) {
       return {
         verified: false,
         unsupported: Boolean(chData?.noCredentials),
@@ -468,24 +832,17 @@ export async function verifyRealBiometric(
       }
     };
 
-    const verifyEndpoint = binding?.isAdminUnlock ? '/api/admin/auth/biometric-session' : '/api/biometric/verify';
-    const verifyResp = await fetch(apiUrl(verifyEndpoint), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...getSessionAuthHeaders()
-      },
-      body: JSON.stringify({
-        uid: user.uid,
-        challengeId: chData.challengeId,
-        actionType,
-        actionPayload,
-        assertionResponse,
-        ...(binding?.firebaseAuthUid ? { firebaseAuthUid: binding.firebaseAuthUid } : {})
-      })
+    const verifyRes = await apiPostJson(verifyEndpoint, {
+      uid: user.uid,
+      challengeId: chData.challengeId,
+      mode: 'webauthn',
+      actionType,
+      actionPayload,
+      assertionResponse,
+      ...(binding?.firebaseAuthUid ? { firebaseAuthUid: binding.firebaseAuthUid } : {})
     });
-    const verifyData = await verifyResp.json().catch(() => null);
-    if (!verifyResp.ok || !verifyData?.verified) {
+    const verifyData = verifyRes.data;
+    if (!verifyRes.ok || !verifyData?.verified) {
       return {
         verified: false,
         message: verifyData?.error || (isBn ? 'ফিঙ্গারপ্রিন্ট যাচাই ব্যর্থ হয়েছে। ৪ সংখ্যার পিন ব্যবহার করুন।' : 'Biometric verification failed.')
@@ -537,17 +894,14 @@ export async function consumeServerActionToken(
     return { ok: false, error: 'ভেরিফিকেশন টোকেন অনুপস্থিত।' };
   }
   try {
-    const resp = await fetch(apiUrl('/api/security/consume-action-token'), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...getSessionAuthHeaders()
-      },
-      body: JSON.stringify({ uid, actionToken, actionType, actionPayload })
+    const res = await apiPostJson('/api/security/consume-action-token', {
+      uid,
+      actionToken,
+      actionType,
+      actionPayload
     });
-    const data = await resp.json().catch(() => null);
-    if (!resp.ok || (!data?.ok && !data?.verified)) {
-      return { ok: false, error: data?.error || 'ভেরিফিকেশন টোকেন বৈধ নয় বা মেয়াদ শেষ হয়েছে।' };
+    if (!res.ok || (!res.data?.ok && !res.data?.verified)) {
+      return { ok: false, error: res.data?.error || 'ভেরিফিকেশন টোকেন বৈধ নয় বা মেয়াদ শেষ হয়েছে।' };
     }
     return { ok: true };
   } catch {
@@ -562,19 +916,12 @@ export async function disableRealBiometric(
 ): Promise<{ success: boolean; remainingCount?: number; message: string }> {
   const isBn = lang === 'bn';
   try {
-    const resp = await fetch(apiUrl('/api/biometric/disable'), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...getSessionAuthHeaders()
-      },
-      body: JSON.stringify({
-        uid: user.uid,
-        ...(credentialId ? { credentialId } : {})
-      })
+    const res = await apiPostJson('/api/biometric/disable', {
+      uid: user.uid,
+      ...(credentialId ? { credentialId } : {})
     });
-    const data = await resp.json().catch(() => null);
-    if (!resp.ok || !data?.success) {
+    const data = res.data;
+    if (!res.ok || !data?.success) {
       return {
         success: false,
         message: data?.error || (isBn ? 'বায়োমেট্রিক বন্ধ করতে সমস্যা হয়েছে।' : 'Failed to disable biometrics.')
@@ -583,6 +930,9 @@ export async function disableRealBiometric(
     const localId = getLocalDeviceBiometricCredentialId(user.uid);
     if (!credentialId || credentialId === localId || Number(data.remainingCount || 0) === 0) {
       setLocalDeviceBiometricCredentialId(user.uid, '');
+      if (isNativeAndroidBiometricRuntime()) {
+        await NativeBiometric.removeCredential({ uid: user.uid, ...(credentialId ? { credentialId } : {}) }).catch(() => {});
+      }
     }
     return {
       success: true,
