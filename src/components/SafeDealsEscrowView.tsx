@@ -50,6 +50,10 @@ import {
 import { User as UserType, Transaction } from '../types';
 import { computeSafeDealsFee } from '../lib/config';
 import { useBackHandler } from '../lib/navigationManager';
+import { BiometricStatusNotice } from './BiometricAutoTrigger';
+import { consumeServerActionToken, hasRealBiometricEnrolled, verifyRealBiometric } from '../lib/biometricAuth';
+import { convertBengaliToEnglishDigits, verifyUserPinWithServer } from '../lib/memberUtils';
+import { getStoredLanguage } from '../lib/i18n';
 
 interface SafeDealsEscrowViewProps {
   liveUser: UserType;
@@ -440,11 +444,104 @@ export const SafeDealsEscrowView = React.memo(function SafeDealsEscrowView({
       setErrorMsg(`আপনার অ্যাকাউন্টে পর্যাপ্ত ব্যালেন্স নেই! প্রয়োজন ৳${totalBuyerPaid.toLocaleString('bn-BD')} BDT (ব্যালেন্স ৳${liveUser.balance.toLocaleString('bn-BD')})।`);
       return;
     }
-    if (sendPin !== liveUser.pin) {
-      setErrorMsg("আপনার নিরাপত্তা পিন নম্বরটি সঠিক নয়!");
+
+    const actionType = 'safe_deal_escrow';
+    const actionPayload = {
+      recipientPhone: sendPhone.trim(),
+      amount: cleanAmount,
+      totalBuyerPaid
+    };
+    const cleanPin = convertBengaliToEnglishDigits(sendPin).replace(/\D/g, '').trim();
+
+    if (!cleanPin) {
+      if (hasRealBiometricEnrolled(liveUser)) {
+        await handleEscrowBiometricSubmit();
+      } else {
+        setErrorMsg("আপনার ৪ ডিজিটের নিরাপত্তা পিন নম্বরটি দিন!");
+      }
       return;
     }
 
+    setSubmitting(true);
+    setErrorMsg('');
+    const pinCheck = await verifyUserPinWithServer(liveUser, cleanPin, { actionType, actionPayload });
+    if (!pinCheck.verified) {
+      setSubmitting(false);
+      setErrorMsg(pinCheck.error || "আপনার নিরাপত্তা পিন নম্বরটি সঠিক নয়!");
+      return;
+    }
+    if (pinCheck.actionToken) {
+      const tokRes = await consumeServerActionToken(liveUser.uid, pinCheck.actionToken, actionType, actionPayload);
+      if (!tokRes.ok) {
+        setSubmitting(false);
+        setErrorMsg(tokRes.error || "অ্যাকশন ভেরিফিকেশন টোকেন যাচাই ব্যর্থ হয়েছে।");
+        return;
+      }
+    }
+
+    await executeSendEscrow(cleanAmount, escrowFee, feeMode, feeBearer, totalBuyerPaid, netSellerAmount);
+  };
+
+  const handleEscrowBiometricSubmit = async () => {
+    if (!allowBuyerSend) {
+      setErrorMsg("বর্তমানে নতুন নিরাপদ লেনদেন পাঠানো সাময়িকভাবে বন্ধ রাখা হয়েছে।");
+      return;
+    }
+    const cleanAmount = parseFloat(sendAmount);
+    if (!sendPhone || isNaN(cleanAmount) || cleanAmount <= 0 || cleanAmount < minEscrowAmount || cleanAmount > maxEscrowAmount) {
+      setErrorMsg("বায়োমেট্রিক যাচাইয়ের আগে মোবাইল/আইডি এবং সঠিক টাকার পরিমাণ লিখুন।");
+      return;
+    }
+    const escrowFee = computeSafeDealsFee(cleanAmount, safeDealsCfg);
+    const feeMode = safeDealsCfg?.feeMode || 'free';
+    const feeBearer = safeDealsCfg?.feeBearer || 'buyer';
+    const totalBuyerPaid = feeBearer === 'buyer' ? Math.round((cleanAmount + escrowFee) * 100) / 100 : cleanAmount;
+    const netSellerAmount = feeBearer === 'seller' ? Math.max(0, Math.round((cleanAmount - escrowFee) * 100) / 100) : cleanAmount;
+    if (totalBuyerPaid > liveUser.balance) {
+      setErrorMsg(`আপনার অ্যাকাউন্টে পর্যাপ্ত ব্যালেন্স নেই! প্রয়োজন ৳${totalBuyerPaid.toLocaleString('bn-BD')} BDT।`);
+      return;
+    }
+
+    setSubmitting(true);
+    setErrorMsg('');
+    try {
+      const actionPayload = {
+        recipientPhone: sendPhone.trim(),
+        amount: cleanAmount,
+        totalBuyerPaid
+      };
+      const bioRes = await verifyRealBiometric(liveUser, getStoredLanguage(), {
+        actionType: 'safe_deal_escrow',
+        actionPayload
+      });
+      if (!bioRes.verified) {
+        setErrorMsg(bioRes.message || 'ফিঙ্গারপ্রিন্ট যাচাই সম্পন্ন হয়নি। ৪ সংখ্যার পিন দিন।');
+        setSubmitting(false);
+        return;
+      }
+      if (bioRes.actionToken) {
+        const tokRes = await consumeServerActionToken(liveUser.uid, bioRes.actionToken, 'safe_deal_escrow', actionPayload);
+        if (!tokRes.ok) {
+          setErrorMsg(tokRes.error || 'বায়োমেট্রিক টোকেন যাচাই ব্যর্থ হয়েছে। ৪ সংখ্যার পিন দিন।');
+          setSubmitting(false);
+          return;
+        }
+      }
+      await executeSendEscrow(cleanAmount, escrowFee, feeMode, feeBearer, totalBuyerPaid, netSellerAmount);
+    } catch {
+      setErrorMsg('বায়োমেট্রিক যাচাই করা যায়নি। অনুগ্রহ করে ৪ সংখ্যার পিন দিন।');
+      setSubmitting(false);
+    }
+  };
+
+  const executeSendEscrow = async (
+    cleanAmount: number,
+    escrowFee: number,
+    feeMode: string,
+    feeBearer: string,
+    totalBuyerPaid: number,
+    netSellerAmount: number
+  ) => {
     setSubmitting(true);
     setErrorMsg('');
     try {
@@ -1438,14 +1535,20 @@ export const SafeDealsEscrowView = React.memo(function SafeDealsEscrowView({
 
                   {/* Security Pin */}
                   <div className="space-y-2">
+                    <BiometricStatusNotice
+                      enrolled={hasRealBiometricEnrolled(liveUser)}
+                      checking={false}
+                      errorMsg=""
+                      onRetry={() => { void handleEscrowBiometricSubmit(); }}
+                    />
                     <label className="block text-xs font-black text-slate-700 uppercase tracking-wider">আপনার 4 ডিজিটের নিরাপত্তা পিন নাম্বার *</label>
                     <input 
                       type="password"
-                      required
+                      inputMode="numeric"
                       maxLength={4}
                       placeholder="••••"
                       value={sendPin}
-                      onChange={(e) => setSendPin(e.target.value)}
+                      onChange={(e) => setSendPin(convertBengaliToEnglishDigits(e.target.value).replace(/\D/g, '').slice(0, 4))}
                       className="w-full px-4 py-4 bg-slate-50 border-2 border-slate-200 text-slate-900 rounded-2xl text-center focus:border-emerald-500 font-mono tracking-[1em] text-xl shadow-inner transition-all"
                     />
                   </div>

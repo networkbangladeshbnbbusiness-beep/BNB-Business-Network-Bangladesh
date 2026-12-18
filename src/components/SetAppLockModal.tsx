@@ -3,6 +3,7 @@ import { User } from '../types';
 import { db } from '../lib/firebase';
 import { doc, updateDoc } from 'firebase/firestore';
 import { hashPinClientAsync } from '../lib/memberUtils';
+import { clearLocalBiometricCache } from '../lib/biometricAuth';
 import { Lock, Eye, EyeOff, ShieldCheck, X, AlertTriangle, KeyRound } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 
@@ -69,12 +70,16 @@ export default function SetAppLockModal({
           pinFailedAttempts: 0,
           pinLockedUntil: 0,
           forcePinResetOnNextLogin: false,
+          biometricsEnabled: false,
+          biometricCredentialId: '',
+          biometricCredentials: [],
           appLockResetRequested: false,
           appLockResetStatus: '',
           pinUpdatedAt: nowIso,
           appLockUpdatedAt: nowIso,
           updatedAt: nowIso
         });
+        clearLocalBiometricCache(user.uid);
         try {
           sessionStorage.setItem('amb_verified_pin', cleanCode);
           localStorage.setItem('amb_user_pin', cleanCode);

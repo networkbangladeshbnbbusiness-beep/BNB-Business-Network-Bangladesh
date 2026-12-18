@@ -10,7 +10,9 @@ import { User as UserType } from '../types';
 import type { SafiProduct } from './SafiPremiumShop';
 import { LiveLocationData } from './SafiLiveLocationWidget';
 import { BANGLADESH_DISTRICTS, findDistrictByName } from '../data/bangladeshDistricts';
-import { verifyUserPin } from '../lib/memberUtils';
+import { convertBengaliToEnglishDigits, verifyUserPinWithServer } from '../lib/memberUtils';
+import { BiometricStatusNotice, useBiometricAutoPrompt } from './BiometricAutoTrigger';
+import { consumeServerActionToken } from '../lib/biometricAuth';
 
 export interface CartCheckoutItem {
   id: string;
@@ -108,6 +110,7 @@ export default function SafiCheckoutModal({
   // Step 2 Security PIN
   const [pinNumber, setPinNumber] = useState('');
   const [pinError, setPinError] = useState<string | null>(null);
+  const [verifyingAuth, setVerifyingAuth] = useState(false);
 
   // Current district's thana list
   const currentDistrictObj = BANGLADESH_DISTRICTS.find(d => d.nameBn === selectedDistrict);
@@ -322,44 +325,107 @@ export default function SafiCheckoutModal({
     setStep(2);
   };
 
+  const buildOrderPayload = (verifiedPin: string) => ({
+    district: selectedDistrict,
+    thana: activeThana,
+    detailedAddress: detailedAddress.trim(),
+    address: fullAddress,
+    primaryPhone: primaryPhone.trim(),
+    primaryPhoneRelation: activePrimaryRelation,
+    secondaryPhone: secondaryPhone.trim(),
+    secondaryPhoneRelation: activeSecondaryRelation,
+    callPreference,
+    deliveryNote: deliveryNote.trim(),
+    liveLocation: locationData,
+    pin: verifiedPin,
+    items: items.map(it => ({
+      id: it.id,
+      name: it.name,
+      price: it.price,
+      quantity: it.quantity,
+      image: it.image
+    })),
+    totalAmount
+  });
+
+  const checkoutBioPrompt = useBiometricAutoPrompt({
+    active: Boolean(isOpen && step === 2 && isBalanceSufficient && !isLoading && !verifyingAuth),
+    user,
+    actionType: 'safi_checkout_order',
+    actionPayload: { totalAmount, itemCount: items.length, primaryPhone: primaryPhone.trim() },
+    onVerified: async (res) => {
+      if (!isBalanceSufficient) {
+        setPinError('আপনার ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই।');
+        return;
+      }
+      setVerifyingAuth(true);
+      setPinError(null);
+      try {
+        if (res.actionToken) {
+          const consumed = await consumeServerActionToken(
+            user.uid,
+            res.actionToken,
+            'safi_checkout_order',
+            { totalAmount, itemCount: items.length, primaryPhone: primaryPhone.trim() }
+          );
+          if (!consumed.ok) {
+            setPinError(consumed.error || 'বায়োমেট্রিক টোকেন যাচাই ব্যর্থ হয়েছে। ৪ সংখ্যার পিন দিন।');
+            setVerifyingAuth(false);
+            return;
+          }
+        }
+        await onConfirmOrder(buildOrderPayload('WEBAUTHN_VERIFIED'));
+      } finally {
+        setVerifyingAuth(false);
+      }
+    }
+  });
+
   // Step 2 Confirm Order
   const handleFinalSubmit = async () => {
-    if (!pinNumber) {
-      setPinError('অনুগ্রহ করে আপনার ৪ সংখ্যার সিকিউরিটি পিন দিন।');
-      return;
-    }
-    if (!verifyUserPin(user, pinNumber)) {
-      setPinError('ভুল পিন নাম্বার প্রদান করেছেন। আবার চেষ্টা করুন।');
-      return;
-    }
     if (!isBalanceSufficient) {
       alert('আপনার ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই। অনুগ্রহ করে ওয়ালেট রিচার্জ করুন।');
       return;
     }
+    const cleanPin = convertBengaliToEnglishDigits(pinNumber).replace(/\D/g, '').trim();
+    if (!cleanPin) {
+      if (checkoutBioPrompt.enrolled) {
+        await checkoutBioPrompt.retryBiometric();
+      } else {
+        setPinError('অনুগ্রহ করে আপনার ৪ সংখ্যার সিকিউরিটি পিন দিন।');
+      }
+      return;
+    }
+    if (!/^\d{4}$/.test(cleanPin)) {
+      setPinError('অনুগ্রহ করে সঠিক ৪ সংখ্যার সিকিউরিটি পিন দিন।');
+      return;
+    }
 
+    setVerifyingAuth(true);
     setPinError(null);
-    await onConfirmOrder({
-      district: selectedDistrict,
-      thana: activeThana,
-      detailedAddress: detailedAddress.trim(),
-      address: fullAddress,
-      primaryPhone: primaryPhone.trim(),
-      primaryPhoneRelation: activePrimaryRelation,
-      secondaryPhone: secondaryPhone.trim(),
-      secondaryPhoneRelation: activeSecondaryRelation,
-      callPreference,
-      deliveryNote: deliveryNote.trim(),
-      liveLocation: locationData,
-      pin: pinNumber,
-      items: items.map(it => ({
-        id: it.id,
-        name: it.name,
-        price: it.price,
-        quantity: it.quantity,
-        image: it.image
-      })),
-      totalAmount
+    const actionPayload = { totalAmount, itemCount: items.length, primaryPhone: primaryPhone.trim() };
+    const pinCheck = await verifyUserPinWithServer(user, cleanPin, {
+      actionType: 'safi_checkout_order',
+      actionPayload
     });
+    if (!pinCheck.verified) {
+      setVerifyingAuth(false);
+      setPinError(pinCheck.error || 'ভুল পিন নাম্বার প্রদান করেছেন। আবার চেষ্টা করুন।');
+      return;
+    }
+    if (pinCheck.actionToken) {
+      const tokCheck = await consumeServerActionToken(user.uid, pinCheck.actionToken, 'safi_checkout_order', actionPayload);
+      if (!tokCheck.ok) {
+        setVerifyingAuth(false);
+        setPinError(tokCheck.error || 'ভেরিফিকেশন টোকেন যাচাই ব্যর্থ হয়েছে।');
+        return;
+      }
+    }
+    try {
+      await onConfirmOrder(buildOrderPayload(cleanPin));
+    } finally {
+      setVerifyingAuth(false);
+    }
   };
 
   return (
@@ -973,13 +1039,20 @@ export default function SafiCheckoutModal({
                 <p className="text-[10px] text-slate-500 font-semibold">অর্ডারটি নিশ্চিত করতে অ্যাকাউন্টের পিন লিখুন</p>
               </div>
 
-              <div className="max-w-xs mx-auto">
+              <div className="max-w-xs mx-auto space-y-2.5 text-left">
+                <BiometricStatusNotice
+                  enrolled={checkoutBioPrompt.enrolled}
+                  checking={checkoutBioPrompt.checking}
+                  errorMsg={checkoutBioPrompt.errorMsg}
+                  onRetry={checkoutBioPrompt.retryBiometric}
+                />
                 <input
                   type="password"
+                  inputMode="numeric"
                   maxLength={4}
                   value={pinNumber}
                   onChange={(e) => {
-                    setPinNumber(e.target.value);
+                    setPinNumber(convertBengaliToEnglishDigits(e.target.value).replace(/\D/g, '').slice(0, 4));
                     if (pinError) setPinError(null);
                   }}
                   placeholder="• • • •"
@@ -998,7 +1071,7 @@ export default function SafiCheckoutModal({
             <div className="flex gap-2.5 pt-1">
               <button
                 type="button"
-                disabled={isLoading}
+                disabled={isLoading || verifyingAuth}
                 onClick={() => setStep(1)}
                 className="py-3 px-4 bg-slate-100 hover:bg-slate-200 active:scale-95 text-slate-700 font-black text-xs rounded-2xl transition cursor-pointer"
               >
@@ -1007,11 +1080,11 @@ export default function SafiCheckoutModal({
 
               <button
                 type="button"
-                disabled={isLoading || pinNumber.length !== 4 || !isBalanceSufficient}
+                disabled={isLoading || verifyingAuth || (pinNumber.length !== 4 && !checkoutBioPrompt.enrolled) || !isBalanceSufficient}
                 onClick={handleFinalSubmit}
                 className="flex-1 py-3.5 bg-gradient-to-r from-amber-600 via-orange-600 to-amber-700 hover:from-amber-700 hover:to-orange-700 active:scale-98 text-white rounded-2xl font-black text-xs transition cursor-pointer flex items-center justify-center gap-2 shadow-md disabled:opacity-50"
               >
-                {isLoading ? (
+                {isLoading || verifyingAuth ? (
                   <>
                     <RefreshCw className="w-4 h-4 animate-spin text-white" />
                     <span>অর্ডার সম্পন্ন হচ্ছে...</span>

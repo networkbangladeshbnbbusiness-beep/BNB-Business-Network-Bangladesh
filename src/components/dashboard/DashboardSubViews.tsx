@@ -99,6 +99,7 @@ import BNBCorporateGuide from '../BNBCorporateGuide';
 import BNBBillPayScreen from '../BNBBillPayScreen';
 import BNBAutoRechargeScreen from '../BNBAutoRechargeScreen';
 import AdEarnScreen from '../AdEarnScreen';
+import { BiometricStatusNotice } from '../BiometricAutoTrigger';
 
 const cleanDescription = (desc: string, status?: string): string => {
   if (!desc) return '';
@@ -238,6 +239,10 @@ const {
     setShopTransferPin = () => {},
     shopTransferLoading = false,
     setShopTransferLoading = () => {},
+    shopBioEnrolled = false,
+    shopBioChecking = false,
+    shopBioError = '',
+    onShopBiometricTrigger,
     syncLiveProfile = () => {},
     handleBuyPremiumSafi = () => {},
     expandedNoticeId = null,
@@ -1133,7 +1138,7 @@ const {
                               </div>
 
                               {/* PIN INPUT */}
-                              <div className="space-y-1">
+                              <div className="space-y-1.5">
                                 <label className="block text-[10px] font-extrabold text-slate-500 uppercase">3. আপনার গোপন নিরাপত্তা পিন কোড</label>
                                 <input
                                   type="password"
@@ -1142,6 +1147,12 @@ const {
                                   placeholder="গোপন নিরাপত্তা পিন দিন..."
                                   maxLength={5}
                                   className="px-3 py-2 w-full bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:outline-none focus:ring-1 focus:ring-orange-500 text-center tracking-widest font-mono placeholder-slate-400"
+                                />
+                                <BiometricStatusNotice
+                                  enrolled={shopBioEnrolled}
+                                  checking={shopBioChecking}
+                                  errorMsg={shopBioError}
+                                  onRetry={onShopBiometricTrigger}
                                 />
                               </div>
 

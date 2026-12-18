@@ -289,8 +289,9 @@ export async function revokeServerAdminSession(firebaseAuthUid?: string | null):
 }
 
 export async function verifyServerAdminActionPin(
-  pin: string
-): Promise<{ success: boolean; locked?: boolean; remainingAttempts?: number; error?: string; message?: string }> {
+  pin: string,
+  actionBind?: { actionType?: string; actionPayload?: Record<string, any> }
+): Promise<{ success: boolean; actionToken?: string; locked?: boolean; remainingAttempts?: number; error?: string; message?: string }> {
   const cleanPin = String(pin || '')
     .trim()
     .replace(/[০-৯]/g, (d) => String('০১২৩৪৫৬৭৮৯'.indexOf(d)))
@@ -305,11 +306,14 @@ export async function verifyServerAdminActionPin(
   try {
     const { ok, data } = await postAdminApiJson(
       '/api/admin/auth/verify-pin',
-      { pin: cleanPin },
+      {
+        pin: cleanPin,
+        ...(actionBind?.actionType ? { actionType: actionBind.actionType, actionPayload: actionBind.actionPayload ?? {} } : {})
+      },
       getAdminAuthHeaders()
     );
     if (ok && data?.success) {
-      return { success: true };
+      return { success: true, actionToken: data.actionToken };
     }
     return {
       success: false,
@@ -325,6 +329,25 @@ export async function verifyServerAdminActionPin(
       message: 'সার্ভারের সাথে সংযোগ করতে সমস্যা হয়েছে। আবার চেষ্টা করুন।'
     };
   }
+}
+
+export async function verifyAdminActionBiometric(
+  adminUser: User,
+  actionBind?: { actionType?: string; actionPayload?: Record<string, any> }
+): Promise<{ success: boolean; actionToken?: string; message?: string }> {
+  if (!isOfficialAdminUser(adminUser) || !adminUser?.uid) {
+    return { success: false, message: 'অফিসিয়াল এডমিন একাউন্ট পাওয়া যায়নি।' };
+  }
+  const { verifyRealBiometric } = await import('./biometricAuth');
+  const res = await verifyRealBiometric(adminUser, 'bn', {
+    actionType: actionBind?.actionType || 'admin_confirm_action',
+    actionPayload: actionBind?.actionPayload ?? {}
+  });
+  return {
+    success: res.verified,
+    actionToken: res.actionToken,
+    message: res.message
+  };
 }
 
 export async function recordAdminLoginSession(adminUser: User): Promise<string> {

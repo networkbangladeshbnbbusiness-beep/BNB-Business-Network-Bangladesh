@@ -4,6 +4,10 @@ import { motion, AnimatePresence } from 'motion/react';
 import { User as UserType, AppConfig } from '../types';
 import { db } from '../lib/firebase';
 import { collection, query, onSnapshot, doc, runTransaction, getDocs, where, addDoc } from 'firebase/firestore';
+import { BiometricStatusNotice, useBiometricAutoPrompt } from './BiometricAutoTrigger';
+import { consumeServerActionToken, hasRealBiometricEnrolled, verifyRealBiometric } from '../lib/biometricAuth';
+import { convertBengaliToEnglishDigits, verifyUserPinWithServer } from '../lib/memberUtils';
+import { getStoredLanguage } from '../lib/i18n';
 
 interface MoneyExchangeModuleProps {
   user: UserType;
@@ -240,21 +244,90 @@ const MoneyExchangeModule: React.FC<MoneyExchangeModuleProps> = ({
       return;
     }
 
-    if (!walletPinInput.trim()) {
-      setToastNotice({ text: 'দয়া করে আপনার 4 বা 5 ডিজিটের ওয়ালেট পিন নম্বরটি প্রদান করুন!', type: 'error' });
-      return;
-    }
-
-    if (walletPinInput !== liveUser.pin) {
-      setToastNotice({ text: 'দুঃখিত, আপনার ওয়ালেট পিন নম্বরটি সঠিক নয়!', type: 'error' });
-      return;
-    }
-
     if ((liveUser.balance || 0) < holdAmount) {
       setToastNotice({ text: `দুঃখিত, আপনার মেইন ব্যালেন্সে পর্যাপ্ত টাকা নেই! বর্তমান ব্যালেন্স: ৳${(liveUser.balance || 0).toLocaleString()}`, type: 'error' });
       return;
     }
 
+    const actionType = 'exchange_create_deal';
+    const actionPayload = { recipientUid: resolvedRecipient.uid, holdAmount };
+    const cleanPin = convertBengaliToEnglishDigits(walletPinInput).replace(/\D/g, '').trim();
+
+    if (!cleanPin) {
+      if (hasRealBiometricEnrolled(liveUser)) {
+        await handleCreateDealBiometric();
+      } else {
+        setToastNotice({ text: 'দয়া করে আপনার ৪ ডিজিটের ওয়ালেট পিন নম্বরটি প্রদান করুন!', type: 'error' });
+      }
+      return;
+    }
+
+    setIsProcessing(true);
+    const pinCheck = await verifyUserPinWithServer(liveUser, cleanPin, { actionType, actionPayload });
+    if (!pinCheck.verified) {
+      setIsProcessing(false);
+      setToastNotice({ text: pinCheck.error || 'দুঃখিত, আপনার ওয়ালেট পিন নম্বরটি সঠিক নয়!', type: 'error' });
+      return;
+    }
+    if (pinCheck.actionToken) {
+      const tokRes = await consumeServerActionToken(liveUser.uid, pinCheck.actionToken, actionType, actionPayload);
+      if (!tokRes.ok) {
+        setIsProcessing(false);
+        setToastNotice({ text: tokRes.error || 'ভেরিফিকেশন টোকেন যাচাই ব্যর্থ হয়েছে।', type: 'error' });
+        return;
+      }
+    }
+
+    await executeCreateDeal(holdAmount);
+  };
+
+  const handleCreateDealBiometric = async () => {
+    if (activeDeal) {
+      setToastNotice({ text: 'দুঃখিত, ইতিমধ্যে একটি নিরাপদ এক্সচেঞ্জ ডিল সচল রয়েছে!', type: 'error' });
+      return;
+    }
+    const holdAmount = Number(holdAmountInput);
+    if (isNaN(holdAmount) || holdAmount <= 0 || !resolvedRecipient) {
+      setToastNotice({ text: 'বায়োমেট্রিক যাচাইয়ের আগে সঠিক প্রাপক ও হোল্ড পরিমাণ লিখুন।', type: 'error' });
+      return;
+    }
+    if ((liveUser.balance || 0) < holdAmount) {
+      setToastNotice({ text: `দুঃখিত, আপনার মেইন ব্যালেন্সে পর্যাপ্ত টাকা নেই!`, type: 'error' });
+      return;
+    }
+
+    setIsProcessing(true);
+    try {
+      const actionPayload = { recipientUid: resolvedRecipient.uid, holdAmount };
+      const bioRes = await verifyRealBiometric(liveUser, getStoredLanguage(), {
+        actionType: 'exchange_create_deal',
+        actionPayload
+      });
+      if (!bioRes.verified) {
+        setToastNotice({ text: bioRes.message || 'ফিঙ্গারপ্রিন্ট যাচাই সম্পন্ন হয়নি। ৪ সংখ্যার পিন দিন।', type: 'error' });
+        setIsProcessing(false);
+        return;
+      }
+      if (bioRes.actionToken) {
+        const tokRes = await consumeServerActionToken(liveUser.uid, bioRes.actionToken, 'exchange_create_deal', actionPayload);
+        if (!tokRes.ok) {
+          setToastNotice({ text: tokRes.error || 'বায়োমেট্রিক টোকেন যাচাই ব্যর্থ হয়েছে। ৪ সংখ্যার পিন দিন।', type: 'error' });
+          setIsProcessing(false);
+          return;
+        }
+      }
+      await executeCreateDeal(holdAmount);
+    } catch {
+      setToastNotice({ text: 'বায়োমেট্রিক যাচাই করা যায়নি। পিন ব্যবহার করুন।', type: 'error' });
+      setIsProcessing(false);
+    }
+  };
+
+  const executeCreateDeal = async (holdAmount: number) => {
+    if (!resolvedRecipient) {
+      setIsProcessing(false);
+      return;
+    }
     setIsProcessing(true);
     const txnId = `TXN-BNB-${Math.floor(10000000 + Math.random() * 90000000)}`;
 
@@ -461,16 +534,9 @@ const MoneyExchangeModule: React.FC<MoneyExchangeModuleProps> = ({
     setActionPin('');
   };
 
-  // Process PIN verified actions
-  const executePinVerifiedAction = async () => {
-    if (!showPinPrompt) return;
-    
-    if (actionPin !== liveUser.pin) {
-      setToastNotice({ text: 'দুঃখিত, আপনার প্রবেশ করানো পিন নম্বরটি সঠিক নয়!', type: 'error' });
-      return;
-    }
-
-    const { action, dealId } = showPinPrompt;
+  // Process PIN or Biometric verified actions
+  const runPinVerifiedAction = async (promptCtx: { action: 'yes_received' | 'complete'; dealId: string }) => {
+    const { action, dealId } = promptCtx;
     setIsProcessing(true);
 
     try {
@@ -619,6 +685,57 @@ const MoneyExchangeModule: React.FC<MoneyExchangeModuleProps> = ({
     } finally {
       setIsProcessing(false);
     }
+  };
+
+  const exchangeStepBioPrompt = useBiometricAutoPrompt({
+    active: Boolean(showPinPrompt && !isProcessing),
+    user: liveUser,
+    actionType: showPinPrompt ? `exchange_${showPinPrompt.action}` : 'exchange_step',
+    actionPayload: { dealId: showPinPrompt?.dealId || '' },
+    onVerified: async (res) => {
+      if (!showPinPrompt) return;
+      const actionType = `exchange_${showPinPrompt.action}`;
+      const actionPayload = { dealId: showPinPrompt.dealId };
+      if (res.actionToken) {
+        const tokRes = await consumeServerActionToken(liveUser.uid, res.actionToken, actionType, actionPayload);
+        if (!tokRes.ok) {
+          setToastNotice({ text: tokRes.error || 'বায়োমেট্রিক টোকেন যাচাই ব্যর্থ হয়েছে। ৪ সংখ্যার পিন দিন।', type: 'error' });
+          return;
+        }
+      }
+      await runPinVerifiedAction(showPinPrompt);
+    }
+  });
+
+  const executePinVerifiedAction = async () => {
+    if (!showPinPrompt) return;
+    const cleanPin = convertBengaliToEnglishDigits(actionPin).replace(/\D/g, '').trim();
+    if (!cleanPin) {
+      if (exchangeStepBioPrompt.enrolled) {
+        await exchangeStepBioPrompt.retryBiometric();
+      } else {
+        setToastNotice({ text: 'দয়া করে আপনার ৪ সংখ্যার ওয়ালেট পিন লিখুন!', type: 'error' });
+      }
+      return;
+    }
+    const actionType = `exchange_${showPinPrompt.action}`;
+    const actionPayload = { dealId: showPinPrompt.dealId };
+    setIsProcessing(true);
+    const pinCheck = await verifyUserPinWithServer(liveUser, cleanPin, { actionType, actionPayload });
+    if (!pinCheck.verified) {
+      setIsProcessing(false);
+      setToastNotice({ text: pinCheck.error || 'দুঃখিত, আপনার প্রবেশ করানো পিন নম্বরটি সঠিক নয়!', type: 'error' });
+      return;
+    }
+    if (pinCheck.actionToken) {
+      const tokRes = await consumeServerActionToken(liveUser.uid, pinCheck.actionToken, actionType, actionPayload);
+      if (!tokRes.ok) {
+        setIsProcessing(false);
+        setToastNotice({ text: tokRes.error || 'ভেরিফিকেশন টোকেন যাচাই ব্যর্থ হয়েছে।', type: 'error' });
+        return;
+      }
+    }
+    await runPinVerifiedAction(showPinPrompt);
   };
 
   // Copy receipt to clipboard
@@ -966,15 +1083,22 @@ const MoneyExchangeModule: React.FC<MoneyExchangeModuleProps> = ({
                 </div>
               </div>
 
-              {/* Wallet PIN */}
-              <div>
+              {/* Wallet PIN / Biometric */}
+              <div className="space-y-2">
+                <BiometricStatusNotice
+                  enrolled={hasRealBiometricEnrolled(liveUser)}
+                  checking={false}
+                  errorMsg=""
+                  onRetry={() => { void handleCreateDealBiometric(); }}
+                />
                 <label className="text-[10px] font-black text-slate-500 uppercase tracking-wider block mb-1">আপনার ওয়ালেট সিকিউরিটি পিন (PIN)</label>
                 <input
                   type="password"
-                  placeholder="4 বা 5 ডিজিটের পিন লিখুন"
-                  maxLength={5}
+                  inputMode="numeric"
+                  placeholder="৪ ডিজিটের পিন লিখুন"
+                  maxLength={4}
                   value={walletPinInput}
-                  onChange={e => setWalletPinInput(e.target.value)}
+                  onChange={e => setWalletPinInput(convertBengaliToEnglishDigits(e.target.value).replace(/\D/g, '').slice(0, 4))}
                   className="w-full bg-slate-50 p-3 rounded-xl border border-slate-200 text-xs font-extrabold focus:bg-white outline-none font-mono"
                 />
               </div>
@@ -1046,13 +1170,20 @@ const MoneyExchangeModule: React.FC<MoneyExchangeModuleProps> = ({
                   </p>
                 </div>
 
-                <div className="space-y-6">
+                <div className="space-y-4">
+                  <BiometricStatusNotice
+                    enrolled={exchangeStepBioPrompt.enrolled}
+                    checking={exchangeStepBioPrompt.checking}
+                    errorMsg={exchangeStepBioPrompt.errorMsg}
+                    onRetry={exchangeStepBioPrompt.retryBiometric}
+                  />
                   <input
                     type="password"
-                    placeholder="আপনার ওয়ালেট পিন লিখুন"
-                    maxLength={5}
+                    inputMode="numeric"
+                    placeholder="আপনার ৪ ডিজিট ওয়ালেট পিন লিখুন"
+                    maxLength={4}
                     value={actionPin}
-                    onChange={e => setActionPin(e.target.value)}
+                    onChange={e => setActionPin(convertBengaliToEnglishDigits(e.target.value).replace(/\D/g, '').slice(0, 4))}
                     className="w-full bg-slate-50 p-5 rounded-2xl border border-slate-200 text-2xl font-extrabold text-center font-mono focus:bg-white outline-none focus:ring-4 focus:ring-emerald-500/10 transition-all"
                   />
 

@@ -2,7 +2,10 @@ import React, { useState, useEffect } from 'react';
 import { User, Transaction, Offer, AppConfig, getEffectiveBalance, generateBNBTrxId, formatShortTrxId } from '../types';
 import { db } from '../lib/firebase';
 import UnifiedBackButton from './UnifiedBackButton';
-import { verifyUserPin } from '../lib/memberUtils';
+import { convertBengaliToEnglishDigits, verifyUserPinWithServer } from '../lib/memberUtils';
+import { BiometricStatusNotice } from './BiometricAutoTrigger';
+import { consumeServerActionToken, hasRealBiometricEnrolled, verifyRealBiometric } from '../lib/biometricAuth';
+import { getStoredLanguage } from '../lib/i18n';
 import { collection, addDoc, doc, updateDoc, setDoc, query, where, getDocs, runTransaction } from 'firebase/firestore';
 import { apiUrl } from '../config/api';
 import { getSessionAuthHeaders, emitSessionInvalidated } from '../lib/sessionGuard';
@@ -350,34 +353,11 @@ export const BNBTelecomScreen = React.memo(function BNBTelecomScreen({
     setPurchaseSuccess(false);
   };
 
-  const handleConfirmPurchase = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setPurchaseError('');
-    
+  const executeDriveOfferPurchase = async (
+    cleanNumber: string,
+    auth: { pin?: string; actionToken?: string; actionType?: string; actionPayload?: Record<string, any> }
+  ) => {
     if (!selectedOffer) return;
-
-    if (appConfig?.telecomEnabled === false) {
-      setPurchaseError('টেলিকম সার্ভিস বর্তমানে সাময়িকভাবে বন্ধ রয়েছে। অনুগ্রহ করে পরে চেষ্টা করুন।');
-      return;
-    }
-
-    const cleanNumber = recipientNumber.trim();
-    const isNumeric = /^\d+$/.test(cleanNumber);
-    if (!cleanNumber || cleanNumber.length !== 11 || !isNumeric) {
-      setPurchaseError('অনুগ্রহ করে সঠিক 11 ডিজিটের প্রাপক মোবাইল নম্বর দিন (মেম্বার আইডি বা অক্ষর গ্রহণযোগ্য নয়)।');
-      return;
-    }
-
-    if (!verifyUserPin(user, inputPin)) {
-      setPurchaseError('ভুল সিকিউরিটি পিন নম্বর! পুনরায় সঠিক পিন দিন।');
-      return;
-    }
-
-    if (getEffectiveBalance(user) < selectedOffer.price) {
-      setPurchaseError('আপনার মেইন ওয়ালেট ব্যালেন্স পর্যাপ্ত নয়! দয়া করে মেইন ড্যাশবোর্ড থেকে টাকা জমা বা রিচার্জ করে ব্যালেন্স বাড়ান।');
-      return;
-    }
-
     try {
       setIsProcessing(true);
 
@@ -391,7 +371,9 @@ export const BNBTelecomScreen = React.memo(function BNBTelecomScreen({
           type: 'prepaid',
           amount: selectedOffer.price,
           package_id: (selectedOffer as any).driveId || selectedOffer.id,
-          pin: inputPin,
+          ...(auth.actionToken
+            ? { actionToken: auth.actionToken, actionType: auth.actionType, actionPayload: auth.actionPayload }
+            : { pin: auth.pin }),
           accountNumber: user.memberId || user.phone
         })
       });
@@ -446,49 +428,100 @@ export const BNBTelecomScreen = React.memo(function BNBTelecomScreen({
     }
   };
 
-  const handleCashRechargeSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleDriveOfferBiometric = async () => {
     setPurchaseError('');
-
-    if (!cashRechargeOperator) {
-      setPurchaseError('দয়া করে আগে রিচার্জ অপারেটর নির্বাচন করুন।');
+    if (!selectedOffer) return;
+    if (appConfig?.telecomEnabled === false) {
+      setPurchaseError('টেলিকম সার্ভিস বর্তমানে সাময়িকভাবে বন্ধ রয়েছে। অনুগ্রহ করে পরে চেষ্টা করুন।');
       return;
     }
+    const cleanNumber = recipientNumber.trim();
+    if (!cleanNumber || cleanNumber.length !== 11 || !/^\d+$/.test(cleanNumber)) {
+      setPurchaseError('অনুগ্রহ করে সঠিক ১১ ডিজিটের প্রাপক মোবাইল নম্বর দিন।');
+      return;
+    }
+    if (getEffectiveBalance(user) < selectedOffer.price) {
+      setPurchaseError('আপনার মেইন ওয়ালেট ব্যালেন্স পর্যাপ্ত নয়!');
+      return;
+    }
+    setIsProcessing(true);
+    const actionType = 'telecom_drive_recharge';
+    const actionPayload = {
+      number: cleanNumber,
+      operator: selectedOffer.operator,
+      amount: selectedOffer.price,
+      packageId: (selectedOffer as any).driveId || selectedOffer.id
+    };
+    const bioRes = await verifyRealBiometric(user, getStoredLanguage(), { actionType, actionPayload });
+    if (!bioRes.verified || !bioRes.actionToken) {
+      setIsProcessing(false);
+      setPurchaseError(bioRes.message || 'ফিঙ্গারপ্রিন্ট যাচাই সম্পন্ন হয়নি। ৪ সংখ্যার পিন দিন।');
+      return;
+    }
+    await executeDriveOfferPurchase(cleanNumber, {
+      actionToken: bioRes.actionToken,
+      actionType,
+      actionPayload
+    });
+  };
+
+  const handleConfirmPurchase = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPurchaseError('');
+    
+    if (!selectedOffer) return;
 
     if (appConfig?.telecomEnabled === false) {
       setPurchaseError('টেলিকম সার্ভিস বর্তমানে সাময়িকভাবে বন্ধ রয়েছে। অনুগ্রহ করে পরে চেষ্টা করুন।');
       return;
     }
 
-    const minAmt = Math.max(1, Number(appConfig?.telecomMinRecharge) || 10);
-    const maxAmt = Number(appConfig?.telecomMaxRecharge) || 0;
-    const reloadAmt = Number(cashRechargeAmount);
-    if (!reloadAmt || reloadAmt < minAmt) {
-      setPurchaseError(`সর্বনিম্ন ক্যাশ রিচার্জ ${minAmt} টাকা হতে হবে।`);
-      return;
-    }
-    if (maxAmt > 0 && reloadAmt > maxAmt) {
-      setPurchaseError(`সর্বোচ্চ ক্যাশ রিচার্জ ${maxAmt} টাকা পর্যন্ত অনুমোদিত।`);
+    const cleanNumber = recipientNumber.trim();
+    const isNumeric = /^\d+$/.test(cleanNumber);
+    if (!cleanNumber || cleanNumber.length !== 11 || !isNumeric) {
+      setPurchaseError('অনুগ্রহ করে সঠিক 11 ডিজিটের প্রাপক মোবাইল নম্বর দিন (মেম্বার আইডি বা অক্ষর গ্রহণযোগ্য নয়)।');
       return;
     }
 
-    const cleanCashNumber = cashRecipientNumber.trim();
-    const isNumeric = /^\d+$/.test(cleanCashNumber);
-    if (!cleanCashNumber || cleanCashNumber.length !== 11 || !isNumeric) {
-      setPurchaseError('11 ডিজিটের সঠিক মোবাইল নম্বর লিখুন (মেম্বার আইডি বা অক্ষর গ্রহণযোগ্য নয়)।');
+    if (getEffectiveBalance(user) < selectedOffer.price) {
+      setPurchaseError('আপনার মেইন ওয়ালেট ব্যালেন্স পর্যাপ্ত নয়! দয়া করে মেইন ড্যাশবোর্ড থেকে টাকা জমা বা রিচার্জ করে ব্যালেন্স বাড়ান।');
       return;
     }
 
-    if (!verifyUserPin(user, cashRechargePin)) {
-      setPurchaseError('ভুল সিকিউরিটি পিন নম্বর! পুনরায় সঠিক পিন দিন।');
+    const cleanPin = convertBengaliToEnglishDigits(inputPin).replace(/\D/g, '').trim();
+    if (!cleanPin) {
+      if (hasRealBiometricEnrolled(user)) {
+        await handleDriveOfferBiometric();
+      } else {
+        setPurchaseError('অনুগ্রহ করে আপনার ৪ সংখ্যার সিকিউরিটি পিন দিন।');
+      }
       return;
     }
 
-    if (getEffectiveBalance(user) < reloadAmt) {
-      setPurchaseError('অপর্যাপ্ত মেইন ওয়ালেট ব্যালেন্স! দয়া করে ড্যাশবোর্ড বা হোম পেজ থেকে ওয়ালেট ব্যালেন্স রিচার্জ করুন।');
+    const actionType = 'telecom_drive_recharge';
+    const actionPayload = {
+      number: cleanNumber,
+      operator: selectedOffer.operator,
+      amount: selectedOffer.price,
+      packageId: (selectedOffer as any).driveId || selectedOffer.id
+    };
+    setIsProcessing(true);
+    const pinCheck = await verifyUserPinWithServer(user, cleanPin, { actionType, actionPayload });
+    if (!pinCheck.verified) {
+      setIsProcessing(false);
+      setPurchaseError(pinCheck.error || 'ভুল সিকিউরিটি পিন নম্বর! পুনরায় সঠিক পিন দিন।');
       return;
     }
 
+    await executeDriveOfferPurchase(
+      cleanNumber,
+      pinCheck.actionToken
+        ? { actionToken: pinCheck.actionToken, actionType, actionPayload }
+        : { pin: cleanPin }
+    );
+  };
+
+  const executeCashRecharge = async (reloadAmt: number, cleanCashNumber: string) => {
     try {
       const rate = ['Alaap', 'Brilliant'].includes(cashRechargeOperator)
         ? 0
@@ -610,6 +643,121 @@ export const BNBTelecomScreen = React.memo(function BNBTelecomScreen({
       setPurchaseError(`মোবাইল রিচার্জ সম্পন্নকরণ ব্যর্থ হয়েছে`);
       setIsProcessing(false);
     }
+  };
+
+  const handleCashRechargeBiometric = async () => {
+    setPurchaseError('');
+    if (!cashRechargeOperator) {
+      setPurchaseError('দয়া করে আগে রিচার্জ অপারেটর নির্বাচন করুন।');
+      return;
+    }
+    if (appConfig?.telecomEnabled === false) {
+      setPurchaseError('টেলিকম সার্ভিস বর্তমানে সাময়িকভাবে বন্ধ রয়েছে। অনুগ্রহ করে পরে চেষ্টা করুন।');
+      return;
+    }
+    const minAmt = Math.max(1, Number(appConfig?.telecomMinRecharge) || 10);
+    const maxAmt = Number(appConfig?.telecomMaxRecharge) || 0;
+    const reloadAmt = Number(cashRechargeAmount);
+    if (!reloadAmt || reloadAmt < minAmt || (maxAmt > 0 && reloadAmt > maxAmt)) {
+      setPurchaseError(`সঠিক রিচার্জ পরিমাণ লিখুন।`);
+      return;
+    }
+    const cleanCashNumber = cashRecipientNumber.trim();
+    if (!cleanCashNumber || cleanCashNumber.length !== 11 || !/^\d+$/.test(cleanCashNumber)) {
+      setPurchaseError('১১ ডিজিটের সঠিক মোবাইল নম্বর লিখুন।');
+      return;
+    }
+    if (getEffectiveBalance(user) < reloadAmt) {
+      setPurchaseError('অপর্যাপ্ত মেইন ওয়ালেট ব্যালেন্স!');
+      return;
+    }
+    setIsProcessing(true);
+    const actionType = 'telecom_cash_recharge';
+    const actionPayload = { operator: cashRechargeOperator, number: cleanCashNumber, amount: reloadAmt };
+    const bioRes = await verifyRealBiometric(user, getStoredLanguage(), { actionType, actionPayload });
+    if (!bioRes.verified) {
+      setIsProcessing(false);
+      setPurchaseError(bioRes.message || 'ফিঙ্গারপ্রিন্ট যাচাই সম্পন্ন হয়নি। ৪ সংখ্যার পিন দিন।');
+      return;
+    }
+    if (bioRes.actionToken) {
+      const tokRes = await consumeServerActionToken(user.uid, bioRes.actionToken, actionType, actionPayload);
+      if (!tokRes.ok) {
+        setIsProcessing(false);
+        setPurchaseError(tokRes.error || 'বায়োমেট্রিক টোকেন যাচাই ব্যর্থ হয়েছে। ৪ সংখ্যার পিন দিন।');
+        return;
+      }
+    }
+    await executeCashRecharge(reloadAmt, cleanCashNumber);
+  };
+
+  const handleCashRechargeSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPurchaseError('');
+
+    if (!cashRechargeOperator) {
+      setPurchaseError('দয়া করে আগে রিচার্জ অপারেটর নির্বাচন করুন।');
+      return;
+    }
+
+    if (appConfig?.telecomEnabled === false) {
+      setPurchaseError('টেলিকম সার্ভিস বর্তমানে সাময়িকভাবে বন্ধ রয়েছে। অনুগ্রহ করে পরে চেষ্টা করুন।');
+      return;
+    }
+
+    const minAmt = Math.max(1, Number(appConfig?.telecomMinRecharge) || 10);
+    const maxAmt = Number(appConfig?.telecomMaxRecharge) || 0;
+    const reloadAmt = Number(cashRechargeAmount);
+    if (!reloadAmt || reloadAmt < minAmt) {
+      setPurchaseError(`সর্বনিম্ন ক্যাশ রিচার্জ ${minAmt} টাকা হতে হবে।`);
+      return;
+    }
+    if (maxAmt > 0 && reloadAmt > maxAmt) {
+      setPurchaseError(`সর্বোচ্চ ক্যাশ রিচার্জ ${maxAmt} টাকা পর্যন্ত অনুমোদিত।`);
+      return;
+    }
+
+    const cleanCashNumber = cashRecipientNumber.trim();
+    const isNumeric = /^\d+$/.test(cleanCashNumber);
+    if (!cleanCashNumber || cleanCashNumber.length !== 11 || !isNumeric) {
+      setPurchaseError('11 ডিজিটের সঠিক মোবাইল নম্বর লিখুন (মেম্বার আইডি বা অক্ষর গ্রহণযোগ্য নয়)।');
+      return;
+    }
+
+    if (getEffectiveBalance(user) < reloadAmt) {
+      setPurchaseError('অপর্যাপ্ত মেইন ওয়ালেট ব্যালেন্স! দয়া করে ড্যাশবোর্ড বা হোম পেজ থেকে ওয়ালেট ব্যালেন্স রিচার্জ করুন।');
+      return;
+    }
+
+    const cleanPin = convertBengaliToEnglishDigits(cashRechargePin).replace(/\D/g, '').trim();
+    if (!cleanPin) {
+      if (hasRealBiometricEnrolled(user)) {
+        await handleCashRechargeBiometric();
+      } else {
+        setPurchaseError('অনুগ্রহ করে আপনার ৪ সংখ্যার সিকিউরিটি পিন দিন।');
+      }
+      return;
+    }
+
+    const actionType = 'telecom_cash_recharge';
+    const actionPayload = { operator: cashRechargeOperator, number: cleanCashNumber, amount: reloadAmt };
+    setIsProcessing(true);
+    const pinCheck = await verifyUserPinWithServer(user, cleanPin, { actionType, actionPayload });
+    if (!pinCheck.verified) {
+      setIsProcessing(false);
+      setPurchaseError(pinCheck.error || 'ভুল সিকিউরিটি পিন নম্বর! পুনরায় সঠিক পিন দিন।');
+      return;
+    }
+    if (pinCheck.actionToken) {
+      const tokRes = await consumeServerActionToken(user.uid, pinCheck.actionToken, actionType, actionPayload);
+      if (!tokRes.ok) {
+        setIsProcessing(false);
+        setPurchaseError(tokRes.error || 'অ্যাকশন ভেরিফিকেশন টোকেন যাচাই ব্যর্থ হয়েছে।');
+        return;
+      }
+    }
+
+    await executeCashRecharge(reloadAmt, cleanCashNumber);
   };
 
   const categoryTabList = [
@@ -1185,14 +1333,20 @@ export const BNBTelecomScreen = React.memo(function BNBTelecomScreen({
                     </div>
 
                     {/* Security Transaction Pin Verification */}
-                    <div>
+                    <div className="space-y-1.5">
+                      <BiometricStatusNotice
+                        enrolled={hasRealBiometricEnrolled(user)}
+                        checking={false}
+                        errorMsg=""
+                        onRetry={() => { void handleDriveOfferBiometric(); }}
+                      />
                       <label className="block text-[10px] font-extrabold text-slate-500 mb-1">আপনার 4 ডিজিটের সিকিউরিটি পিন</label>
                       <input
                         type="password"
-                        required
+                        inputMode="numeric"
                         maxLength={4}
                         value={inputPin}
-                        onChange={(e) => setInputPin(e.target.value.replace(/\D/g, ''))}
+                        onChange={(e) => setInputPin(convertBengaliToEnglishDigits(e.target.value).replace(/\D/g, '').slice(0, 4))}
                         placeholder="••••"
                         className="block w-full px-4 py-2 bg-slate-50 border border-slate-202 rounded-xl tracking-widest text-center font-mono text-sm focus:ring-1 focus:ring-indigo-600 focus:outline-none font-extrabold text-slate-805"
                       />
@@ -1249,22 +1403,63 @@ export const BNBTelecomScreen = React.memo(function BNBTelecomScreen({
                 <form onSubmit={async (e) => {
                   e.preventDefault();
                   setAddBalanceMsg(null);
-                  if (Number(addBalanceAmount) > (user.balance || 0)) {
+                  const addAmt = Number(addBalanceAmount);
+                  if (!addAmt || addAmt <= 0) {
+                    setAddBalanceMsg({ text: 'সঠিক পরিমাণ লিখুন', type: 'error' });
+                    return;
+                  }
+                  if (addAmt > (user.balance || 0)) {
                     setAddBalanceMsg({ text: 'ব্যালেন্স অপর্যাপ্ত', type: 'error' });
                     return;
                   }
-                  if (addBalancePin !== user.pin) {
-                    setAddBalanceMsg({ text: 'ভুল পিন', type: 'error' });
-                    return;
-                  }
+                  const actionType = 'telecom_add_balance';
+                  const actionPayload = { amount: addAmt };
+                  const cleanPin = convertBengaliToEnglishDigits(addBalancePin).replace(/\D/g, '').trim();
+
                   setIsProcessing(true);
+                  if (!cleanPin) {
+                    if (!hasRealBiometricEnrolled(user)) {
+                      setIsProcessing(false);
+                      setAddBalanceMsg({ text: '৪ সংখ্যার পিন দিন।', type: 'error' });
+                      return;
+                    }
+                    const bioRes = await verifyRealBiometric(user, getStoredLanguage(), { actionType, actionPayload });
+                    if (!bioRes.verified) {
+                      setIsProcessing(false);
+                      setAddBalanceMsg({ text: bioRes.message || 'ফিঙ্গারপ্রিন্ট যাচাই সম্পন্ন হয়নি। পিন দিন।', type: 'error' });
+                      return;
+                    }
+                    if (bioRes.actionToken) {
+                      const tokRes = await consumeServerActionToken(user.uid, bioRes.actionToken, actionType, actionPayload);
+                      if (!tokRes.ok) {
+                        setIsProcessing(false);
+                        setAddBalanceMsg({ text: tokRes.error || 'বায়োমেট্রিক টোকেন যাচাই ব্যর্থ হয়েছে।', type: 'error' });
+                        return;
+                      }
+                    }
+                  } else {
+                    const pinCheck = await verifyUserPinWithServer(user, cleanPin, { actionType, actionPayload });
+                    if (!pinCheck.verified) {
+                      setIsProcessing(false);
+                      setAddBalanceMsg({ text: pinCheck.error || 'ভুল পিন', type: 'error' });
+                      return;
+                    }
+                    if (pinCheck.actionToken) {
+                      const tokRes = await consumeServerActionToken(user.uid, pinCheck.actionToken, actionType, actionPayload);
+                      if (!tokRes.ok) {
+                        setIsProcessing(false);
+                        setAddBalanceMsg({ text: tokRes.error || 'ভেরিফিকেশন টোকেন যাচাই ব্যর্থ হয়েছে।', type: 'error' });
+                        return;
+                      }
+                    }
+                  }
                   try {
-                    const commission = Number(addBalanceAmount) * 0.02; // 2%
-                    const totalToAdd = Number(addBalanceAmount) + commission;
+                    const commission = addAmt * 0.02; // 2%
+                    const totalToAdd = addAmt + commission;
                     const userRef = doc(db, 'users', user.uid);
                     await updateDoc(userRef, {
-                      balance: (user.balance || 0) - Number(addBalanceAmount),
-                      mainBalance: (user.balance || 0) - Number(addBalanceAmount),
+                      balance: (user.balance || 0) - addAmt,
+                      mainBalance: (user.balance || 0) - addAmt,
                       telecomBalance: (user.telecomBalance || 0) + totalToAdd
                     });
                     setAddBalanceMsg({ text: 'সফলভাবে রিচার্জ ব্যালেন্সে টাকা যুক্ত হয়েছে।', type: 'success' });
@@ -1286,9 +1481,59 @@ export const BNBTelecomScreen = React.memo(function BNBTelecomScreen({
                     <input type="number" value={addBalanceAmount} onChange={(e) => setAddBalanceAmount(e.target.value)} required className="w-full p-3 bg-slate-50 border rounded-xl text-sm font-mono focus:outline-none" placeholder="1000" />
                     <p className="text-[10px] text-emerald-600 font-bold mt-1">কমিশন (2%): ৳{(Number(addBalanceAmount) * 0.02).toFixed(2)}</p>
                   </div>
-                  <div>
+                  <div className="space-y-1.5">
+                    <BiometricStatusNotice
+                      enrolled={hasRealBiometricEnrolled(user)}
+                      checking={false}
+                      errorMsg=""
+                      onRetry={async () => {
+                        const addAmt = Number(addBalanceAmount);
+                        if (!addAmt || addAmt <= 0 || addAmt > (user.balance || 0)) {
+                          setAddBalanceMsg({ text: 'আগে সঠিক পরিমাণ লিখুন', type: 'error' });
+                          return;
+                        }
+                        setIsProcessing(true);
+                        const actionType = 'telecom_add_balance';
+                        const actionPayload = { amount: addAmt };
+                        const bioRes = await verifyRealBiometric(user, getStoredLanguage(), { actionType, actionPayload });
+                        if (!bioRes.verified) {
+                          setIsProcessing(false);
+                          setAddBalanceMsg({ text: bioRes.message || 'ফিঙ্গারপ্রিন্ট যাচাই সম্পন্ন হয়নি।', type: 'error' });
+                          return;
+                        }
+                        if (bioRes.actionToken) {
+                          const tokRes = await consumeServerActionToken(user.uid, bioRes.actionToken, actionType, actionPayload);
+                          if (!tokRes.ok) {
+                            setIsProcessing(false);
+                            setAddBalanceMsg({ text: tokRes.error || 'বায়োমেট্রিক টোকেন যাচাই ব্যর্থ হয়েছে।', type: 'error' });
+                            return;
+                          }
+                        }
+                        try {
+                          const commission = addAmt * 0.02;
+                          const totalToAdd = addAmt + commission;
+                          const userRef = doc(db, 'users', user.uid);
+                          await updateDoc(userRef, {
+                            balance: (user.balance || 0) - addAmt,
+                            mainBalance: (user.balance || 0) - addAmt,
+                            telecomBalance: (user.telecomBalance || 0) + totalToAdd
+                          });
+                          setAddBalanceMsg({ text: 'সফলভাবে রিচার্জ ব্যালেন্সে টাকা যুক্ত হয়েছে।', type: 'success' });
+                          setTimeout(() => {
+                            setShowAddBalanceModal(false);
+                            setAddBalanceAmount('');
+                            setAddBalancePin('');
+                            setAddBalanceMsg(null);
+                          }, 1200);
+                        } catch {
+                          setAddBalanceMsg({ text: 'ট্রানজেকশন ব্যর্থ হয়েছে।', type: 'error' });
+                        } finally {
+                          setIsProcessing(false);
+                        }
+                      }}
+                    />
                     <label className="text-xs font-bold text-slate-600 block mb-1">পিন নম্বর</label>
-                    <input type="password" value={addBalancePin} onChange={(e) => setAddBalancePin(e.target.value)} required maxLength={4} className="w-full p-3 bg-slate-50 border rounded-xl text-sm font-mono focus:outline-none" placeholder="••••" />
+                    <input type="password" inputMode="numeric" value={addBalancePin} onChange={(e) => setAddBalancePin(convertBengaliToEnglishDigits(e.target.value).replace(/\D/g, '').slice(0, 4))} maxLength={4} className="w-full p-3 bg-slate-50 border rounded-xl text-sm font-mono focus:outline-none" placeholder="••••" />
                   </div>
                   <div className="flex gap-3 pt-2">
                     <button type="button" onClick={() => setShowAddBalanceModal(false)} className="flex-1 py-3 bg-slate-100 hover:bg-slate-200 rounded-xl text-xs font-bold transition">বাতিল</button>
@@ -1435,14 +1680,20 @@ export const BNBTelecomScreen = React.memo(function BNBTelecomScreen({
                       />
                     </div>
 
-                    <div>
+                    <div className="space-y-1.5">
+                      <BiometricStatusNotice
+                        enrolled={hasRealBiometricEnrolled(user)}
+                        checking={false}
+                        errorMsg=""
+                        onRetry={() => { void handleCashRechargeBiometric(); }}
+                      />
                       <label className="block text-[10px] text-slate-500 mb-1 uppercase">সিকিউরিটি পিন নম্বর</label>
                       <input
                         type="password"
-                        required
+                        inputMode="numeric"
                         maxLength={4}
                         value={cashRechargePin}
-                        onChange={(e) => setCashRechargePin(e.target.value.replace(/\D/g, ''))}
+                        onChange={(e) => setCashRechargePin(convertBengaliToEnglishDigits(e.target.value).replace(/\D/g, '').slice(0, 4))}
                         placeholder="••••"
                         className="w-full p-3 bg-slate-50 border border-slate-202 rounded-xl text-center font-mono text-lg tracking-widest text-slate-805 focus:outline-none"
                       />

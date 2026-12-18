@@ -10,7 +10,15 @@ import { BNBLogo } from './BNBLogo';
 import { getLockoutState, recordFailedAttempt, clearLockoutState, LockoutState } from '../lib/lockoutUtils';
 import LockoutScreen from './LockoutScreen';
 import { apiUrl } from '../config/api';
-import { isOfficialAdminUser, registerServerAdminSession, clearStoredAdminToken } from '../lib/adminAccessControl';
+import { isOfficialAdminUser, registerServerAdminSession, clearStoredAdminToken, setStoredAdminToken } from '../lib/adminAccessControl';
+import { useBiometricAutoPrompt, BiometricStatusNotice } from './BiometricAutoTrigger';
+import {
+  clearLocalBiometricCache,
+  consumeServerActionToken,
+  markBiometricFirstPinPromptDone,
+  registerRealBiometric,
+  shouldPromptBiometricAfterFirstPin
+} from '../lib/biometricAuth';
 
 // Comprehensive global country list with flags & dialed codes
 const countries = [
@@ -190,12 +198,62 @@ export default function LockScreen({
     };
   }, [user?.uid]);
 
+  const effectiveLockUser = prefetchedUserDocRef.current || user;
+  const isOfficialAdminUnlock = Boolean(isOfficialAdminUser(user) && !isLogoutMode);
+  const lockActionType = isLogoutMode
+    ? 'logout_unlock'
+    : user?.isAppLocked
+    ? 'secret_app_unlock'
+    : isOfficialAdminUnlock
+    ? 'admin_unlock'
+    : 'pin_unlock';
+
+  const [showForgotPinModal, setShowForgotPinModal] = useState(false);
+
+  const biometricPrompt = useBiometricAutoPrompt({
+    active: Boolean(user?.uid && !lockoutInfo.isLocked && !showForgotPinModal),
+    user: effectiveLockUser,
+    actionType: lockActionType,
+    actionPayload: { uid: user?.uid || '', mode: lockActionType },
+    isAdminUnlock: isOfficialAdminUnlock,
+    onVerified: async (res) => {
+      if (isOfficialAdminUnlock) {
+        if (res.adminToken) {
+          setStoredAdminToken(res.adminToken);
+          clearLockoutState(userIdentifier);
+          onUnlock();
+        }
+        return;
+      }
+
+      if (res.actionToken && user?.uid) {
+        const consumed = await consumeServerActionToken(user.uid, res.actionToken, lockActionType, {
+          uid: user.uid,
+          mode: lockActionType
+        });
+        if (!consumed.ok) {
+          setError(consumed.error || (isBn ? 'বায়োমেট্রিক টোকেন যাচাই ব্যর্থ হয়েছে। ৪ সংখ্যার পিন দিন।' : 'Biometric token check failed. Use PIN.'));
+          return;
+        }
+      }
+
+      clearLockoutState(userIdentifier);
+      if (isLogoutMode) {
+        onLogout();
+      } else {
+        if (user?.isAppLocked && user?.uid) {
+          updateDoc(doc(db, 'users', user.uid), { isAppLocked: false }).catch(() => {});
+        }
+        onUnlock();
+      }
+    }
+  });
+
   // Secret App Lock (2nd step lock) states
   const [secretCodeInput, setSecretCodeInput] = useState('');
   const [showSecretCode, setShowSecretCode] = useState(false);
 
   // Forgot PIN state fields
-  const [showForgotPinModal, setShowForgotPinModal] = useState(false);
   const [forgotPhone, setForgotPhone] = useState('');
   const [forgotMemberId, setForgotMemberId] = useState('');
   const [newResetPin, setNewResetPin] = useState('');
@@ -395,9 +453,13 @@ export default function LockScreen({
             pinFailedAttempts: 0,
             pinLockedUntil: 0,
             forcePinResetOnNextLogin: false,
+            biometricsEnabled: false,
+            biometricCredentialId: '',
+            biometricCredentials: [],
             pinUpdatedAt: nowIso,
             updatedAt: nowIso
           });
+          clearLocalBiometricCache(user.uid);
           try {
             sessionStorage.setItem('amb_verified_pin', cleanNewPin);
             localStorage.setItem('amb_user_pin', cleanNewPin);
@@ -423,6 +485,7 @@ export default function LockScreen({
       }
 
       clearLockoutState(userIdentifier);
+      clearLocalBiometricCache(user.uid);
       setResetMessage(isBn ? 'আপনার 4 ডিজিট পিন সফলভাবে পরিবর্তন করা হয়েছে!' : 'Your 4-digit PIN has been updated successfully!');
       setPin('');
 
@@ -589,6 +652,10 @@ export default function LockScreen({
           clearLockoutState(userIdentifier);
           pinRef.current = '';
           setPin('');
+          if (await shouldPromptBiometricAfterFirstPin(effectiveLockUser, isBn ? 'bn' : 'en')) {
+            markBiometricFirstPinPromptDone(user.uid);
+            await registerRealBiometric(user, isBn ? 'bn' : 'en').catch(() => null);
+          }
           onUnlock(targetPin);
           return;
         }
@@ -616,6 +683,10 @@ export default function LockScreen({
         if (isLogoutMode) {
           onLogout();
         } else {
+          if (user?.uid && (await shouldPromptBiometricAfterFirstPin(effectiveLockUser, isBn ? 'bn' : 'en'))) {
+            markBiometricFirstPinPromptDone(user.uid);
+            await registerRealBiometric(user, isBn ? 'bn' : 'en').catch(() => null);
+          }
           onUnlock(targetPin);
         }
       } else if (data.forcePinReset) {
@@ -702,6 +773,10 @@ export default function LockScreen({
           onLogout();
         } else {
           if (user?.uid) {
+            if (await shouldPromptBiometricAfterFirstPin(effectiveLockUser, isBn ? 'bn' : 'en')) {
+              markBiometricFirstPinPromptDone(user.uid);
+              await registerRealBiometric(user, isBn ? 'bn' : 'en').catch(() => null);
+            }
             const userRef = doc(db, 'users', user.uid);
             updateDoc(userRef, {
               isAppLocked: false
@@ -852,6 +927,13 @@ export default function LockScreen({
               </div>
             )}
 
+            <BiometricStatusNotice
+              enrolled={biometricPrompt.enrolled}
+              checking={biometricPrompt.checking}
+              errorMsg={biometricPrompt.errorMsg}
+              onRetry={biometricPrompt.retryBiometric}
+            />
+
             {/* Secret Code Form */}
             <form onSubmit={handleVerifySecretLock} className="space-y-3.5 pt-1">
               <div>
@@ -997,6 +1079,15 @@ export default function LockScreen({
                   </span>
                 )}
               </div>
+            </div>
+
+            <div className="w-full max-w-[300px] shrink-0">
+              <BiometricStatusNotice
+                enrolled={biometricPrompt.enrolled}
+                checking={biometricPrompt.checking}
+                errorMsg={biometricPrompt.errorMsg}
+                onRetry={biometricPrompt.retryBiometric}
+              />
             </div>
 
             {/* Tactile PIN Pad Grid */}

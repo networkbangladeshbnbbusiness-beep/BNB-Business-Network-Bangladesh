@@ -1709,6 +1709,7 @@ export async function hashPinClientAsync(pin: string): Promise<string> {
 
 export interface VerifyPinResult {
   verified: boolean;
+  actionToken?: string;
   locked?: boolean;
   remainingSeconds?: number;
   remainingAttempts?: number;
@@ -1717,16 +1718,17 @@ export interface VerifyPinResult {
 }
 
 /**
- * Universal PIN Verification (< 150ms guaranteed):
- * 1. Verifies directly against prefetched or live Firestore user document FIRST so the user never waits for a cold-starting HTTP server.
- * 2. Checks plain/cached PIN in 0ms first, then register-optimized scryptHexAsync (~120ms) if needed, and restores plain pin/appLockCode to Firestore in background for 0ms future unlocks.
- * 3. Falls back to /api/auth/verify-pin only if direct Firestore access fails.
+ * Authoritative Server-First PIN Verification:
+ * 1. Calls /api/auth/verify-pin first so server-side rate-limiting (5 attempts -> 15 min lock)
+ *    and single-use actionToken binding are strictly enforced.
+ * 2. Falls back to Firestore scrypt verification only if the server is offline/unreachable.
  */
 export async function verifyPinUniversal(
   uid: string,
   email: string,
   inputPin: string,
-  prefetchedUserData?: any
+  prefetchedUserData?: any,
+  actionBind?: { actionType?: string; actionPayload?: Record<string, any> }
 ): Promise<VerifyPinResult> {
   const cleanPin = convertBengaliToEnglishDigits(String(inputPin || '')).trim();
   if (!cleanPin || !/^\d{4}$/.test(cleanPin)) {
@@ -1736,7 +1738,48 @@ export async function verifyPinUniversal(
     };
   }
 
-  // Step 1: Ultra-Fast Direct Firestore & Prefetched Verification (< 150ms)
+  // Step 1: Server endpoint verification (enforces rate limiting + issues single-use actionToken)
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const resp = await fetch(apiUrl('/api/auth/verify-pin'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        uid: uid || '',
+        email: email || '',
+        pin: cleanPin,
+        ...(actionBind?.actionType ? { actionType: actionBind.actionType, actionPayload: actionBind.actionPayload ?? {} } : {})
+      }),
+      signal: controller.signal
+    });
+    clearTimeout(timer);
+    const data = await resp.json().catch(() => null);
+    if (data && (resp.ok || resp.status === 400 || resp.status === 401 || resp.status === 403 || resp.status === 423)) {
+      if (resp.ok && data?.verified === true) {
+        try {
+          if (typeof window !== 'undefined') {
+            sessionStorage.setItem('amb_verified_pin', cleanPin);
+            localStorage.setItem('amb_user_pin', cleanPin);
+            if (uid) localStorage.setItem('amb_user_pin_uid', uid);
+          }
+        } catch (e) {}
+        return { verified: true, actionToken: data.actionToken };
+      }
+      return {
+        verified: false,
+        locked: Boolean(data?.locked),
+        remainingSeconds: data?.remainingSeconds,
+        remainingAttempts: data?.remainingAttempts,
+        forcePinReset: Boolean(data?.forcePinReset),
+        error: String(data?.error || '') || 'ভুল পিন! সঠিক 4 ডিজিট পিন দিন অথবা নিচে পিন রিসেট করুন।'
+      };
+    }
+  } catch (e) {
+    // Server unreachable / timed out -> fall through to Firestore scrypt verification
+  }
+
+  // Step 2: Direct Firestore & Prefetched Scrypt Verification fallback (when offline)
   try {
     let targetUid = (uid || '').trim();
     let userData: any = prefetchedUserData && typeof prefetchedUserData === 'object' ? prefetchedUserData : null;
@@ -1801,10 +1844,6 @@ export async function verifyPinUniversal(
       const storedHash = String(userData.pinHash || '').trim();
 
       if (storedHash.startsWith('scrypt$')) {
-        // Authoritative Mode: When pinHash exists, ONLY the current pinHash is valid.
-        // Changing PIN immediately invalidates any old PIN (even if stale legacy fields existed).
-
-        // A. 0ms Instant Check against verified local cache cryptographically tied to exact current storedHash
         if (typeof window !== 'undefined' && targetUid) {
           try {
             const cachedPin = localStorage.getItem('amb_user_pin');
@@ -1820,7 +1859,6 @@ export async function verifyPinUniversal(
           } catch (e) {}
         }
 
-        // B. ~120ms Authoritative Scrypt Check against Firestore pinHash
         if (!matched) {
           const parts = storedHash.split('$');
           if (parts.length === 3 && parts[1] && parts[2]) {
@@ -1831,7 +1869,6 @@ export async function verifyPinUniversal(
           }
         }
       } else {
-        // Legacy Mode: Only for ancient accounts that have NO pinHash stored yet
         const legacyCandidates = [
           userData.pin,
           userData.appLockCode,
@@ -1842,7 +1879,6 @@ export async function verifyPinUniversal(
           if (cand !== undefined && cand !== null) {
             const engCand = convertBengaliToEnglishDigits(String(cand)).trim();
             if (/^\d{4}$/.test(engCand)) {
-              // Check only the first valid stored legacy PIN
               matched = engCand === cleanPin;
               break;
             }
@@ -1864,8 +1900,6 @@ export async function verifyPinUniversal(
           }
         } catch (e) {}
 
-        // Non-blocking background sync: NEVER overwrite an already-valid PIN or pinHash!
-        // Only reset failure counters, and migrate legacy plaintext PIN to pinHash once if pinHash was missing.
         if (targetUid) {
           (async () => {
             try {
@@ -1910,50 +1944,23 @@ export async function verifyPinUniversal(
           : `ভুল পিন! আর মাত্র ${remainingAttempts} বার চেষ্টা করতে পারবেন। পিন ভুলে গেলে নিচে ইমেইল ওটিপি দিয়ে রিসেট করুন।`
       };
     }
-  } catch (err) {
-    // Fall through to server endpoint if direct Firestore read had a transient error
-  }
+  } catch (err) {}
 
-  // Step 2: Server endpoint fallback (with 4s timeout so it never hangs)
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 4000);
-    const resp = await fetch(apiUrl('/api/auth/verify-pin'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        uid: uid || '',
-        email: email || '',
-        pin: cleanPin
-      }),
-      signal: controller.signal
-    });
-    clearTimeout(timer);
-    const data = await resp.json().catch(() => ({}));
-    if (resp.ok && data?.verified === true) {
-      try {
-        if (typeof window !== 'undefined') {
-          sessionStorage.setItem('amb_verified_pin', cleanPin);
-          localStorage.setItem('amb_user_pin', cleanPin);
-          if (uid) localStorage.setItem('amb_user_pin_uid', uid);
-        }
-      } catch (e) {}
-      return { verified: true };
-    }
-    return {
-      verified: false,
-      locked: Boolean(data?.locked),
-      remainingSeconds: data?.remainingSeconds,
-      remainingAttempts: data?.remainingAttempts,
-      forcePinReset: Boolean(data?.forcePinReset),
-      error: String(data?.error || '') || 'ভুল পিন! সঠিক 4 ডিজিট পিন দিন অথবা নিচে পিন রিসেট করুন।'
-    };
-  } catch (e) {
-    return {
-      verified: false,
-      error: 'পিন যাচাই করতে সমস্যা হয়েছে। ইন্টারনেট সংযোগ চেক করুন।'
-    };
+  return {
+    verified: false,
+    error: 'পিন যাচাই করতে সমস্যা হয়েছে। ইন্টারনেট সংযোগ চেক করুন।'
+  };
+}
+
+export async function verifyUserPinWithServer(
+  user: Partial<User> | null | undefined,
+  inputPin: string,
+  actionBind?: { actionType?: string; actionPayload?: Record<string, any> }
+): Promise<VerifyPinResult> {
+  if (!user?.uid) {
+    return { verified: false, error: 'ব্যবহারকারী অ্যাকাউন্ট পাওয়া যায়নি।' };
   }
+  return verifyPinUniversal(user.uid, user.email || '', inputPin, user, actionBind);
 }
 
 

@@ -38,6 +38,8 @@ import {
   registerServerAdminSession,
   verifyServerAdminActionPin
 } from '../lib/adminAccessControl';
+import { BiometricStatusNotice, useBiometricAutoPrompt } from './BiometricAutoTrigger';
+import { consumeServerActionToken } from '../lib/biometricAuth';
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { db } from '../lib/firebase';
 import { SAMITY_MONTHS, SAMITY_YEARS, SamityExtraInvestEntry, getUniquePaidMonthsCount, normalizePaidMonthsArray, getEffectiveBalance, getCurrentSamityMonthKey } from '../types';
@@ -3037,11 +3039,20 @@ function AdminPanelContent(props: AdminPanelProps) {
 
     setIsDeletingUser(true);
     setDeleteErrorMsg('');
-    const pinCheck = await verifyServerAdminActionPin(enteredPin);
+    const actionBind = { actionType: 'admin_delete_user', actionPayload: { targetUid: targetId } };
+    const pinCheck = await verifyServerAdminActionPin(enteredPin, actionBind);
     if (!pinCheck.success) {
       setIsDeletingUser(false);
       setDeleteErrorMsg(pinCheck.message || '❌ ভুল ৪ সংখ্যার এডমিন পিন কোড! দুর্ঘটনাবশত হাত লেগে মেম্বার ডিলিট রোধ করতে সঠিক পিন দিন।');
       return;
+    }
+    if (pinCheck.actionToken && currentUser?.uid) {
+      const tokRes = await consumeServerActionToken(currentUser.uid, pinCheck.actionToken, actionBind.actionType, actionBind.actionPayload);
+      if (!tokRes.ok) {
+        setIsDeletingUser(false);
+        setDeleteErrorMsg(tokRes.error || 'অ্যাকশন ভেরিফিকেশন টোকেন যাচাই ব্যর্থ হয়েছে।');
+        return;
+      }
     }
 
     try {
@@ -3053,6 +3064,9 @@ function AdminPanelContent(props: AdminPanelProps) {
         permanentLifetimeAccount: true,
         lifetimeProtected: true,
         status: 'inactive',
+        biometricsEnabled: false,
+        biometricCredentialId: '',
+        biometricCredentials: [],
         updatedAt: new Date().toISOString()
       }).catch(() => {});
 
@@ -3068,6 +3082,90 @@ function AdminPanelContent(props: AdminPanelProps) {
       setIsDeletingUser(false);
     }
   };
+
+  const deleteUserBiometricPrompt = useBiometricAutoPrompt({
+    active: Boolean(userToDelete && !isDeletingUser),
+    user: currentUser,
+    actionType: 'admin_delete_user',
+    actionPayload: { targetUid: userToDelete ? (userToDelete.uid || userToDelete.id || userToDelete.docId || '') : '' },
+    onVerified: async (res) => {
+      if (!userToDelete) return;
+      const targetId = userToDelete.uid || userToDelete.id || userToDelete.docId;
+      if (!targetId) return;
+      setIsDeletingUser(true);
+      setDeleteErrorMsg('');
+      try {
+        if (res.actionToken && currentUser?.uid) {
+          const tokRes = await consumeServerActionToken(
+            currentUser.uid,
+            res.actionToken,
+            'admin_delete_user',
+            { targetUid: targetId }
+          );
+          if (!tokRes.ok) {
+            setDeleteErrorMsg(tokRes.error || 'বায়োমেট্রিক টোকেন যাচাই ব্যর্থ হয়েছে। ৪ সংখ্যার পিন দিন।');
+            setIsDeletingUser(false);
+            return;
+          }
+        }
+        const uRef = doc(db, 'users', targetId);
+        await updateDoc(uRef, {
+          isPermanent: true,
+          permanentLifetimeAccount: true,
+          lifetimeProtected: true,
+          status: 'inactive',
+          biometricsEnabled: false,
+          biometricCredentialId: '',
+          biometricCredentials: [],
+          updatedAt: new Date().toISOString()
+        }).catch(() => {});
+        setUsers(prev => prev.map(usr => ((usr.uid || usr.id || (usr as any).docId) === targetId ? { ...usr, status: 'inactive', isPermanent: true } : usr)));
+        setUserToDelete(null);
+        setDeletePinInput('');
+        alert(`🛡️ সদস্য "${userToDelete.name || userToDelete.phone || userToDelete.memberId}" এর অ্যাকাউন্টটি আজীবন চিরস্থায়ী নীতি অনুযায়ী ডাটাবেজে সংরক্ষিত রয়েছে (স্ট্যাটাস: নিষ্ক্রিয় করা হয়েছে, অ্যাকাউন্ট মোছা যাবে না)।`);
+      } catch (err) {
+        console.error('Error updating user:', err);
+        alert('অপারেশন ব্যর্থ হয়েছে!');
+      } finally {
+        setIsDeletingUser(false);
+      }
+    }
+  });
+
+  const confirmModalBiometricPrompt = useBiometricAutoPrompt({
+    active: Boolean(confirmState?.isOpen && !confirmState?.isAlert && confirmState?.requirePin !== false && !confirmState?.isVerifyingPin),
+    user: currentUser,
+    actionType: 'admin_confirm_action',
+    actionPayload: { title: confirmState?.title || '' },
+    onVerified: async (res) => {
+      if (!confirmState) return;
+      setConfirmState((prev) => (prev ? { ...prev, isVerifyingPin: true, pinError: '' } : null));
+      if (res.actionToken && currentUser?.uid) {
+        const consumed = await consumeServerActionToken(
+          currentUser.uid,
+          res.actionToken,
+          'admin_confirm_action',
+          { title: confirmState.title || '' }
+        );
+        if (!consumed.ok) {
+          setConfirmState((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  isVerifyingPin: false,
+                  pinError: consumed.error || 'বায়োমেট্রিক টোকেন যাচাই ব্যর্থ হয়েছে। ৪ সংখ্যার পিন দিন।'
+                }
+              : null
+          );
+          return;
+        }
+      }
+      const val = confirmState.inputValue;
+      const cb = confirmState.onConfirm;
+      setConfirmState(null);
+      cb(val);
+    }
+  });
 
   const openUserEditModal = (u: User) => {
     const initialEffBal = getEffectiveBalance(u);
@@ -10035,7 +10133,10 @@ function AdminPanelContent(props: AdminPanelProps) {
               pinUpdatedAt: new Date().toISOString(),
               forcePinResetOnNextLogin: false,
               pinFailedAttempts: 0,
-              pinLockedUntil: 0
+              pinLockedUntil: 0,
+              biometricsEnabled: false,
+              biometricCredentialId: '',
+              biometricCredentials: []
             }
           : {}),
         status: editUserStatus || 'active',
@@ -12373,6 +12474,7 @@ function AdminPanelContent(props: AdminPanelProps) {
     deleteErrorMsg,
     isDeletingUser,
     setUserToDelete,
+    deleteUserBiometricPrompt,
     historyActiveScreenshot,
     editingTxModal,
     editProductModalOpen,
@@ -12901,7 +13003,10 @@ function AdminPanelContent(props: AdminPanelProps) {
                 return;
               }
               setConfirmState((prev) => (prev ? { ...prev, isVerifyingPin: true, pinError: '' } : null));
-              const pinRes = await verifyServerAdminActionPin(cleanPin);
+              const pinRes = await verifyServerAdminActionPin(cleanPin, {
+                actionType: 'admin_confirm_action',
+                actionPayload: { title: confirmState.title || '' }
+              });
               if (!pinRes.success) {
                 setConfirmState((prev) =>
                   prev
@@ -12913,6 +13018,26 @@ function AdminPanelContent(props: AdminPanelProps) {
                     : null
                 );
                 return;
+              }
+              if (pinRes.actionToken && currentUser?.uid) {
+                const tokCheck = await consumeServerActionToken(
+                  currentUser.uid,
+                  pinRes.actionToken,
+                  'admin_confirm_action',
+                  { title: confirmState.title || '' }
+                );
+                if (!tokCheck.ok) {
+                  setConfirmState((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          isVerifyingPin: false,
+                          pinError: tokCheck.error || 'অ্যাকশন ভেরিফিকেশন টোকেন যাচাই ব্যর্থ হয়েছে।'
+                        }
+                      : null
+                  );
+                  return;
+                }
               }
             }
             const val = confirmState.inputValue;
@@ -12974,6 +13099,12 @@ function AdminPanelContent(props: AdminPanelProps) {
 
                   {needsPin && (
                     <div className="bg-emerald-50/90 border-2 border-emerald-300 rounded-2xl p-3.5 space-y-2">
+                      <BiometricStatusNotice
+                        enrolled={confirmModalBiometricPrompt.enrolled}
+                        checking={confirmModalBiometricPrompt.checking}
+                        errorMsg={confirmModalBiometricPrompt.errorMsg}
+                        onRetry={confirmModalBiometricPrompt.retryBiometric}
+                      />
                       <label className="block text-[11px] font-black text-emerald-950">
                         🔐 সুরক্ষা যাচাই: পরিবর্তন বা নোটিশ পাঠাতে ৪ সংখ্যার এডমিন পিন দিন <span className="text-rose-600">*</span>
                       </label>

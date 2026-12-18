@@ -35,6 +35,7 @@ import TelecomAdmin from '../TelecomAdmin';
 import BNBSalaryAdmin from '../BNBSalaryAdmin';
 import { HistoryRetentionSettings } from '../HistoryRetentionSettings';
 import { AdminNoticesBapSection } from './AdminNoticesBapSection';
+import { BiometricStatusNotice } from '../BiometricAutoTrigger';
 import { runWalletEndToEndTests, TestResultItem } from '../../lib/walletTests';
 import { 
   ExternalLink,
@@ -244,6 +245,7 @@ export function AdminBottomModals(props: any) {
     deleteErrorMsg,
     isDeletingUser,
     setUserToDelete,
+    deleteUserBiometricPrompt,
     historyActiveScreenshot,
     img,
     width,
@@ -691,6 +693,14 @@ export function AdminBottomModals(props: any) {
               </div>
 
               <div className="space-y-2">
+                {deleteUserBiometricPrompt && (
+                  <BiometricStatusNotice
+                    enrolled={deleteUserBiometricPrompt.enrolled}
+                    checking={deleteUserBiometricPrompt.checking}
+                    errorMsg={deleteUserBiometricPrompt.errorMsg}
+                    onRetry={deleteUserBiometricPrompt.retryBiometric}
+                  />
+                )}
                 <label className="block text-xs font-black text-slate-800">
                   🔒 4 ডিজিট এডমিন সিকিউরিটি পিন দিন (Admin Security PIN) <span className="text-rose-600">*</span>
                 </label>

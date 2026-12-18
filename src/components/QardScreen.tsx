@@ -3,7 +3,11 @@ import { motion, AnimatePresence } from 'motion/react';
 import { User, Transaction, AppConfig, getEffectiveBalance, AutoDonationConfig } from '../types';
 import { db } from '../lib/firebase';
 import { DEFAULT_QARD_CONFIG } from '../lib/config';
-import { hasCompletedSamityProfile, getMissingProfileFields, getMembershipCategory } from '../lib/memberUtils';
+import { hasCompletedSamityProfile, getMissingProfileFields, getMembershipCategory, verifyUserPinWithServer, convertBengaliToEnglishDigits } from '../lib/memberUtils';
+import { hasRealBiometricEnrolled, verifyRealBiometric, consumeServerActionToken } from '../lib/biometricAuth';
+import { getStoredLanguage } from '../lib/i18n';
+import { BiometricStatusNotice } from './BiometricAutoTrigger';
+import { ActionPinBiometricModal } from './ActionPinBiometricModal';
 import BNBPaymentReceiptModal from './BNBPaymentReceiptModal';
 import UnifiedBackButton from './UnifiedBackButton';
 import { useBackHandler } from '../lib/navigationManager';
@@ -554,6 +558,66 @@ BNB Business Co-operative Welfare Fund
   const [payMemberPinInput, setPayMemberPinInput] = useState<string>('');
   const [payMemberLoading, setPayMemberLoading] = useState<boolean>(false);
   const [payMemberError, setPayMemberError] = useState<string>('');
+  const [qardBioChecking, setQardBioChecking] = useState<boolean>(false);
+  const [qardBioError, setQardBioError] = useState<string>('');
+  const [pendingQardPinAction, setPendingQardPinAction] = useState<
+    | { kind: 'self_repay'; repayAmt: number }
+    | { kind: 'third_party_repay'; targetUserObj: any; repayAmt: number }
+    | null
+  >(null);
+
+  const verifyQardActionAuth = async (
+    enteredPin: string,
+    actionType: string,
+    actionPayload: Record<string, any>,
+    setLocalError?: (msg: string) => void
+  ): Promise<{ ok: boolean; error?: string }> => {
+    setQardBioError('');
+    const cleanPin = convertBengaliToEnglishDigits(enteredPin || '').trim();
+    if (!cleanPin) {
+      if (!hasRealBiometricEnrolled(user)) {
+        const msg = 'অনুগ্রহ করে আপনার ৪ ডিজিটের সিকিউরিটি পিন দিন।';
+        setLocalError?.(msg);
+        return { ok: false, error: msg };
+      }
+      setQardBioChecking(true);
+      try {
+        const bioRes = await verifyRealBiometric(user, getStoredLanguage(), {
+          actionType,
+          actionPayload
+        });
+        if (!bioRes.verified || !bioRes.actionToken) {
+          const msg = bioRes.message || 'ফিঙ্গারপ্রিন্ট যাচাই সম্পন্ন হয়নি। অনুগ্রহ করে ৪ ডিজিটের পিন দিন।';
+          setQardBioError(msg);
+          setLocalError?.(msg);
+          return { ok: false, error: msg };
+        }
+        const consumed = await consumeServerActionToken(
+          user.uid,
+          bioRes.actionToken,
+          actionType,
+          actionPayload
+        );
+        if (!consumed.ok) {
+          const msg = consumed.error || 'বায়োমেট্রিক টোকেন যাচাই করা যায়নি। অনুগ্রহ করে ৪ ডিজিটের পিন দিন।';
+          setQardBioError(msg);
+          setLocalError?.(msg);
+          return { ok: false, error: msg };
+        }
+        return { ok: true };
+      } finally {
+        setQardBioChecking(false);
+      }
+    }
+    const pinRes = await verifyUserPinWithServer(user, cleanPin, { actionType, actionPayload });
+    if (!pinRes.verified) {
+      const msg = pinRes.error || 'ভুল সিকিউরিটি পিন নাম্বার প্রদান করেছেন।';
+      setQardBioError(msg);
+      setLocalError?.(msg);
+      return { ok: false, error: msg };
+    }
+    return { ok: true };
+  };
 
   // Selected Donor details state for history popup
   const [selectedDonorForDetails, setSelectedDonorForDetails] = useState<any | null>(null);
@@ -1465,8 +1529,13 @@ BNB Business Co-operative Welfare Fund
       return;
     }
 
-    if (!securityPin || (user.pin ? securityPin.trim() !== String(user.pin).trim() : securityPin.length < 4)) {
-      setErrorMsg('ভুল সিকিউরিটি পিন নাম্বার প্রদান করেছেন।');
+    const donateAuth = await verifyQardActionAuth(
+      securityPin,
+      'qard_donate',
+      { uid: user.uid, amount: amt, purpose: donationPurpose || 'general' },
+      setErrorMsg
+    );
+    if (!donateAuth.ok) {
       return;
     }
 
@@ -1633,8 +1702,13 @@ BNB Business Co-operative Welfare Fund
       return;
     }
 
-    if (!loanPin || loanPin !== user.pin) {
-      setErrorMsg('ভুল সিকিউরিটি পিন নাম্বার প্রদান করেছেন।');
+    const loanAuth = await verifyQardActionAuth(
+      loanPin,
+      'qard_loan_apply',
+      { uid: user.uid, amount: amt },
+      setErrorMsg
+    );
+    if (!loanAuth.ok) {
       return;
     }
 
@@ -1794,8 +1868,13 @@ BNB Business Co-operative Welfare Fund
       }
     }
 
-    if (!instantLoanPinInput || instantLoanPinInput !== user.pin) {
-      setErrorMsg('ভুল সিকিউরিটি পিন নাম্বার প্রদান করেছেন।');
+    const instantAuth = await verifyQardActionAuth(
+      instantLoanPinInput,
+      'qard_instant_loan',
+      { uid: user.uid, amount: requestedAmt },
+      setErrorMsg
+    );
+    if (!instantAuth.ok) {
       return;
     }
 
@@ -1932,8 +2011,13 @@ BNB Business Co-operative Welfare Fund
       return;
     }
 
-    if (!withdrawPin || withdrawPin !== user.pin) {
-      setErrorMsg('ভুল সিকিউরিটি পিন নাম্বার প্রদান করেছেন।');
+    const wdAuth = await verifyQardActionAuth(
+      withdrawPin,
+      'qard_withdraw',
+      { uid: user.uid, amount: amt },
+      setErrorMsg
+    );
+    if (!wdAuth.ok) {
       return;
     }
 
@@ -2013,12 +2097,10 @@ BNB Business Co-operative Welfare Fund
       return;
     }
 
-    const pin = prompt('ঋণ পরিশোধ নিশ্চিত করতে আপনার 4 ডিজিটের সিকিউরিটি পিন নাম্বারটি দিনঃ');
-    if (!pin || pin !== user.pin) {
-      setErrorMsg('ভুল সিকিউরিটি পিন। পরিশোধ বাতিল করা হয়েছে।');
-      return;
-    }
+    setPendingQardPinAction({ kind: 'self_repay', repayAmt });
+  };
 
+  const executeLoanRepay = async (repayAmt: number) => {
     setLoading(true);
     try {
       const nowIso = new Date().toISOString();
@@ -2140,12 +2222,10 @@ BNB Business Co-operative Welfare Fund
       return;
     }
 
-    const pin = prompt(`সদস্য ${targetUserObj.name || targetUserObj.phone}-এর ৳${repayAmt.toLocaleString('en-US')} করযে হাসানা কিস্তি পরিশোধ নিশ্চিত করতে আপনার 4 ডিজিটের সিকিউরিটি পিন দিনঃ`);
-    if (!pin || pin !== user.pin) {
-      setErrorMsg('ভুল সিকিউরিটি পিন। পরিশোধ বাতিল করা হয়েছে।');
-      return;
-    }
+    setPendingQardPinAction({ kind: 'third_party_repay', targetUserObj, repayAmt });
+  };
 
+  const executeThirdPartyLoanRepay = async (targetUserObj: any, repayAmt: number) => {
     setThirdPartyPayLoading(true);
     try {
       const nowIso = new Date().toISOString();
@@ -2268,14 +2348,18 @@ BNB Business Co-operative Welfare Fund
       return;
     }
 
-    // 4-digit PIN verification
-    if (!payMemberPinInput || payMemberPinInput.trim().length !== 4) {
-      setPayMemberError('অনুগ্রহ করে আপনার ৪ সংখ্যার সিকিউরিটি পিন কোড লিখুন।');
-      return;
-    }
-
-    if (user.pin && payMemberPinInput.trim() !== user.pin.trim()) {
-      setPayMemberError('ভুল ৪ সংখ্যার সিকিউরিটি পিন কোড! পুনরায় সঠিক পিন দিন।');
+    // Biometric / 4-digit PIN verification
+    const payMemberAuth = await verifyQardActionAuth(
+      payMemberPinInput,
+      'qard_pay_member',
+      {
+        uid: user.uid,
+        targetUid: selectedTargetUser.userId || selectedTargetUser.uid || '',
+        amount: repayAmt
+      },
+      setPayMemberError
+    );
+    if (!payMemberAuth.ok) {
       return;
     }
 
@@ -3477,8 +3561,8 @@ BNB Business Co-operative Welfare Fund
                           setSecurityPin(e.target.value);
                           if (errorMsg) setErrorMsg('');
                         }}
-                        placeholder="••••"
-                        className="w-full bg-transparent text-white font-mono text-left tracking-widest text-sm focus:outline-none placeholder:text-white/30 pt-0.5"
+                        placeholder={hasRealBiometricEnrolled(user) ? 'ঐচ্ছিক (বায়োমেট্রিক সচল)' : '••••'}
+                        className="w-full bg-transparent text-white font-mono text-left tracking-widest text-sm focus:outline-none placeholder:text-white/40 placeholder:text-[10px] pt-0.5"
                       />
                     </div>
                     <span className="text-[10px] text-amber-300 shrink-0 font-bold ml-1">
@@ -3486,6 +3570,12 @@ BNB Business Co-operative Welfare Fund
                     </span>
                   </div>
                 </div>
+                <BiometricStatusNotice
+                  enrolled={hasRealBiometricEnrolled(user)}
+                  checking={qardBioChecking}
+                  errorMsg={qardBioError}
+                  className="mt-1"
+                />
 
                 {/* Error message inside box if any */}
                 {errorMsg && (
@@ -3679,12 +3769,16 @@ BNB Business Co-operative Welfare Fund
                       maxLength={4}
                       value={securityPin}
                       onChange={(e) => setSecurityPin(e.target.value.replace(/\D/g, ''))}
-                      placeholder="••••"
-                      className="w-12 bg-white border border-slate-300 rounded-lg px-1 py-1 text-center font-mono text-xs tracking-widest text-slate-800 font-black focus:outline-none focus:border-rose-500"
-                      required
+                      placeholder={hasRealBiometricEnrolled(user) ? 'ঐচ্ছিক' : '••••'}
+                      className="w-14 bg-white border border-slate-300 rounded-lg px-1 py-1 text-center font-mono text-xs tracking-widest text-slate-800 font-black focus:outline-none focus:border-rose-500"
                     />
                   </div>
                 </div>
+                <BiometricStatusNotice
+                  enrolled={hasRealBiometricEnrolled(user)}
+                  checking={qardBioChecking}
+                  errorMsg={qardBioError}
+                />
               </div>
 
               {/* Submit CTA */}
@@ -4367,12 +4461,16 @@ BNB Business Co-operative Welfare Fund
                             maxLength={4}
                             value={instantLoanPinInput}
                             onChange={(e) => setInstantLoanPinInput(e.target.value)}
-                            placeholder="****"
+                            placeholder={hasRealBiometricEnrolled(user) ? 'পিন (ঐচ্ছিক - ফিঙ্গারপ্রিন্ট সচল)' : '****'}
                             className="w-full bg-amber-50/50 border border-amber-200 rounded-xl py-2 px-3 text-xs font-bold font-mono text-center tracking-widest focus:outline-none focus:ring-1 focus:ring-amber-500 text-slate-800"
-                            required
                           />
                         </div>
                       </div>
+                      <BiometricStatusNotice
+                        enrolled={hasRealBiometricEnrolled(user)}
+                        checking={qardBioChecking}
+                        errorMsg={qardBioError}
+                      />
 
                       {/* Live 1-Month Fixed Repayment Info Box */}
                       {(() => {
@@ -4553,9 +4651,14 @@ BNB Business Co-operative Welfare Fund
                   maxLength={4}
                   value={loanPin}
                   onChange={(e) => setLoanPin(e.target.value.replace(/\D/g, ''))}
-                  placeholder="নিশ্চিত করতে আপনার সিকিউরিটি পিন কোড দিন"
+                  placeholder={hasRealBiometricEnrolled(user) ? 'পিন (ঐচ্ছিক - ফিঙ্গারপ্রিন্ট সচল)' : 'নিশ্চিত করতে আপনার সিকিউরিটি পিন কোড দিন'}
                   className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-3 py-2.5 text-xs font-mono tracking-widest text-slate-800 focus:outline-none focus:ring-1 focus:ring-rose-500"
-                  required
+                />
+                <BiometricStatusNotice
+                  enrolled={hasRealBiometricEnrolled(user)}
+                  checking={qardBioChecking}
+                  errorMsg={qardBioError}
+                  className="mt-1.5"
                 />
               </div>
 
@@ -5512,10 +5615,15 @@ BNB Business Co-operative Welfare Fund
                         maxLength={4}
                         value={payMemberPinInput}
                         onChange={(e) => setPayMemberPinInput(e.target.value)}
-                        className="w-full bg-transparent text-slate-900 font-mono font-black text-2xl tracking-[0.5em] focus:outline-none placeholder:tracking-normal placeholder:text-slate-300"
-                        placeholder="••••"
+                        className="w-full bg-transparent text-slate-900 font-mono font-black text-2xl tracking-[0.5em] focus:outline-none placeholder:tracking-normal placeholder:text-slate-400 placeholder:text-xs"
+                        placeholder={hasRealBiometricEnrolled(user) ? 'পিন (ঐচ্ছিক - বায়োমেট্রিক সচল)' : '••••'}
                       />
                     </div>
+                    <BiometricStatusNotice
+                      enrolled={hasRealBiometricEnrolled(user)}
+                      checking={qardBioChecking}
+                      errorMsg={qardBioError}
+                    />
                   </div>
                 </div>
 
@@ -7946,6 +8054,50 @@ BNB Business Co-operative Welfare Fund
         )}
       </AnimatePresence>
         </div>
+        <ActionPinBiometricModal
+          isOpen={!!pendingQardPinAction}
+          title={
+            pendingQardPinAction?.kind === 'third_party_repay'
+              ? 'অন্যের করযে হাসানা কিস্তি পরিশোধ যাচাই'
+              : 'করযে হাসানা ঋণ পরিশোধ যাচাই'
+          }
+          description={
+            pendingQardPinAction?.kind === 'third_party_repay'
+              ? `সদস্য ${pendingQardPinAction.targetUserObj?.name || pendingQardPinAction.targetUserObj?.phone || ''}-এর ৳${pendingQardPinAction.repayAmt.toLocaleString('en-US')} কিস্তি পরিশোধ নিশ্চিত করতে সিস্টেম ফিঙ্গারপ্রিন্ট বা ৪ ডিজিটের পিন দিন।`
+              : pendingQardPinAction
+                ? `আপনার ৳${pendingQardPinAction.repayAmt.toLocaleString('en-US')} করযে হাসানা ঋণ পরিশোধ নিশ্চিত করতে সিস্টেম ফিঙ্গারপ্রিন্ট বা ৪ ডিজিটের পিন দিন।`
+                : ''
+          }
+          confirmLabel="পরিশোধ নিশ্চিত করুন"
+          user={user}
+          actionType={
+            pendingQardPinAction?.kind === 'third_party_repay'
+              ? 'qard_third_party_repay'
+              : 'qard_self_repay'
+          }
+          actionPayload={
+            pendingQardPinAction?.kind === 'third_party_repay'
+              ? {
+                  uid: user.uid,
+                  targetUid: pendingQardPinAction.targetUserObj?.uid || '',
+                  amount: pendingQardPinAction.repayAmt
+                }
+              : pendingQardPinAction
+                ? { uid: user.uid, amount: pendingQardPinAction.repayAmt }
+                : {}
+          }
+          onClose={() => setPendingQardPinAction(null)}
+          onVerified={async () => {
+            const action = pendingQardPinAction;
+            setPendingQardPinAction(null);
+            if (!action) return;
+            if (action.kind === 'self_repay') {
+              await executeLoanRepay(action.repayAmt);
+            } else {
+              await executeThirdPartyLoanRepay(action.targetUserObj, action.repayAmt);
+            }
+          }}
+        />
       </main>
     </div>
   );

@@ -5,6 +5,7 @@ import { doc, updateDoc, collection, addDoc } from 'firebase/firestore';
 import { sendEmailOtpDirect, verifyEmailOtpUniversal } from '../lib/emailOtpService';
 import { apiUrl } from '../config/api';
 import { convertBengaliToEnglishDigits, hashPinClientAsync } from '../lib/memberUtils';
+import { clearLocalBiometricCache } from '../lib/biometricAuth';
 import { captureMandatoryLoginGps, MandatoryGpsError } from '../lib/deviceSecurity';
 import { isOfficialAdminEmail, registerServerAdminSession } from '../lib/adminAccessControl';
 import { BNBLogo } from './BNBLogo';
@@ -411,6 +412,9 @@ export default function ForgotPasswordModal({
           pinFailedAttempts: 0,
           pinLockedUntil: 0,
           forcePinResetOnNextLogin: false,
+          biometricsEnabled: false,
+          biometricCredentialId: '',
+          biometricCredentials: [],
           pinUpdatedAt: nowIso,
           updatedAt: nowIso
         });
@@ -420,6 +424,9 @@ export default function ForgotPasswordModal({
           appLockCode: cleanPin,
           pinHash,
           pinSet: true,
+          biometricsEnabled: false,
+          biometricCredentialId: '',
+          biometricCredentials: [],
           forcePinResetOnNextLogin: false
         } as User;
       }
@@ -477,6 +484,10 @@ export default function ForgotPasswordModal({
 
       if (activeSessionToken) {
         updatedUser = { ...updatedUser, activeSessionToken, activeSessionCount: 1 };
+      }
+
+      if (updatedUser?.uid) {
+        clearLocalBiometricCache(updatedUser.uid);
       }
 
       try {

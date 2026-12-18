@@ -50,6 +50,9 @@ import {
 } from 'firebase/firestore';
 import { User as UserType, Transaction } from '../types';
 import { useBackHandler } from '../lib/navigationManager';
+import { BiometricStatusNotice, useBiometricAutoPrompt } from './BiometricAutoTrigger';
+import { consumeServerActionToken } from '../lib/biometricAuth';
+import { convertBengaliToEnglishDigits, verifyUserPinWithServer } from '../lib/memberUtils';
 
 interface RationCardViewProps {
   liveUser: UserType;
@@ -956,6 +959,35 @@ export const RationCardView = React.memo(function RationCardView({ liveUser, syn
   const totalMarketPrice = selectedItems.reduce((acc, curr) => acc + curr.marketPrice, 0);
   const savings = totalMarketPrice - totalPrice;
 
+  const rationBioPrompt = useBiometricAutoPrompt({
+    active: Boolean(showCheckoutModal && !placingOrder && rationCard?.status === 'active' && selectedItems.length > 0),
+    user: liveUser,
+    actionType: 'ration_card_order',
+    actionPayload: { totalPrice, itemCount: selectedItems.length, cardNo: rationCard?.cardNo || '' },
+    onVerified: async (res) => {
+      if (!rationCard || rationCard.status !== 'active' || selectedItems.length === 0 || selectedItems.length > 5) {
+        setCheckoutError("কার্ড সচল থাকতে হবে এবং ১ থেকে ৫টি আইটেম নির্বাচন করতে হবে।");
+        return;
+      }
+      if (liveUser.balance < totalPrice) {
+        setCheckoutError(`আপনার পর্যাপ্ত ব্যালেন্স নেই! প্রয়োজন ৳${totalPrice} আপনার ব্যালেন্স মাত্র ৳${liveUser.balance}।`);
+        return;
+      }
+      if (res.actionToken) {
+        const tokRes = await consumeServerActionToken(liveUser.uid, res.actionToken, 'ration_card_order', {
+          totalPrice,
+          itemCount: selectedItems.length,
+          cardNo: rationCard?.cardNo || ''
+        });
+        if (!tokRes.ok) {
+          setCheckoutError(tokRes.error || "বায়োমেট্রিক টোকেন যাচাই ব্যর্থ হয়েছে। ৪ সংখ্যার পিন দিন।");
+          return;
+        }
+      }
+      await executeRationOrder();
+    }
+  });
+
   // Action Order Execution
   const handlePlaceOrder = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -971,15 +1003,46 @@ export const RationCardView = React.memo(function RationCardView({ liveUser, syn
       setCheckoutError("আপনি সর্বোচ্চ 5টি আইটেম সিলেক্ট করতে পারবেন।");
       return;
     }
-    if (securityPin !== liveUser.pin) {
-      setCheckoutError("আপনার 4 ডিজিটের নিরাপত্তা পিন নম্বরটি সঠিক নয়!");
-      return;
-    }
     if (liveUser.balance < totalPrice) {
       setCheckoutError(`আপনার পর্যাপ্ত ব্যালেন্স নেই! প্রয়োজন ৳${totalPrice} আপনার ব্যালেন্স মাত্র ৳${liveUser.balance}।`);
       return;
     }
 
+    const cleanPin = convertBengaliToEnglishDigits(securityPin).replace(/\D/g, '').trim();
+    if (!cleanPin) {
+      if (rationBioPrompt.enrolled) {
+        await rationBioPrompt.retryBiometric();
+      } else {
+        setCheckoutError("আপনার ৪ ডিজিটের নিরাপত্তা পিন নম্বরটি দিন!");
+      }
+      return;
+    }
+
+    setPlacingOrder(true);
+    setCheckoutError('');
+    const actionPayload = { totalPrice, itemCount: selectedItems.length, cardNo: rationCard?.cardNo || '' };
+    const pinCheck = await verifyUserPinWithServer(liveUser, cleanPin, {
+      actionType: 'ration_card_order',
+      actionPayload
+    });
+    if (!pinCheck.verified) {
+      setPlacingOrder(false);
+      setCheckoutError(pinCheck.error || "আপনার ৪ ডিজিটের নিরাপত্তা পিন নম্বরটি সঠিক নয়!");
+      return;
+    }
+    if (pinCheck.actionToken) {
+      const tokRes = await consumeServerActionToken(liveUser.uid, pinCheck.actionToken, 'ration_card_order', actionPayload);
+      if (!tokRes.ok) {
+        setPlacingOrder(false);
+        setCheckoutError(tokRes.error || "অ্যাকশন ভেরিফিকেশন টোকেন যাচাই ব্যর্থ হয়েছে।");
+        return;
+      }
+    }
+
+    await executeRationOrder();
+  };
+
+  const executeRationOrder = async () => {
     setPlacingOrder(true);
     setCheckoutError('');
     try {
@@ -2149,15 +2212,21 @@ export const RationCardView = React.memo(function RationCardView({ liveUser, syn
               </div>
 
               <form onSubmit={handlePlaceOrder} className="space-y-4">
+                <BiometricStatusNotice
+                  enrolled={rationBioPrompt.enrolled}
+                  checking={rationBioPrompt.checking}
+                  errorMsg={rationBioPrompt.errorMsg}
+                  onRetry={rationBioPrompt.retryBiometric}
+                />
                 <div className="space-y-1">
                   <label className="block text-xs font-extrabold text-slate-600">আপনার 4 ডিজিটের ওয়ালেট পিন নাম্বার লিখুনঃ *</label>
                   <input
                     type="password"
-                    required
+                    inputMode="numeric"
                     maxLength={4}
                     placeholder="••••"
                     value={securityPin}
-                    onChange={(e) => setSecurityPin(e.target.value)}
+                    onChange={(e) => setSecurityPin(convertBengaliToEnglishDigits(e.target.value).replace(/\D/g, '').slice(0, 4))}
                     className="w-full px-3 py-3 bg-slate-50 border border-slate-200 text-slate-900 rounded-xl text-center focus:outline-none focus:border-emerald-600 font-mono tracking-widest text-base"
                   />
                   <p className="text-[9.5px] text-slate-400 text-center font-bold">অ্যাকাউন্ট ব্যালেন্স থেকে সরাসরি বিলিং অ্যামাউন্ট কেটে নেওয়া হবে।</p>

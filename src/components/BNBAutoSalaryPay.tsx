@@ -49,6 +49,10 @@ import {
   CheckCircle2,
   AlertCircle
 } from 'lucide-react';
+import { ActionPinBiometricModal } from './ActionPinBiometricModal';
+import { BiometricStatusNotice, useBiometricAutoPrompt } from './BiometricAutoTrigger';
+import { consumeServerActionToken } from '../lib/biometricAuth';
+import { convertBengaliToEnglishDigits, verifyUserPinWithServer } from '../lib/memberUtils';
 
 interface Employee {
   id?: string;
@@ -118,6 +122,7 @@ export default function BNBAutoSalaryPay({ user, onBack, syncLiveProfile, appCon
   const [paymentSuccess, setPaymentSuccess] = useState(false);
   const [processingPayment, setProcessingPayment] = useState(false);
   const [paymentHistory, setPaymentHistory] = useState<any[]>([]);
+  const [singleSalaryConfirmEmp, setSingleSalaryConfirmEmp] = useState<{ emp: Employee; totalDue: number } | null>(null);
 
   // Load configuration & employees
   useEffect(() => {
@@ -286,16 +291,18 @@ export default function BNBAutoSalaryPay({ user, onBack, syncLiveProfile, appCon
       return;
     }
 
-    const inputPin = prompt(`প্রিয় ${user.name}, "${emp.name}"-কে ৳ ${formatMoney(totalDue)} বেতন প্রদানের জন্য 4-ডিজিট সিকিউরিটি পিন (PIN) দিন:`);
-    if (!inputPin) return;
-
-    if (inputPin !== user.pin) {
-      console.warn('ভুল পিন নম্বর! স্যালারি পেমেন্ট বাতিল করা হয়েছে।');
+    if ((user.balance || 0) < totalDue) {
+      alert('দুঃখিত! আপনার ওয়ালেট ব্যালেন্স পর্যাপ্ত নয়।');
       return;
     }
 
+    setSingleSalaryConfirmEmp({ emp, totalDue });
+  };
+
+  const executePaySingleEmployee = async (emp: Employee, totalDue: number) => {
+    if (!user?.uid || !emp.id) return;
     if ((user.balance || 0) < totalDue) {
-      console.warn('দুঃখিত! আপনার ওয়ালেট ব্যালেন্স পর্যাপ্ত নয়।');
+      alert('দুঃখিত! আপনার ওয়ালেট ব্যালেন্স পর্যাপ্ত নয়।');
       return;
     }
 
@@ -441,27 +448,16 @@ export default function BNBAutoSalaryPay({ user, onBack, syncLiveProfile, appCon
   };
 
   // Process salary disbursement
-  const handleProcessPayment = async () => {
+  const executeBulkSalaryPayment = async () => {
     if (!user?.uid) return;
-    setPinError('');
-
-    // PIN check
-    if (pin !== user.pin) {
-      setPinError('ভুল পিন নম্বর! আবার চেষ্টা করুন।');
-      return;
-    }
-
-    // Balance check
     if ((user.balance || 0) < totalPendingSalary) {
       setPinError('দুঃখিত! আপনার ওয়ালেট ব্যালেন্স পর্যাপ্ত নয়।');
       return;
     }
-
     if (totalPendingSalary <= 0) {
       setPinError('পরিশোধ করার জন্য কোনো পেন্ডিং বেতন নেই!');
       return;
     }
-
     setProcessingPayment(true);
     try {
       // 1. Deduct balance from user
@@ -548,6 +544,80 @@ export default function BNBAutoSalaryPay({ user, onBack, syncLiveProfile, appCon
     } finally {
       setProcessingPayment(false);
     }
+  };
+
+  const salaryBioPrompt = useBiometricAutoPrompt({
+    active: Boolean(activeTab === 'payment' && totalPendingSalary > 0 && !paymentSuccess && !processingPayment),
+    user,
+    actionType: 'salary_bulk_disbursement',
+    actionPayload: { totalPendingSalary, pendingEmployeesCount },
+    onVerified: async (res) => {
+      if (!user?.uid) return;
+      if ((user.balance || 0) < totalPendingSalary) {
+        setPinError('দুঃখিত! আপনার ওয়ালেট ব্যালেন্স পর্যাপ্ত নয়।');
+        return;
+      }
+      if (totalPendingSalary <= 0) {
+        setPinError('পরিশোধ করার জন্য কোনো পেন্ডিং বেতন নেই!');
+        return;
+      }
+      if (res.actionToken) {
+        const tokRes = await consumeServerActionToken(user.uid, res.actionToken, 'salary_bulk_disbursement', {
+          totalPendingSalary,
+          pendingEmployeesCount
+        });
+        if (!tokRes.ok) {
+          setPinError(tokRes.error || 'বায়োমেট্রিক টোকেন যাচাই ব্যর্থ হয়েছে। ৪ সংখ্যার পিন দিন।');
+          return;
+        }
+      }
+      await executeBulkSalaryPayment();
+    }
+  });
+
+  const handleProcessPayment = async () => {
+    if (!user?.uid) return;
+    setPinError('');
+
+    if ((user.balance || 0) < totalPendingSalary) {
+      setPinError('দুঃখিত! আপনার ওয়ালেট ব্যালেন্স পর্যাপ্ত নয়।');
+      return;
+    }
+    if (totalPendingSalary <= 0) {
+      setPinError('পরিশোধ করার জন্য কোনো পেন্ডিং বেতন নেই!');
+      return;
+    }
+
+    const cleanPin = convertBengaliToEnglishDigits(pin).replace(/\D/g, '').trim();
+    if (!cleanPin) {
+      if (salaryBioPrompt.enrolled) {
+        await salaryBioPrompt.retryBiometric();
+      } else {
+        setPinError('অনুগ্রহ করে আপনার ৪ ডিজিট সিকিউরিটি পিন দিন।');
+      }
+      return;
+    }
+
+    setProcessingPayment(true);
+    const actionPayload = { totalPendingSalary, pendingEmployeesCount };
+    const pinCheck = await verifyUserPinWithServer(user, cleanPin, {
+      actionType: 'salary_bulk_disbursement',
+      actionPayload
+    });
+    if (!pinCheck.verified) {
+      setProcessingPayment(false);
+      setPinError(pinCheck.error || 'ভুল পিন নম্বর! আবার চেষ্টা করুন।');
+      return;
+    }
+    if (pinCheck.actionToken) {
+      const tokRes = await consumeServerActionToken(user.uid, pinCheck.actionToken, 'salary_bulk_disbursement', actionPayload);
+      if (!tokRes.ok) {
+        setProcessingPayment(false);
+        setPinError(tokRes.error || 'ভেরিফিকেশন টোকেন যাচাই ব্যর্থ হয়েছে।');
+        return;
+      }
+    }
+    await executeBulkSalaryPayment();
   };
 
   const handleSaveConfig = async (e: React.FormEvent) => {
@@ -1337,20 +1407,27 @@ export default function BNBAutoSalaryPay({ user, onBack, syncLiveProfile, appCon
                 </div>
               ) : (
                 <div className="space-y-3" id="salary-payment-form">
+                  <BiometricStatusNotice
+                    enrolled={salaryBioPrompt.enrolled}
+                    checking={salaryBioPrompt.checking}
+                    errorMsg={salaryBioPrompt.errorMsg}
+                    onRetry={salaryBioPrompt.retryBiometric}
+                  />
                   <div>
                     <div className="flex justify-between items-center mb-1">
                       <label className="block text-xs font-bold text-slate-600">
                         4-ডিজিট সিকিউরিটি পিন (Security PIN) নিশ্চিত করুন *
                       </label>
                       <span className="text-[10px] font-black text-[#00a884] bg-emerald-50 px-2 py-0.5 rounded border border-[#00a884]/20">
-                        {user?.pin ? `আপনার পিনঃ ${user.pin}` : 'আপনার ৪ ডিজিট পিন দিন'}
+                        পিন বা বায়োমেট্রিক যাচাই
                       </span>
                     </div>
                     <input 
                       type="password"
+                      inputMode="numeric"
                       maxLength={4}
                       value={pin}
-                      onChange={(e) => setPin(e.target.value.replace(/\D/g, ''))}
+                      onChange={(e) => setPin(convertBengaliToEnglishDigits(e.target.value).replace(/\D/g, '').slice(0, 4))}
                       placeholder="Enter 4-digit PIN"
                       className="w-full bg-slate-50 border border-slate-200 rounded-xl py-3 px-4 text-center font-bold tracking-[0.5em] text-slate-800 text-lg focus:outline-none focus:border-[#00a884] transition-all"
                     />
@@ -1365,7 +1442,7 @@ export default function BNBAutoSalaryPay({ user, onBack, syncLiveProfile, appCon
 
                   <button 
                     onClick={handleProcessPayment}
-                    disabled={processingPayment || pin.length < 4}
+                    disabled={processingPayment || (pin.length < 4 && !salaryBioPrompt.enrolled)}
                     className="w-full bg-[#00a884] hover:bg-[#05c39b] disabled:bg-slate-300 text-white font-black py-3.5 rounded-xl transition-all shadow-md active:scale-98 flex items-center justify-center gap-2"
                   >
                     {processingPayment ? (
@@ -1665,6 +1742,26 @@ export default function BNBAutoSalaryPay({ user, onBack, syncLiveProfile, appCon
           </motion.div>
         )}
       </AnimatePresence>
+
+      {user && singleSalaryConfirmEmp && (
+        <ActionPinBiometricModal
+          isOpen={Boolean(singleSalaryConfirmEmp)}
+          title="একক বেতন প্রদান নিশ্চিতকরণ"
+          description={`"${singleSalaryConfirmEmp.emp.name}"-কে ৳${formatMoney(singleSalaryConfirmEmp.totalDue)} বেতন প্রদান নিশ্চিত করতে ফিঙ্গারপ্রিন্ট বা ৪ সংখ্যার সিকিউরিটি পিন দিন।`}
+          confirmLabel="বেতন প্রদান করুন"
+          user={user}
+          actionType="salary_single_payout"
+          actionPayload={{ empId: singleSalaryConfirmEmp.emp.id, totalDue: singleSalaryConfirmEmp.totalDue }}
+          onClose={() => setSingleSalaryConfirmEmp(null)}
+          onVerified={async () => {
+            const target = singleSalaryConfirmEmp;
+            setSingleSalaryConfirmEmp(null);
+            if (target) {
+              await executePaySingleEmployee(target.emp, target.totalDue);
+            }
+          }}
+        />
+      )}
 
     </div>
   );

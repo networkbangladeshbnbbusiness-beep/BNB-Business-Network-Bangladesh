@@ -760,6 +760,14 @@
     "user_sessions/{uid}": {
       "schema": "UserSession",
       "description": "Latest single-device active session and mandatory GPS login telemetry per user"
+    },
+    "webauthn_challenges/{challengeId}": {
+      "schema": "ServiceRecord",
+      "description": "Server-managed single-use 5-minute WebAuthn challenges bound to uid and optional action payload hash"
+    },
+    "webauthn_action_tokens/{tokenId}": {
+      "schema": "ServiceRecord",
+      "description": "Server-managed single-use 2-minute verification tokens bound to uid and specific money/admin action payload"
     }
   }
 }

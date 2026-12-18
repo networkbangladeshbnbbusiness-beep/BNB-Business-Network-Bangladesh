@@ -52,6 +52,7 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(NativeGpsPlugin.class);
         registerPlugin(NativeAdMobPlugin.class);
+        registerPlugin(NativeBiometricPlugin.class);
 
         final int splashGreen = Color.parseColor("#06822e");
         // Apply branded green window & system bar background BEFORE super.onCreate so there is zero white or black frame

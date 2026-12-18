@@ -24,6 +24,9 @@ export interface WalletTransactionRequest {
   receiverName?: string;
   charge?: number;
   transactionId?: string;
+  actionToken?: string;
+  actionType?: string;
+  actionPayload?: Record<string, any>;
 }
 
 /**
@@ -84,6 +87,9 @@ export interface AmbTransferRequest {
   charge?: number;
   transactionId?: string;
   note?: string;
+  actionToken?: string;
+  actionType?: string;
+  actionPayload?: Record<string, any>;
 }
 
 /**
@@ -145,6 +151,9 @@ export interface SendMoneyServerRequest {
   branch?: string;
   routingNumber?: string;
   receiverIdentifier?: string;
+  actionToken?: string;
+  actionType?: string;
+  actionPayload?: Record<string, any>;
 }
 
 export interface SendMoneyServerResponse {

@@ -14,9 +14,11 @@ import UnifiedBackButton from './UnifiedBackButton';
 // JenifyPaymentGateway imported or inlined
 import { apiUrl, getReturnOrigin } from '../config/api';
 import { getSessionAuthHeaders, emitSessionInvalidated } from '../lib/sessionGuard';
-import { verifyUserPin, convertBengaliToEnglishDigits } from '../lib/memberUtils';
+import { verifyUserPin, verifyUserPinWithServer, convertBengaliToEnglishDigits } from '../lib/memberUtils';
 import { processSendMoneyServer } from '../lib/walletLedger';
 import { DEFAULT_REAL_PAYMENT_BANKS } from '../lib/config';
+import { hasRealBiometricEnrolled, verifyRealBiometric, consumeServerActionToken } from '../lib/biometricAuth';
+import { BiometricStatusNotice } from './BiometricAutoTrigger';
 
 interface BNBMobileBankingPortalProps {
   user: User;
@@ -87,10 +89,59 @@ export const BNBMobileBankingPortal: React.FC<BNBMobileBankingPortalProps> = ({
     }
   };
   const [loading, setLoading] = useState(false);
+  const [portalBioChecking, setPortalBioChecking] = useState(false);
+  const [portalBioError, setPortalBioError] = useState('');
   const sendLockRef = useRef(false);
   const [txList, setTxList] = useState<Transaction[]>([]);
   const [successMsg, setSuccessMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
+
+  const verifyPortalUserActionAuth = async (
+    enteredPin: string,
+    actionType: string,
+    actionPayload: Record<string, any>,
+    consumeOnServer = true
+  ): Promise<{ ok: boolean; actionToken?: string; error?: string }> => {
+    const cleanPin = convertBengaliToEnglishDigits(enteredPin || '').replace(/\D/g, '').trim();
+    if (!cleanPin) {
+      if (!hasRealBiometricEnrolled(user)) {
+        return { ok: false, error: 'লেনদেন সম্পন্ন করতে ৪ সংখ্যার ওয়ালেট পিন প্রদান করুন।' };
+      }
+      setPortalBioChecking(true);
+      setPortalBioError('');
+      try {
+        const bioRes = await verifyRealBiometric(user, 'bn', { actionType, actionPayload });
+        if (!bioRes.verified) {
+          const msg = bioRes.message || 'ফিঙ্গারপ্রিন্ট যাচাই সম্পন্ন হয়নি। অনুগ্রহ করে ৪ সংখ্যার পিন দিন।';
+          setPortalBioError(msg);
+          return { ok: false, error: msg };
+        }
+        if (consumeOnServer && bioRes.actionToken) {
+          const consumed = await consumeServerActionToken(user.uid, bioRes.actionToken, actionType, actionPayload);
+          if (!consumed.ok) {
+            const msg = consumed.error || 'বায়োমেট্রিক টোকেন যাচাই ব্যর্থ হয়েছে। ৪ সংখ্যার পিন দিন।';
+            setPortalBioError(msg);
+            return { ok: false, error: msg };
+          }
+        }
+        return { ok: true, actionToken: bioRes.actionToken };
+      } finally {
+        setPortalBioChecking(false);
+      }
+    }
+
+    const pinRes = await verifyUserPinWithServer(user, cleanPin, { actionType, actionPayload });
+    if (!pinRes.verified) {
+      return { ok: false, error: pinRes.error || 'ভুল সিকিউরিটি পিন! সঠিক ৪ সংখ্যার ওয়ালেট পিন প্রদান করুন।' };
+    }
+    if (consumeOnServer && pinRes.actionToken) {
+      const consumed = await consumeServerActionToken(user.uid, pinRes.actionToken, actionType, actionPayload);
+      if (!consumed.ok) {
+        return { ok: false, error: consumed.error || 'ভেরিফিকেশন টোকেন যাচাই ব্যর্থ হয়েছে।' };
+      }
+    }
+    return { ok: true, actionToken: pinRes.actionToken };
+  };
   const [receiptModalData, setReceiptModalData] = useState<PaymentReceiptData | null>(null);
   const [isReceiptOpen, setIsReceiptOpen] = useState(false);
 
@@ -815,10 +866,11 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
     );
   };
 
-  const handleAddMoneySubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleAddMoneySubmit = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
     setErrorMsg('');
     setSuccessMsg('');
+    setPortalBioError('');
 
     if (loading) return;
 
@@ -838,8 +890,19 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
       setErrorMsg('সঠিক ট্রানজেকশন আইডি (TrxID) লিখুন। শুধু শেষ চার সংখ্যা দিলে হবে না, সম্পূর্ণ TrxID দিন।');
       return;
     }
-    if (!verifyUserPin(user, securityPin)) {
-      setErrorMsg('ভুল সিকিউরিটি পিন! সঠিক 4 সংখ্যার ওয়ালেট পিন প্রদান করুন।');
+    const authRes = await verifyPortalUserActionAuth(
+      securityPin,
+      'portal_add_money',
+      {
+        channel: addMoneyChannel,
+        operator: addMoneyOperator || selectedBankId || '',
+        amount: Number(depositAmount),
+        trxId: trxId.trim()
+      },
+      true
+    );
+    if (!authRes.ok) {
+      setErrorMsg(authRes.error || 'ভুল সিকিউরিটি পিন বা বায়োমেট্রিক যাচাই ব্যর্থ হয়েছে।');
       return;
     }
 
@@ -1234,8 +1297,18 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
       setErrorMsg('সঠিক ট্রানজেকশন আইডি (TrxID) লিখুন। সম্পূর্ণ TrxID প্রদান করুন।');
       return;
     }
-    if (!verifyUserPin(user, remitSecurityPin)) {
-      setErrorMsg('ভুল সিকিউরিটি পিন! সঠিক 4 সংখ্যার ওয়ালেট পিন প্রদান করুন।');
+    const remitAuth = await verifyPortalUserActionAuth(
+      remitSecurityPin,
+      'portal_remittance',
+      {
+        bankId: remitSelectedBankId || '',
+        amount: Number(remitAmount || 0),
+        trxId: remitTrxId.trim()
+      },
+      true
+    );
+    if (!remitAuth.ok) {
+      setErrorMsg(remitAuth.error || 'ভুল সিকিউরিটি পিন! সঠিক ৪ সংখ্যার ওয়ালেট পিন প্রদান করুন।');
       return;
     }
 
@@ -1456,8 +1529,19 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
       return;
     }
 
-    if (!verifyUserPin(user, ambSendPin)) {
-      setErrorMsg('ভুল সিকিউরিটি পিন! সঠিক 4 সংখ্যার ওয়ালেট পিন প্রদান করুন।');
+    const bnbActionPayload = {
+      channel: 'bnb_to_bnb',
+      amount: amountNum,
+      receiver: ambSendReceiver.trim()
+    };
+    const bnbAuth = await verifyPortalUserActionAuth(
+      ambSendPin,
+      'portal_bnb_send',
+      bnbActionPayload,
+      false
+    );
+    if (!bnbAuth.ok) {
+      setErrorMsg(bnbAuth.error || 'ভুল সিকিউরিটি পিন! সঠিক ৪ সংখ্যার ওয়ালেট পিন প্রদান করুন।');
       return;
     }
 
@@ -1478,7 +1562,10 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
           requestId,
           transactionId: generatedTxId,
           method: 'BNB Wallet',
-          receiverIdentifier: trimmedReceiver
+          receiverIdentifier: trimmedReceiver,
+          actionToken: bnbAuth.actionToken,
+          actionType: bnbAuth.actionToken ? 'portal_bnb_send' : undefined,
+          actionPayload: bnbAuth.actionToken ? bnbActionPayload : undefined
         });
 
         if (syncLiveProfile) syncLiveProfile();
@@ -1531,7 +1618,7 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
       setErrorMsg('সর্বনিম্ন অ্যাড মানি পরিমাণ 10 BDT হতে হবে।');
       return;
     }
-    if (!cardAddPin || !cardAddPin.trim()) {
+    if ((!cardAddPin || !cardAddPin.trim()) && !hasRealBiometricEnrolled(user)) {
       setErrorMsg('আপনার 4 সংখ্যার ওয়ালেট পিন প্রদান করুন।');
       return;
     }
@@ -1729,8 +1816,29 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
         return;
       }
 
-      if (!verifyUserPin(cardOwnerData, cardAddPin)) {
-        setErrorMsg('ভুল সিকিউরিটি পিন! সঠিক 4 সংখ্যার পিন প্রদান করুন।');
+      if (cardAddPin && cardAddPin.trim()) {
+        const cardPinRes = await verifyUserPinWithServer(
+          { uid: cardOwnerUid, ...cardOwnerData } as any,
+          cardAddPin,
+          { actionType: 'portal_card_add', actionPayload: { cardOwnerUid, amountNum } }
+        );
+        if (!cardPinRes.verified) {
+          setErrorMsg(cardPinRes.error || 'ভুল সিকিউরিটি পিন! সঠিক 4 সংখ্যার পিন প্রদান করুন।');
+          setLoading(false);
+          return;
+        }
+        if (cardPinRes.actionToken) {
+          await consumeServerActionToken(cardOwnerUid, cardPinRes.actionToken, 'portal_card_add', { cardOwnerUid, amountNum });
+        }
+      } else if (cardOwnerUid === user.uid && hasRealBiometricEnrolled(user)) {
+        const cardBio = await verifyPortalUserActionAuth('', 'portal_card_add', { cardOwnerUid, amountNum }, true);
+        if (!cardBio.ok) {
+          setErrorMsg(cardBio.error || 'বায়োমেট্রিক যাচাই ব্যর্থ হয়েছে। কার্ড মালিকের ৪ সংখ্যার পিন দিন।');
+          setLoading(false);
+          return;
+        }
+      } else {
+        setErrorMsg('অন্য সদস্যের কার্ড থেকে অ্যাড মানি করতে কার্ড মালিকের ৪ সংখ্যার পিন দিন।');
         setLoading(false);
         return;
       }
@@ -1917,8 +2025,20 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
       setErrorMsg(`দুঃখিত! চার্জসহ মোট ৳${totalRequired.toLocaleString('en-US')} টাকা স্থানান্তরের জন্য আপনার ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই।`);
       return;
     }
-    if (securityPin !== user.pin) {
-      setErrorMsg('ভুল সিকিউরিটি পিন! সঠিক 4 সংখ্যার পিন প্রদান করুন।');
+    const sendActionPayload = {
+      channel: sendMoneyChannel,
+      amount: amountNum,
+      totalRequired,
+      target: sendMoneyChannel === 'bnb' ? sendTargetId : sendMoneyChannel === 'mobile_bank' ? sendTargetNumber : sendAccNo
+    };
+    const sendAuth = await verifyPortalUserActionAuth(
+      securityPin,
+      'portal_send_money',
+      sendActionPayload,
+      false
+    );
+    if (!sendAuth.ok) {
+      setErrorMsg(sendAuth.error || 'ভুল সিকিউরিটি পিন! সঠিক ৪ সংখ্যার পিন প্রদান করুন।');
       return;
     }
 
@@ -1927,6 +2047,13 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
       sendLockRef.current = true;
       setLoading(true);
       try {
+        if (sendMoneyChannel === 'bnb' && sendAuth.actionToken) {
+          const consumed = await consumeServerActionToken(user.uid, sendAuth.actionToken, 'portal_send_money', sendActionPayload);
+          if (!consumed.ok) {
+            setErrorMsg(consumed.error || 'ভেরিফিকেশন টোকেন যাচাই ব্যর্থ হয়েছে।');
+            return;
+          }
+        }
     if (sendMoneyChannel === 'bnb') {
       if (!sendTargetId) {
         setErrorMsg('গ্রহীতা মেম্বার আইডি বা মোবাইল নম্বর প্রদান করুন।');
@@ -2205,7 +2332,10 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
         transactionId: generatedTxId,
         method: paymentMethodString,
         selectedMobileOp,
-        targetPhone: sendTargetNumber
+        targetPhone: sendTargetNumber,
+        actionToken: sendAuth.actionToken,
+        actionType: sendAuth.actionToken ? 'portal_send_money' : undefined,
+        actionPayload: sendAuth.actionToken ? sendActionPayload : undefined
       });
 
       if (syncLiveProfile) syncLiveProfile();
@@ -2271,7 +2401,10 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
         accountTitle: sendAccTitle,
         accountNumber: sendAccNo,
         branch: sendBranch || '',
-        routingNumber: sendRouting || ''
+        routingNumber: sendRouting || '',
+        actionToken: sendAuth.actionToken,
+        actionType: sendAuth.actionToken ? 'portal_send_money' : undefined,
+        actionPayload: sendAuth.actionToken ? sendActionPayload : undefined
       });
 
       if (syncLiveProfile) syncLiveProfile();
@@ -2329,7 +2462,10 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
         accountTitle: sendAccTitle,
         accountNumber: sendAccNo,
         branch: sendBranch || '',
-        routingNumber: sendRouting || ''
+        routingNumber: sendRouting || '',
+        actionToken: sendAuth.actionToken,
+        actionType: sendAuth.actionToken ? 'portal_send_money' : undefined,
+        actionPayload: sendAuth.actionToken ? sendActionPayload : undefined
       });
 
       if (syncLiveProfile) syncLiveProfile();
@@ -2415,10 +2551,11 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
   await executeActualTransfer();
 };
 
-  const handleBillPaySubmit = (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleBillPaySubmit = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
     setErrorMsg('');
     setSuccessMsg('');
+    setPortalBioError('');
 
     if (user.ambCardStatus === 'inactive') {
       setErrorMsg('দুঃখিত! আপনার ভার্চুয়াল কার্ডটি লক বা নিষ্ক্রিয় রয়েছে। অনুগ্রহ করে কার্ড আনলক করুন।');
@@ -2438,8 +2575,14 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
       setErrorMsg('সঠিক টাকার পরিমাণ দিন।');
       return;
     }
-    if (securityPin !== user.pin) {
-      setErrorMsg('ভুল সিকিউরিটি পিন! সঠিক 4 সংখ্যার পিন প্রদান করুন।');
+    const billAuth = await verifyPortalUserActionAuth(
+      securityPin,
+      'portal_bill_pay',
+      { provider: selectedBillProvider.name, billAccNo, amount: amountNum },
+      true
+    );
+    if (!billAuth.ok) {
+      setErrorMsg(billAuth.error || 'ভুল সিকিউরিটি পিন! সঠিক ৪ সংখ্যার পিন প্রদান করুন।');
       return;
     }
 
@@ -3107,14 +3250,19 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
                   <input 
                     type="password" 
                     maxLength={4}
-                    required
                     value={ambSendPin}
-                    onChange={(e) => setBNBSendPin(e.target.value)}
+                    onChange={(e) => { setBNBSendPin(e.target.value); setPortalBioError(''); }}
                     placeholder="4 সংখ্যার পিন" 
                     className="w-full px-3.5 py-2.5 border border-slate-200 focus:border-indigo-500 rounded-xl text-xs font-mono text-center tracking-widest" 
                   />
                 </div>
               </div>
+              <BiometricStatusNotice
+                enrolled={hasRealBiometricEnrolled(user)}
+                checking={portalBioChecking}
+                errorMsg={portalBioError}
+                onRetry={() => handleBNBSendSubmit({ preventDefault: () => {} } as React.FormEvent)}
+              />
 
               <button 
                 type="submit"
@@ -3299,14 +3447,19 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
                   <input 
                     type="password" 
                     maxLength={4}
-                    required
                     value={cardAddPin}
-                    onChange={(e) => setCardAddPin(e.target.value)}
+                    onChange={(e) => { setCardAddPin(e.target.value); setPortalBioError(''); }}
                     placeholder="4 সংখ্যার পিন" 
                     className="w-full px-3.5 py-2.5 border border-slate-200 focus:border-indigo-500 rounded-xl text-xs font-mono text-center tracking-widest" 
                   />
                 </div>
               </div>
+              <BiometricStatusNotice
+                enrolled={hasRealBiometricEnrolled(user)}
+                checking={portalBioChecking}
+                errorMsg={portalBioError}
+                onRetry={() => handleBNBCardAddSubmit({ preventDefault: () => {} } as React.FormEvent)}
+              />
 
               {cardOtpSent && (
                 <div className="space-y-1.5 bg-amber-50 border border-amber-300 p-3.5 rounded-2xl mt-2 text-left shadow-xs">
@@ -3988,18 +4141,23 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
                     বাধ্যতামূলক
                   </span>
                 </div>
-                <div className="space-y-1 pt-1">
+                <div className="space-y-1.5 pt-1">
                   <label className="block text-[11px] font-medium text-slate-700">
-                    আপনার ৪ সংখ্যার ওয়ালেট পিন নম্বর (Wallet PIN) <span className="text-rose-500">*</span>
+                    আপনার ৪ সংখ্যার ওয়ালেট পিন নম্বর (Wallet PIN)
                   </label>
                   <input
                     type="password"
                     maxLength={4}
-                    required
                     value={remitSecurityPin}
-                    onChange={(e) => setRemitSecurityPin(e.target.value)}
+                    onChange={(e) => { setRemitSecurityPin(e.target.value); setPortalBioError(''); }}
                     placeholder="••••"
                     className="w-full px-2.5 py-2.5 border border-slate-300 focus:border-emerald-600 rounded-xl text-sm font-mono text-center tracking-[0.3em] bg-white font-bold text-slate-900 shadow-2xs"
+                  />
+                  <BiometricStatusNotice
+                    enrolled={hasRealBiometricEnrolled(user)}
+                    checking={portalBioChecking}
+                    errorMsg={portalBioError}
+                    onRetry={() => handleRemittanceSubmit({ preventDefault: () => {} } as React.FormEvent)}
                   />
                 </div>
               </div>
@@ -4430,11 +4588,16 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
                     <input
                       type="password"
                       maxLength={4}
-                      required
                       value={securityPin}
-                      onChange={(e) => setSecurityPin(e.target.value)}
+                      onChange={(e) => { setSecurityPin(e.target.value); setPortalBioError(''); }}
                       placeholder="4 সংখ্যার ওয়ালেট পিন"
                       className="w-full px-3.5 py-3 border border-slate-200 focus:border-indigo-500 rounded-xl text-xs font-mono text-center tracking-widest bg-white"
+                    />
+                    <BiometricStatusNotice
+                      enrolled={hasRealBiometricEnrolled(user)}
+                      checking={portalBioChecking}
+                      errorMsg={portalBioError}
+                      onRetry={() => handleAddMoneySubmit()}
                     />
                   </div>
 
@@ -4704,11 +4867,16 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
                     <input
                       type="password"
                       maxLength={4}
-                      required
                       value={securityPin}
-                      onChange={(e) => setSecurityPin(e.target.value)}
+                      onChange={(e) => { setSecurityPin(e.target.value); setPortalBioError(''); }}
                       placeholder="4 সংখ্যার ওয়ালেট পিন"
                       className="w-full px-3.5 py-3 border border-slate-200 focus:border-indigo-500 rounded-xl text-xs font-mono text-center tracking-widest bg-white"
+                    />
+                    <BiometricStatusNotice
+                      enrolled={hasRealBiometricEnrolled(user)}
+                      checking={portalBioChecking}
+                      errorMsg={portalBioError}
+                      onRetry={() => handleAddMoneySubmit()}
                     />
                   </div>
 
@@ -5095,16 +5263,21 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
                     )}
                   </div>
 
-                  <div className="space-y-1">
+                  <div className="space-y-1.5">
                     <label className="block text-[11px] font-bold text-slate-700">সিকিউরিটি পিন নম্বর (Wallet PIN)</label>
                     <input
                       type="password"
                       maxLength={4}
-                      required
                       value={securityPin}
-                      onChange={(e) => setSecurityPin(e.target.value)}
+                      onChange={(e) => { setSecurityPin(e.target.value); setPortalBioError(''); }}
                       placeholder="4 সংখ্যার ওয়ালেট পিন"
                       className="w-full px-3 py-2 border border-slate-200 focus:border-indigo-500 rounded-xl text-xs font-mono text-center tracking-widest bg-white"
+                    />
+                    <BiometricStatusNotice
+                      enrolled={hasRealBiometricEnrolled(user)}
+                      checking={portalBioChecking}
+                      errorMsg={portalBioError}
+                      onRetry={() => handleAddMoneySubmit()}
                     />
                   </div>
 
@@ -5444,11 +5617,16 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
                         <input
                           type="password"
                           maxLength={4}
-                          required
                           value={securityPin}
-                          onChange={(e) => setSecurityPin(e.target.value)}
+                          onChange={(e) => { setSecurityPin(e.target.value); setPortalBioError(''); }}
                           placeholder="4 সংখ্যার পিন"
                           className="w-full px-3.5 py-2.5 border border-slate-205 focus:border-indigo-500 rounded-xl text-xs font-mono text-center tracking-widest bg-white"
+                        />
+                        <BiometricStatusNotice
+                          enrolled={hasRealBiometricEnrolled(user)}
+                          checking={portalBioChecking}
+                          errorMsg={portalBioError}
+                          onRetry={() => handleSendMoneySubmit({ preventDefault: () => {} } as React.FormEvent)}
                         />
                       </div>
 
@@ -5573,14 +5751,19 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
                     <input
                       type="password"
                       maxLength={4}
-                      required
                       value={securityPin}
-                      onChange={(e) => setSecurityPin(e.target.value)}
+                      onChange={(e) => { setSecurityPin(e.target.value); setPortalBioError(''); }}
                       placeholder="4 সংখ্যার পিন"
                       className="w-full px-3.5 py-2.5 border border-slate-205 focus:border-indigo-500 rounded-xl text-xs font-mono text-center tracking-widest"
                     />
                   </div>
                 </div>
+                <BiometricStatusNotice
+                  enrolled={hasRealBiometricEnrolled(user)}
+                  checking={portalBioChecking}
+                  errorMsg={portalBioError}
+                  onRetry={() => handleSendMoneySubmit({ preventDefault: () => {} } as React.FormEvent)}
+                />
 
                 {chargeInfo.total > 0 && (
                   <div className="bg-indigo-50 border border-indigo-150 p-3 rounded-2xl text-[10px] font-bold text-indigo-900 space-y-1">
@@ -5755,14 +5938,19 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
                     <input
                       type="password"
                       maxLength={4}
-                      required
                       value={securityPin}
-                      onChange={(e) => setSecurityPin(e.target.value)}
+                      onChange={(e) => { setSecurityPin(e.target.value); setPortalBioError(''); }}
                       placeholder="4 সংখ্যার পিন"
                       className="w-full px-3.5 py-2.5 border border-slate-205 focus:border-indigo-500 rounded-xl text-xs font-mono text-center tracking-widest"
                     />
                   </div>
                 </div>
+                <BiometricStatusNotice
+                  enrolled={hasRealBiometricEnrolled(user)}
+                  checking={portalBioChecking}
+                  errorMsg={portalBioError}
+                  onRetry={() => handleSendMoneySubmit({ preventDefault: () => {} } as React.FormEvent)}
+                />
 
                 {chargeInfo.total > 0 && (
                   <div className="bg-indigo-50 border border-indigo-150 p-3 rounded-2xl text-[10px] font-bold text-indigo-900 space-y-1">
@@ -6088,11 +6276,16 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
                 <input
                   type="password"
                   maxLength={4}
-                  required
                   value={securityPin}
-                  onChange={(e) => setSecurityPin(e.target.value)}
+                  onChange={(e) => { setSecurityPin(e.target.value); setPortalBioError(''); }}
                   placeholder="4 সংখ্যার গোপন ওয়ালেট পিন"
                   className="w-full px-3.5 py-2.5 border border-slate-200 focus:border-indigo-500 rounded-xl text-xs font-mono text-center tracking-widest outline-none"
+                />
+                <BiometricStatusNotice
+                  enrolled={hasRealBiometricEnrolled(user)}
+                  checking={portalBioChecking}
+                  errorMsg={portalBioError}
+                  onRetry={() => handleBillPaySubmit()}
                 />
               </div>
 

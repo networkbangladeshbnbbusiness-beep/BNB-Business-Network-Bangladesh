@@ -5,6 +5,10 @@ import UnifiedBackButton from './UnifiedBackButton';
 import { doc, updateDoc, setDoc, addDoc, collection, query, where, getDocs, runTransaction } from 'firebase/firestore';
 import { apiUrl } from '../config/api';
 import { getSessionAuthHeaders, emitSessionInvalidated } from '../lib/sessionGuard';
+import { BiometricStatusNotice } from './BiometricAutoTrigger';
+import { consumeServerActionToken, hasRealBiometricEnrolled, verifyRealBiometric } from '../lib/biometricAuth';
+import { convertBengaliToEnglishDigits, verifyUserPinWithServer } from '../lib/memberUtils';
+import { getStoredLanguage } from '../lib/i18n';
 import { 
   Smartphone, 
   CheckCircle, 
@@ -193,27 +197,7 @@ export default function BNBAutoRechargeScreen({
     setIsReceiptOpen(true);
   };
 
-  // Add Money from Main Balance to Telecom Balance with 2% commission (হাজারে ২০ টাকা)
-  const handleAddBalanceSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setAddBalanceMsg(null);
-
-    const amt = Number(addBalanceAmount);
-    if (!amt || amt < 10) {
-      setAddBalanceMsg({ text: 'সর্বনিম্ন ৳১০ অ্যাড করা যাবে।', type: 'error' });
-      return;
-    }
-
-    if (amt > getEffectiveBalance(user)) {
-      setAddBalanceMsg({ text: 'আপনার মেইন ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই!', type: 'error' });
-      return;
-    }
-
-    if (addBalancePin !== user.pin) {
-      setAddBalanceMsg({ text: 'ভুল সিকিউরিটি পিন নম্বর!', type: 'error' });
-      return;
-    }
-
+  const executeAddBalance = async (amt: number) => {
     setIsProcessing(true);
     try {
       const commission = amt * 0.02; // 2% bonus (হাজারে ২০ টাকা)
@@ -300,53 +284,90 @@ export default function BNBAutoRechargeScreen({
     }
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setErrorMessage('');
-
-    if (!operator) {
-      setErrorMessage('অপারেটর সিলেক্ট করুন যেকোনো একটা!');
+  const handleAddBalanceBiometric = async () => {
+    setAddBalanceMsg(null);
+    const amt = Number(addBalanceAmount);
+    if (!amt || amt < 10) {
+      setAddBalanceMsg({ text: 'সর্বনিম্ন ৳১০ অ্যাড করা যাবে।', type: 'error' });
       return;
     }
-
-    const reloadAmt = Number(rechargeAmount);
-    if (!reloadAmt || reloadAmt < 10) {
-      setErrorMessage('সর্বনিম্ন রিচার্জ 10 টাকা হতে হবে।');
+    if (amt > getEffectiveBalance(user)) {
+      setAddBalanceMsg({ text: 'আপনার মেইন ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই!', type: 'error' });
       return;
     }
-
-    const cleanCashNumber = recipientNumber.trim();
-    const isNumeric = /^\d+$/.test(cleanCashNumber);
-    if (!cleanCashNumber || cleanCashNumber.length !== 11 || !isNumeric) {
-      setErrorMessage('11 ডিজিটের সঠিক মোবাইল নম্বর লিখুন (মেম্বার আইডি বা অক্ষর গ্রহণযোগ্য নয়)।');
+    setIsProcessing(true);
+    const actionType = 'auto_recharge_add_balance';
+    const actionPayload = { amount: amt };
+    const bioRes = await verifyRealBiometric(user, getStoredLanguage(), { actionType, actionPayload });
+    if (!bioRes.verified) {
+      setIsProcessing(false);
+      setAddBalanceMsg({ text: bioRes.message || 'ফিঙ্গারপ্রিন্ট যাচাই সম্পন্ন হয়নি। পিন দিন।', type: 'error' });
       return;
     }
-
-    // PIN verification
-    const inputPinClean = rechargePin.trim();
-    const storedPin = String(user.pin || '').trim();
-    if (!inputPinClean || (storedPin && inputPinClean !== storedPin)) {
-      setErrorMessage('ভুল সিকিউরিটি পিন নম্বর! পুনরায় সঠিক পিন দিন।');
-      return;
-    }
-
-    const availableTelecom = Number(user.telecomBalance) || 0;
-    const availableMain = getEffectiveBalance(user);
-
-    let autoTransferred = false;
-    let autoTransferAmount = 0;
-    let autoTransferBonus = 0;
-
-    if (availableTelecom < reloadAmt) {
-      const neededFromMain = reloadAmt - availableTelecom;
-      if (availableMain < neededFromMain) {
-        setErrorMessage(`অপর্যাপ্ত ব্যালেন্স! আপনার রিচার্জ ওয়ালেটে ৳${availableTelecom.toLocaleString('en-US')} এবং মেইন ওয়ালেটে ৳${availableMain.toLocaleString('en-US')} আছে। মোট প্রয়োজন ৳${reloadAmt.toLocaleString('en-US')}।`);
+    if (bioRes.actionToken) {
+      const tokRes = await consumeServerActionToken(user.uid, bioRes.actionToken, actionType, actionPayload);
+      if (!tokRes.ok) {
+        setIsProcessing(false);
+        setAddBalanceMsg({ text: tokRes.error || 'বায়োমেট্রিক টোকেন যাচাই ব্যর্থ হয়েছে।', type: 'error' });
         return;
       }
-      autoTransferred = true;
-      autoTransferAmount = neededFromMain;
-      autoTransferBonus = neededFromMain * 0.02;
     }
+    await executeAddBalance(amt);
+  };
+
+  // Add Money from Main Balance to Telecom Balance with 2% commission (হাজারে ২০ টাকা)
+  const handleAddBalanceSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAddBalanceMsg(null);
+
+    const amt = Number(addBalanceAmount);
+    if (!amt || amt < 10) {
+      setAddBalanceMsg({ text: 'সর্বনিম্ন ৳১০ অ্যাড করা যাবে।', type: 'error' });
+      return;
+    }
+
+    if (amt > getEffectiveBalance(user)) {
+      setAddBalanceMsg({ text: 'আপনার মেইন ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই!', type: 'error' });
+      return;
+    }
+
+    const cleanPin = convertBengaliToEnglishDigits(addBalancePin).replace(/\D/g, '').trim();
+    if (!cleanPin) {
+      if (hasRealBiometricEnrolled(user)) {
+        await handleAddBalanceBiometric();
+      } else {
+        setAddBalanceMsg({ text: 'আপনার ৪ সংখ্যার সিকিউরিটি পিন দিন।', type: 'error' });
+      }
+      return;
+    }
+
+    setIsProcessing(true);
+    const actionType = 'auto_recharge_add_balance';
+    const actionPayload = { amount: amt };
+    const pinCheck = await verifyUserPinWithServer(user, cleanPin, { actionType, actionPayload });
+    if (!pinCheck.verified) {
+      setIsProcessing(false);
+      setAddBalanceMsg({ text: pinCheck.error || 'ভুল সিকিউরিটি পিন নম্বর!', type: 'error' });
+      return;
+    }
+    if (pinCheck.actionToken) {
+      const tokRes = await consumeServerActionToken(user.uid, pinCheck.actionToken, actionType, actionPayload);
+      if (!tokRes.ok) {
+        setIsProcessing(false);
+        setAddBalanceMsg({ text: tokRes.error || 'অ্যাকশন ভেরিফিকেশন টোকেন যাচাই ব্যর্থ হয়েছে।', type: 'error' });
+        return;
+      }
+    }
+    await executeAddBalance(amt);
+  };
+
+  const executeAutoRecharge = async (
+    reloadAmt: number,
+    cleanCashNumber: string,
+    auth: { pin?: string; actionToken?: string; actionType?: string; actionPayload?: Record<string, any> }
+  ) => {
+    const availableTelecom = Number(user.telecomBalance) || 0;
+    const availableMain = getEffectiveBalance(user);
 
     try {
       setIsProcessing(true);
@@ -361,7 +382,9 @@ export default function BNBAutoRechargeScreen({
           operator: operator,
           type: 'prepaid',
           amount: reloadAmt,
-          pin: inputPinClean,
+          ...(auth.actionToken
+            ? { actionToken: auth.actionToken, actionType: auth.actionType, actionPayload: auth.actionPayload }
+            : { pin: auth.pin }),
           accountNumber: user.memberId || user.phone
         })
       });
@@ -417,6 +440,105 @@ export default function BNBAutoRechargeScreen({
       setErrorMessage(`অটো রিচার্জ ব্যর্থ হয়েছেঃ ${err?.message || 'সার্ভার সংযোগ সমস্যা'}`);
       setIsProcessing(false);
     }
+  };
+
+  const handleAutoRechargeBiometric = async () => {
+    setErrorMessage('');
+    if (!operator) {
+      setErrorMessage('অপারেটর সিলেক্ট করুন যেকোনো একটা!');
+      return;
+    }
+    const reloadAmt = Number(rechargeAmount);
+    if (!reloadAmt || reloadAmt < 10) {
+      setErrorMessage('সর্বনিম্ন রিচার্জ ১০ টাকা হতে হবে।');
+      return;
+    }
+    const cleanCashNumber = recipientNumber.trim();
+    if (!cleanCashNumber || cleanCashNumber.length !== 11 || !/^\d+$/.test(cleanCashNumber)) {
+      setErrorMessage('১১ ডিজিটের সঠিক মোবাইল নম্বর লিখুন।');
+      return;
+    }
+    const availableTelecom = Number(user.telecomBalance) || 0;
+    const availableMain = getEffectiveBalance(user);
+    if (availableTelecom < reloadAmt && availableMain < reloadAmt - availableTelecom) {
+      setErrorMessage('অপর্যাপ্ত ব্যালেন্স!');
+      return;
+    }
+    setIsProcessing(true);
+    const actionType = 'auto_recharge_submit';
+    const actionPayload = { operator, number: cleanCashNumber, amount: reloadAmt };
+    const bioRes = await verifyRealBiometric(user, getStoredLanguage(), { actionType, actionPayload });
+    if (!bioRes.verified || !bioRes.actionToken) {
+      setIsProcessing(false);
+      setErrorMessage(bioRes.message || 'ফিঙ্গারপ্রিন্ট যাচাই সম্পন্ন হয়নি। ৪ সংখ্যার পিন দিন।');
+      return;
+    }
+    await executeAutoRecharge(reloadAmt, cleanCashNumber, {
+      actionToken: bioRes.actionToken,
+      actionType,
+      actionPayload
+    });
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMessage('');
+
+    if (!operator) {
+      setErrorMessage('অপারেটর সিলেক্ট করুন যেকোনো একটা!');
+      return;
+    }
+
+    const reloadAmt = Number(rechargeAmount);
+    if (!reloadAmt || reloadAmt < 10) {
+      setErrorMessage('সর্বনিম্ন রিচার্জ 10 টাকা হতে হবে।');
+      return;
+    }
+
+    const cleanCashNumber = recipientNumber.trim();
+    const isNumeric = /^\d+$/.test(cleanCashNumber);
+    if (!cleanCashNumber || cleanCashNumber.length !== 11 || !isNumeric) {
+      setErrorMessage('11 ডিজিটের সঠিক মোবাইল নম্বর লিখুন (মেম্বার আইডি বা অক্ষর গ্রহণযোগ্য নয়)।');
+      return;
+    }
+
+    const availableTelecom = Number(user.telecomBalance) || 0;
+    const availableMain = getEffectiveBalance(user);
+    if (availableTelecom < reloadAmt) {
+      const neededFromMain = reloadAmt - availableTelecom;
+      if (availableMain < neededFromMain) {
+        setErrorMessage(`অপর্যাপ্ত ব্যালেন্স! আপনার রিচার্জ ওয়ালেটে ৳${availableTelecom.toLocaleString('en-US')} এবং মেইন ওয়ালেটে ৳${availableMain.toLocaleString('en-US')} আছে। মোট প্রয়োজন ৳${reloadAmt.toLocaleString('en-US')}।`);
+        return;
+      }
+    }
+
+    const inputPinClean = convertBengaliToEnglishDigits(rechargePin).replace(/\D/g, '').trim();
+    if (!inputPinClean) {
+      if (hasRealBiometricEnrolled(user)) {
+        await handleAutoRechargeBiometric();
+      } else {
+        setErrorMessage('অনুগ্রহ করে আপনার ৪ ডিজিটের গোপন পিন নম্বর দিন।');
+      }
+      return;
+    }
+
+    const actionType = 'auto_recharge_submit';
+    const actionPayload = { operator, number: cleanCashNumber, amount: reloadAmt };
+    setIsProcessing(true);
+    const pinCheck = await verifyUserPinWithServer(user, inputPinClean, { actionType, actionPayload });
+    if (!pinCheck.verified) {
+      setIsProcessing(false);
+      setErrorMessage(pinCheck.error || 'ভুল সিকিউরিটি পিন নম্বর! পুনরায় সঠিক পিন দিন।');
+      return;
+    }
+
+    await executeAutoRecharge(
+      reloadAmt,
+      cleanCashNumber,
+      pinCheck.actionToken
+        ? { actionToken: pinCheck.actionToken, actionType, actionPayload }
+        : { pin: inputPinClean }
+    );
   };
 
   const opRules = getFilteredRulesForOperator(appConfig?.rechargeCashbackRules || [], operator);
@@ -671,15 +793,21 @@ export default function BNBAutoRechargeScreen({
               />
             </div>
 
-            {/* 4-digit Security PIN */}
-            <div className="space-y-1">
+            {/* 4-digit Security PIN / Biometric */}
+            <div className="space-y-1.5">
+              <BiometricStatusNotice
+                enrolled={hasRealBiometricEnrolled(user)}
+                checking={false}
+                errorMsg=""
+                onRetry={() => { void handleAutoRechargeBiometric(); }}
+              />
               <label className="block text-[11px] text-slate-600 font-black">আপনার 4 ডিজিটের গোপন পিন নম্বর</label>
               <input
                 type="password"
-                required
+                inputMode="numeric"
                 maxLength={4}
                 value={rechargePin}
-                onChange={(e) => setRechargePin(e.target.value.replace(/\D/g, ''))}
+                onChange={(e) => setRechargePin(convertBengaliToEnglishDigits(e.target.value).replace(/\D/g, '').slice(0, 4))}
                 placeholder="••••"
                 className="w-full p-2.5 bg-slate-50 border border-slate-250 rounded-xl text-center font-mono text-base tracking-widest text-slate-800 focus:bg-white focus:border-cyan-600 focus:outline-none transition"
               />
@@ -793,13 +921,19 @@ export default function BNBAutoRechargeScreen({
                     )}
                   </div>
 
-                  <div className="bg-slate-50 p-4 rounded-2xl border border-slate-100">
+                  <div className="bg-slate-50 p-4 rounded-2xl border border-slate-100 space-y-2">
+                    <BiometricStatusNotice
+                      enrolled={hasRealBiometricEnrolled(user)}
+                      checking={false}
+                      errorMsg=""
+                      onRetry={() => { void handleAddBalanceBiometric(); }}
+                    />
                     <label className="text-[10px] font-black text-slate-500 block mb-1.5 uppercase tracking-wider">সিকিউরিটি পিন নম্বর *</label>
                     <input 
                       type="password" 
+                      inputMode="numeric"
                       value={addBalancePin} 
-                      onChange={(e) => setAddBalancePin(e.target.value.replace(/\D/g, ''))} 
-                      required 
+                      onChange={(e) => setAddBalancePin(convertBengaliToEnglishDigits(e.target.value).replace(/\D/g, '').slice(0, 4))} 
                       maxLength={4} 
                       className="w-full p-3 bg-white border border-slate-250 rounded-xl text-center text-xl font-mono font-bold tracking-[1em] focus:border-rose-500 focus:outline-none transition shadow-sm" 
                       placeholder="••••" 

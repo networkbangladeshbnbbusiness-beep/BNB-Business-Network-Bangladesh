@@ -24,6 +24,9 @@ import {
   X
 } from 'lucide-react';
 import { motion } from 'motion/react';
+import { BiometricStatusNotice, useBiometricAutoPrompt } from './BiometricAutoTrigger';
+import { consumeServerActionToken } from '../lib/biometricAuth';
+import { convertBengaliToEnglishDigits, verifyUserPinWithServer } from '../lib/memberUtils';
 
 interface BNBBillPayScreenProps {
   user: User;
@@ -45,6 +48,42 @@ export default function BNBBillPayScreen({ user, onBack, syncLiveProfile, appCon
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
   const [loading, setLoading] = useState(false);
+
+  const billActionPayload = {
+    providerId: selectedBillProvider?.id || '',
+    accountNo: billAccNo.trim(),
+    amount: Number(billAmount) || 0
+  };
+
+  const billBioPrompt = useBiometricAutoPrompt({
+    active: false,
+    user,
+    actionType: 'bill_pay',
+    actionPayload: billActionPayload,
+    onVerified: async (res) => {
+      const amountNum = Number(billAmount);
+      if (!selectedBillProvider || !billAccNo.trim() || !amountNum || amountNum <= 0) {
+        setErrorMsg('বিল একাউন্ট নম্বর ও সঠিক টাকার পরিমাণ দিয়ে পুনরায় যাচাই করুন।');
+        return;
+      }
+      if (user.ambCardStatus === 'inactive') {
+        setErrorMsg('দুঃখিত! আপনার ভার্চুয়াল কার্ডটি লক বা নিষ্ক্রিয় রয়েছে।');
+        return;
+      }
+      if (res.actionToken) {
+        const consumed = await consumeServerActionToken(user.uid, res.actionToken, 'bill_pay', {
+          providerId: selectedBillProvider.id,
+          accountNo: billAccNo.trim(),
+          amount: amountNum
+        });
+        if (!consumed.ok) {
+          setErrorMsg(consumed.error || 'বায়োমেট্রিক টোকেন যাচাই ব্যর্থ হয়েছে। ৪ সংখ্যার পিন ব্যবহার করুন।');
+          return;
+        }
+      }
+      await executeBillPay(amountNum);
+    }
+  });
 
   // Bill Providers static data list
   const billProviders = [
@@ -191,13 +230,45 @@ export default function BNBBillPayScreen({ user, onBack, syncLiveProfile, appCon
       setErrorMsg('সঠিক টাকার পরিমাণ দিন।');
       return;
     }
-    if (securityPin !== user.pin) {
-      setErrorMsg('ভুল সিকিউরিটি পিন! সঠিক 4 সংখ্যার পিন প্রদান করুন।');
+
+    const actionType = 'bill_pay';
+    const actionPayload = {
+      providerId: selectedBillProvider.id,
+      accountNo: billAccNo.trim(),
+      amount: amountNum
+    };
+
+    const cleanPin = convertBengaliToEnglishDigits(securityPin).replace(/\D/g, '').trim();
+    if (!cleanPin) {
+      if (billBioPrompt.enrolled) {
+        await billBioPrompt.retryBiometric();
+      } else {
+        setErrorMsg('অনুগ্রহ করে আপনার ৪ সংখ্যার সিকিউরিটি পিন দিন।');
+      }
       return;
     }
 
     setLoading(true);
+    const pinCheck = await verifyUserPinWithServer(user, cleanPin, { actionType, actionPayload });
+    if (!pinCheck.verified) {
+      setLoading(false);
+      setErrorMsg(pinCheck.error || 'ভুল সিকিউরিটি পিন! সঠিক ৪ সংখ্যার পিন প্রদান করুন।');
+      return;
+    }
+    if (pinCheck.actionToken) {
+      const tokCheck = await consumeServerActionToken(user.uid, pinCheck.actionToken, actionType, actionPayload);
+      if (!tokCheck.ok) {
+        setLoading(false);
+        setErrorMsg(tokCheck.error || 'ভেরিফিকেশন টোকেন যাচাই ব্যর্থ হয়েছে।');
+        return;
+      }
+    }
 
+    await executeBillPay(amountNum);
+  };
+
+  const executeBillPay = async (amountNum: number) => {
+    setLoading(true);
     try {
       addDoc(collection(db, 'admin_notifications'), {
         title: '⚡ নতুন BNB ইউটিলিটি বিল পে আবেদন',
@@ -492,15 +563,21 @@ export default function BNBBillPayScreen({ user, onBack, syncLiveProfile, appCon
                 )}
               </div>
 
-              {/* PIN input field */}
-              <div className="space-y-1.5 border-t border-slate-100 pt-3">
+              {/* PIN / Biometric Verification */}
+              <div className="space-y-2 border-t border-slate-100 pt-3">
+                <BiometricStatusNotice
+                  enrolled={billBioPrompt.enrolled}
+                  checking={billBioPrompt.checking}
+                  errorMsg={billBioPrompt.errorMsg}
+                  onRetry={billBioPrompt.retryBiometric}
+                />
                 <label className="block text-xs font-bold text-slate-700">ওয়ালেট পিন নম্বর (Security PIN)</label>
                 <input
                   type="password"
+                  inputMode="numeric"
                   maxLength={4}
-                  required
                   value={securityPin}
-                  onChange={(e) => setSecurityPin(e.target.value)}
+                  onChange={(e) => setSecurityPin(convertBengaliToEnglishDigits(e.target.value).replace(/\D/g, '').slice(0, 4))}
                   placeholder="4 সংখ্যার গোপন ওয়ালেট পিন"
                   className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 focus:border-emerald-500 focus:bg-white rounded-xl text-xs font-mono text-center tracking-widest outline-none transition"
                 />

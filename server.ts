@@ -9,6 +9,12 @@ import { getFirestore, collection, onSnapshot, doc, getDocs, deleteDoc, updateDo
 import { getAuth, signInWithEmailAndPassword } from 'firebase/auth';
 import * as admin from 'firebase-admin';
 import { GoogleGenAI } from '@google/genai';
+import {
+  generateRegistrationOptions,
+  verifyRegistrationResponse,
+  generateAuthenticationOptions,
+  verifyAuthenticationResponse
+} from '@simplewebauthn/server';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2729,12 +2735,371 @@ async function startServer() {
   });
 
   // =========================================================================
-  // Server-Side PIN Verification, Server OTP PIN Reset & Atomic Wallet Ledger
+  // Server-Side PIN Verification, Rate Limiting, WebAuthn (@simplewebauthn/server)
+  // & Single-Use Action-Bound Verification Tokens
   // =========================================================================
+  function stableJsonStringify(value: any): string {
+    if (value === null || value === undefined) return 'null';
+    if (typeof value !== 'object') return JSON.stringify(value);
+    if (Array.isArray(value)) {
+      return '[' + value.map((item) => stableJsonStringify(item)).join(',') + ']';
+    }
+    const keys = Object.keys(value).sort();
+    return '{' + keys
+      .filter((k) => value[k] !== undefined)
+      .map((k) => `${JSON.stringify(k)}:${stableJsonStringify(value[k])}`)
+      .join(',') + '}';
+  }
+
+  function computeActionPayloadHash(actionType: string, actionPayload?: any): string {
+    const normalizedType = String(actionType || 'generic').trim() || 'generic';
+    const canonical = `${normalizedType}::${stableJsonStringify(actionPayload ?? {})}`;
+    return crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
+  }
+
+  function resolveWebAuthnConfig(req: express.Request): {
+    rpID: string;
+    expectedRPIDs: string[];
+    expectedOrigins: string[];
+    rpName: string;
+  } {
+    const rpName = String(process.env.WEBAUTHN_RP_NAME || 'BNB Business Network Bangladesh').trim() || 'BNB Business Network Bangladesh';
+    const rawRpIdEnv = String(process.env.WEBAUTHN_RP_ID || '').trim();
+    const rawOriginEnv = String(process.env.WEBAUTHN_ORIGIN || '').trim();
+    const rawAppUrl = String(process.env.APP_URL || '').trim();
+
+    const envRpIds = rawRpIdEnv
+      .split(',')
+      .map((s) => s.trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0].split(':')[0])
+      .filter(Boolean);
+
+    const envOrigins = rawOriginEnv
+      .split(',')
+      .map((s) => s.trim().replace(/\/+$/, ''))
+      .filter(Boolean);
+
+    const fwdHostRaw = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    const fwdHostNoPort = fwdHostRaw.split(':')[0].toLowerCase();
+    const fwdProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim().toLowerCase();
+    const reqOriginHeader = String(req.headers.origin || '').trim().replace(/\/+$/, '');
+
+    const derivedOrigins = new Set<string>();
+    if (envOrigins.length > 0) {
+      envOrigins.forEach((o) => derivedOrigins.add(o));
+    } else {
+      if (rawAppUrl && /^https?:\/\//i.test(rawAppUrl)) {
+        try { derivedOrigins.add(new URL(rawAppUrl).origin); } catch {}
+      }
+      if (reqOriginHeader) {
+        try {
+          const parsed = new URL(reqOriginHeader);
+          if (parsed.protocol === 'https:' || parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') {
+            derivedOrigins.add(parsed.origin);
+          }
+        } catch {}
+      }
+      if (fwdHostRaw) {
+        const isLocal = fwdHostNoPort === 'localhost' || fwdHostNoPort === '127.0.0.1';
+        const proto = isLocal ? fwdProto : 'https';
+        derivedOrigins.add(`${proto}://${fwdHostRaw}`);
+      }
+      derivedOrigins.add('https://businessnetworkbangladesh.com');
+      derivedOrigins.add('https://www.businessnetworkbangladesh.com');
+    }
+
+    let reqHost = fwdHostNoPort;
+    if (!reqHost && reqOriginHeader) {
+      try { reqHost = new URL(reqOriginHeader).hostname.toLowerCase(); } catch {}
+    }
+
+    let rpID = 'businessnetworkbangladesh.com';
+    let expectedRPIDs: string[] = [];
+    if (envRpIds.length > 0) {
+      expectedRPIDs = Array.from(new Set(envRpIds));
+      const matched = envRpIds.find((id) => reqHost === id || (reqHost && reqHost.endsWith(`.${id}`)));
+      rpID = matched || envRpIds[0];
+    } else {
+      const candidates = new Set<string>();
+      if (reqHost) candidates.add(reqHost);
+      if (rawAppUrl) {
+        try { candidates.add(new URL(rawAppUrl).hostname.toLowerCase()); } catch {}
+      }
+      candidates.add('businessnetworkbangladesh.com');
+      expectedRPIDs = Array.from(candidates);
+      rpID = reqHost || expectedRPIDs[0];
+    }
+
+    return {
+      rpID,
+      expectedRPIDs,
+      expectedOrigins: Array.from(derivedOrigins),
+      rpName
+    };
+  }
+
+  async function createSingleUseActionToken(params: {
+    uid: string;
+    actionType: string;
+    actionPayload?: any;
+    method: 'webauthn' | 'pin';
+  }): Promise<{ actionToken: string; actionPayloadHash: string; expiresAt: number }> {
+    const tokenId = `ACT_${crypto.randomBytes(24).toString('hex')}`;
+    const now = Date.now();
+    const expiresAt = now + 2 * 60 * 1000; // 2 minutes single-use window
+    const actionType = String(params.actionType || 'generic').trim() || 'generic';
+    const actionPayloadHash = computeActionPayloadHash(actionType, params.actionPayload);
+
+    await setDoc(doc(db, 'webauthn_action_tokens', tokenId), {
+      tokenId,
+      uid: String(params.uid).trim(),
+      actionType,
+      actionPayloadHash,
+      method: params.method,
+      used: false,
+      createdAtMs: now,
+      expiresAt,
+      createdAt: new Date(now).toISOString()
+    });
+
+    return { actionToken: tokenId, actionPayloadHash, expiresAt };
+  }
+
+  async function consumeSingleUseActionToken(params: {
+    tokenId: string;
+    uid: string;
+    actionType?: string;
+    actionPayload?: any;
+  }): Promise<{ ok: boolean; method?: string; error?: string }> {
+    const cleanToken = String(params.tokenId || '').trim();
+    const cleanUid = String(params.uid || '').trim();
+    if (!cleanToken || !cleanUid || !db) {
+      return { ok: false, error: 'অ্যাকশন ভেরিফিকেশন টোকেন অনুপস্থিত।' };
+    }
+    const expectedType = params.actionType ? String(params.actionType).trim() : '';
+    const expectedHash = expectedType && params.actionPayload !== undefined
+      ? computeActionPayloadHash(expectedType, params.actionPayload)
+      : '';
+
+    const tokenRef = doc(db, 'webauthn_action_tokens', cleanToken);
+    try {
+      const txRes = await runTransaction(db, async (t) => {
+        const snap = await t.get(tokenRef);
+        if (!snap.exists()) {
+          return { ok: false, error: 'ভেরিফিকেশন টোকেন পাওয়া যায়নি বা মেয়াদ শেষ।' };
+        }
+        const data = snap.data() as any;
+        if (data.used === true) {
+          return { ok: false, error: 'এই ভেরিফিকেশন টোকেনটি ইতিমধ্যে ব্যবহৃত হয়েছে।' };
+        }
+        if (Date.now() > Number(data.expiresAt || 0)) {
+          return { ok: false, error: 'ভেরিফিকেশন টোকেনের মেয়াদ শেষ হয়েছে। অনুগ্রহ করে পুনরায় যাচাই করুন।' };
+        }
+        if (String(data.uid || '').trim() !== cleanUid) {
+          return { ok: false, error: 'ভেরিফিকেশন টোকেনটি এই অ্যাকাউন্টের সাথে মিলছে না।' };
+        }
+        if (expectedType && String(data.actionType || '') !== expectedType) {
+          return { ok: false, error: 'ভেরিফিকেশনটি এই অ্যাকশনের জন্য প্রযোজ্য নয়।' };
+        }
+        if (expectedHash && String(data.actionPayloadHash || '') !== expectedHash) {
+          return { ok: false, error: 'অ্যাকশনের তথ্য পরিবর্তিত হয়েছে! অনুগ্রহ করে পুনরায় যাচাই করুন।' };
+        }
+
+        t.update(tokenRef, {
+          used: true,
+          usedAt: new Date().toISOString()
+        });
+        return { ok: true, method: String(data.method || 'pin') };
+      });
+      return txRes;
+    } catch {
+      return { ok: false, error: 'ভেরিফিকেশন টোকেন যাচাই করতে সমস্যা হয়েছে।' };
+    }
+  }
+
+  // Helper to verify a 4-digit PIN cleanly against userData
+  function verifyMemberFourDigitPin(userData: any, candidatePin: string): boolean {
+    const cleanPin = String(candidatePin || '').trim().replace(/[০-৯]/g, d => String('০১২৩৪৫৬৭৮৯'.indexOf(d)));
+    if (!/^\d{4}$/.test(cleanPin) || !userData) return false;
+    if (userData.pinHash && verifySecret(cleanPin, userData.pinHash)) {
+      return true;
+    }
+    const legacyCandidates = [userData.pin, userData.appLockCode, userData.walletPin, userData.securityPin]
+      .filter((v) => v !== undefined && v !== null)
+      .map((v) => String(v).trim().replace(/[০-৯]/g, d => String('০১২৩৪৫৬৭৮৯'.indexOf(d))));
+    return legacyCandidates.some((legacy) => /^\d{4}$/.test(legacy) && legacy === cleanPin);
+  }
+
+  async function verifyMemberPinWithRateLimit(
+    targetUid: string,
+    userData: any,
+    rawPin: string,
+    actionBind?: { actionType?: string; actionPayload?: any }
+  ): Promise<{
+    verified: boolean;
+    status: number;
+    error?: string;
+    locked?: boolean;
+    forcePinReset?: boolean;
+    remainingSeconds?: number;
+    remainingAttempts?: number;
+    actionToken?: string;
+  }> {
+    const cleanPin = String(rawPin || '').trim().replace(/[০-৯]/g, d => String('০১২৩৪৫৬৭৮৯'.indexOf(d)));
+    if (!cleanPin || !/^\d{4,6}$/.test(cleanPin)) {
+      return {
+        verified: false,
+        status: 400,
+        error: '৪ ডিজিটের সঠিক পিন প্রদান করুন অথবা ইমেইল ওটিপি দিয়ে পিন রিসেট করুন।'
+      };
+    }
+
+    const userRef = doc(db, 'users', targetUid);
+
+    if (userData.forcePinResetOnNextLogin === true) {
+      return {
+        verified: false,
+        status: 403,
+        forcePinReset: true,
+        error: 'নিরাপত্তা আপডেটের কারণে আপনার অ্যাকাউন্টে প্রবেশের পূর্বে ইমেইল ওটিপি (OTP) ভেরিফিকেশনের মাধ্যমে নতুন পিন সেট করা বাধ্যতামূলক।'
+      };
+    }
+
+    const now = Date.now();
+    const lockedUntil = Number(userData.pinLockedUntil) || 0;
+    if (lockedUntil > now) {
+      const remainingSeconds = Math.ceil((lockedUntil - now) / 1000);
+      return {
+        verified: false,
+        status: 423,
+        locked: true,
+        remainingSeconds,
+        error: `ভুল পিন ৫ বার দেওয়ার কারণে আপনার অ্যাকাউন্ট লক করা হয়েছে। ${Math.ceil(remainingSeconds / 60)} মিনিট পর আবার চেষ্টা করুন অথবা ইমেইল ওটিপি দিয়ে পিন রিসেট করুন।`
+      };
+    }
+
+    let isMatch = false;
+    let matchedViaLegacyPlain = false;
+    if (userData.pinHash) {
+      isMatch = verifySecret(cleanPin, userData.pinHash);
+    } else {
+      const legacyCandidates = [
+        userData.pin,
+        userData.appLockCode,
+        userData.walletPin,
+        userData.securityPin
+      ]
+        .filter(v => v !== undefined && v !== null)
+        .map(v => String(v).trim().replace(/[০-৯]/g, d => String('০১২৩৪৫৬৭৮৯'.indexOf(d))));
+      for (const legacyPin of legacyCandidates) {
+        if (/^\d{4}$/.test(legacyPin)) {
+          isMatch = cleanPin === legacyPin;
+          matchedViaLegacyPlain = isMatch;
+          break;
+        }
+      }
+    }
+
+    if (isMatch) {
+      const needsReset = (Number(userData.pinFailedAttempts) || 0) > 0 || (Number(userData.pinLockedUntil) || 0) > 0;
+      const needsHashMigration = !userData.pinHash && matchedViaLegacyPlain;
+      if (needsReset || needsHashMigration) {
+        const updates: any = {
+          pinFailedAttempts: 0,
+          pinLockedUntil: 0,
+          updatedAt: new Date().toISOString()
+        };
+        if (needsHashMigration) {
+          updates.pinHash = hashSecret(cleanPin);
+          updates.pinSet = true;
+        }
+        await updateDoc(userRef, updates).catch(() => {});
+      }
+
+      let actionToken: string | undefined;
+      if (actionBind?.actionType) {
+        const tok = await createSingleUseActionToken({
+          uid: targetUid,
+          actionType: actionBind.actionType,
+          actionPayload: actionBind.actionPayload,
+          method: 'pin'
+        });
+        actionToken = tok.actionToken;
+      }
+
+      return { verified: true, status: 200, actionToken };
+    }
+
+    const prevAttempts = (lockedUntil > 0 && lockedUntil <= now) ? 0 : (Number(userData.pinFailedAttempts) || 0);
+    const nextAttempts = prevAttempts + 1;
+    const maxAttempts = 5;
+    if (nextAttempts >= maxAttempts) {
+      const lockDurationMs = 15 * 60 * 1000; // 15 minutes
+      const newLockedUntil = now + lockDurationMs;
+      await updateDoc(userRef, {
+        pinFailedAttempts: nextAttempts,
+        pinLockedUntil: newLockedUntil,
+        updatedAt: new Date().toISOString()
+      }).catch(() => {});
+      return {
+        verified: false,
+        status: 423,
+        locked: true,
+        remainingSeconds: 900,
+        remainingAttempts: 0,
+        error: 'ভুল পিন ৫ বার দেওয়া হয়েছে! নিরাপত্তার স্বার্থে অ্যাকাউন্ট ১৫ মিনিটের জন্য লক করা হলো। ইমেইল ওটিপি দিয়ে এখনই নতুন পিন সেট করতে পারবেন।'
+      };
+    }
+
+    const remainingAttempts = maxAttempts - nextAttempts;
+    await updateDoc(userRef, {
+      pinFailedAttempts: nextAttempts,
+      updatedAt: new Date().toISOString()
+    }).catch(() => {});
+    return {
+      verified: false,
+      status: 401,
+      locked: false,
+      remainingAttempts,
+      error: `পিন মেলেনি (আর ${remainingAttempts} বার চেষ্টা বাকি)। পিন ভুলে গেলে বা পুরনো পিন কাজ না করলে নিচে ইমেইল ওটিপি দিয়ে নতুন পিন সেট করুন।`
+    };
+  }
+
+  async function maybeConsumeUserActionToken(req: express.Request, uid: string): Promise<{ ok: boolean; error?: string }> {
+    const rawToken = String(req.body?.actionToken || req.headers['x-action-token'] || '').trim();
+    if (!rawToken) return { ok: true };
+    const expectedType = String(req.body?.actionType || '').trim();
+    const expectedPayload = req.body?.actionPayload;
+    return consumeSingleUseActionToken({
+      tokenId: rawToken,
+      uid,
+      actionType: expectedType || undefined,
+      actionPayload: expectedType && expectedPayload !== undefined ? expectedPayload : undefined
+    });
+  }
+
+  async function maybeConsumeAdminActionToken(req: express.Request): Promise<{ ok: boolean; error?: string }> {
+    const rawToken = String(req.body?.adminActionToken || req.body?.actionToken || req.headers['x-action-token'] || '').trim();
+    if (!rawToken) return { ok: true };
+    const sessUid = String((req as any).adminSession?.adminUid || '').trim();
+    let adminUid = sessUid;
+    if (!adminUid || adminUid === 'system_env_admin') {
+      const officialDoc = await ensureOfficialAdminDoc().catch(() => null);
+      adminUid = String(officialDoc?.uid || '');
+    }
+    const expectedType = String(req.body?.actionType || '').trim();
+    const expectedPayload = req.body?.actionPayload;
+    return consumeSingleUseActionToken({
+      tokenId: rawToken,
+      uid: adminUid,
+      actionType: expectedType || undefined,
+      actionPayload: expectedType && expectedPayload !== undefined ? expectedPayload : undefined
+    });
+  }
+
   app.post('/api/auth/verify-pin', async (req, res) => {
     try {
       const uid = req.body?.uid || req.body?.userId;
-      const { email, pin } = req.body;
+      const { email, pin, actionType, actionPayload } = req.body || {};
       const cleanPin = String(pin || '').trim().replace(/[০-৯]/g, d => String('০১২৩৪৫৬৭৮৯'.indexOf(d)));
       if (!cleanPin || cleanPin.length < 4 || cleanPin.length > 6 || !/^\d+$/.test(cleanPin)) {
         return res.status(400).json({ verified: false, canResetPinWithOtp: true, error: '৪ ডিজিটের সঠিক পিন প্রদান করুন অথবা ইমেইল ওটিপি দিয়ে পিন রিসেট করুন।' });
@@ -2766,114 +3131,30 @@ async function startServer() {
         return res.status(404).json({ verified: false, error: 'ব্যবহারকারী অ্যাকাউন্ট পাওয়া যায়নি।' });
       }
 
-      const userRef = doc(db, 'users', targetUid);
+      const check = await verifyMemberPinWithRateLimit(targetUid, userData, cleanPin, {
+        actionType: actionType ? String(actionType) : 'pin_action',
+        actionPayload: actionPayload ?? {}
+      });
 
-      // Enforce mandatory Email-OTP PIN reset on next login if flagged (e.g. Group 4 primary anon_user_bexdfa0e1sj)
-      if (userData.forcePinResetOnNextLogin === true) {
-        return res.status(403).json({
+      if (!check.verified) {
+        return res.status(check.status).json({
           verified: false,
-          forcePinReset: true,
+          locked: Boolean(check.locked),
+          forcePinReset: Boolean(check.forcePinReset),
           canResetPinWithOtp: true,
           uid: targetUid,
           email: userData.email || '',
-          error: 'নিরাপত্তা আপডেটের কারণে আপনার অ্যাকাউন্টে প্রবেশের পূর্বে ইমেইল ওটিপি (OTP) ভেরিফিকেশনের মাধ্যমে নতুন পিন সেট করা বাধ্যতামূলক।'
+          remainingSeconds: check.remainingSeconds,
+          remainingAttempts: check.remainingAttempts,
+          error: check.error
         });
       }
 
-      const now = Date.now();
-      const lockedUntil = Number(userData.pinLockedUntil) || 0;
-      if (lockedUntil > now) {
-        const remainingSeconds = Math.ceil((lockedUntil - now) / 1000);
-        return res.status(423).json({
-          verified: false,
-          locked: true,
-          canResetPinWithOtp: true,
-          uid: targetUid,
-          email: userData.email || '',
-          remainingSeconds,
-          error: `ভুল পিন ৫ বার দেওয়ার কারণে আপনার অ্যাকাউন্ট লক করা হয়েছে। ${Math.ceil(remainingSeconds / 60)} মিনিট পর আবার চেষ্টা করুন অথবা ইমেইল ওটিপি দিয়ে পিন রিসেট করুন।`
-        });
-      }
-
-      let isMatch = false;
-      let matchedViaLegacyPlain = false;
-      if (userData.pinHash) {
-        // Strict authoritative check: once pinHash is set, ONLY the current hashed PIN is valid.
-        isMatch = verifySecret(cleanPin, userData.pinHash);
-      } else {
-        // Legacy fallback ONLY for ancient accounts that have no pinHash yet
-        const legacyCandidates = [
-          userData.pin,
-          userData.appLockCode,
-          userData.walletPin,
-          userData.securityPin
-        ]
-          .filter(v => v !== undefined && v !== null)
-          .map(v => String(v).trim().replace(/[০-৯]/g, d => String('০১২৩৪৫৬৭৮৯'.indexOf(d))));
-        for (const legacyPin of legacyCandidates) {
-          if (/^\d{4}$/.test(legacyPin)) {
-            isMatch = cleanPin === legacyPin;
-            matchedViaLegacyPlain = isMatch;
-            break;
-          }
-        }
-      }
-
-      if (isMatch) {
-        const needsReset = (Number(userData.pinFailedAttempts) || 0) > 0 || (Number(userData.pinLockedUntil) || 0) > 0;
-        const needsHashMigration = !userData.pinHash && matchedViaLegacyPlain;
-        if (needsReset || needsHashMigration) {
-          const updates: any = {
-            pinFailedAttempts: 0,
-            pinLockedUntil: 0,
-            updatedAt: new Date().toISOString()
-          };
-          if (needsHashMigration) {
-            updates.pinHash = hashSecret(cleanPin);
-            updates.pinSet = true;
-          }
-          await updateDoc(userRef, updates).catch(() => {});
-        }
-        return res.json({ verified: true, uid: targetUid });
-      } else {
-        const prevAttempts = (lockedUntil > 0 && lockedUntil <= now) ? 0 : (Number(userData.pinFailedAttempts) || 0);
-        const nextAttempts = prevAttempts + 1;
-        const maxAttempts = 5;
-        if (nextAttempts >= maxAttempts) {
-          const lockDurationMs = 15 * 60 * 1000; // 15 minutes
-          const newLockedUntil = now + lockDurationMs;
-          await updateDoc(userRef, {
-            pinFailedAttempts: nextAttempts,
-            pinLockedUntil: newLockedUntil,
-            updatedAt: new Date().toISOString()
-          }).catch(() => {});
-          return res.status(423).json({
-            verified: false,
-            locked: true,
-            canResetPinWithOtp: true,
-            uid: targetUid,
-            email: userData.email || '',
-            remainingSeconds: 900,
-            remainingAttempts: 0,
-            error: 'ভুল পিন ৫ বার দেওয়া হয়েছে! নিরাপত্তার স্বার্থে অ্যাকাউন্ট ১৫ মিনিটের জন্য লক করা হলো। ইমেইল ওটিপি দিয়ে এখনই নতুন পিন সেট করতে পারবেন।'
-          });
-        } else {
-          const remainingAttempts = maxAttempts - nextAttempts;
-          await updateDoc(userRef, {
-            pinFailedAttempts: nextAttempts,
-            updatedAt: new Date().toISOString()
-          }).catch(() => {});
-          return res.status(401).json({
-            verified: false,
-            locked: false,
-            canResetPinWithOtp: true,
-            uid: targetUid,
-            email: userData.email || '',
-            remainingAttempts,
-            error: `পিন মেলেনি (আর ${remainingAttempts} বার চেষ্টা বাকি)। পিন ভুলে গেলে বা পুরনো পিন কাজ না করলে নিচে ইমেইল ওটিপি দিয়ে নতুন পিন সেট করুন।`
-          });
-        }
-      }
+      return res.json({
+        verified: true,
+        uid: targetUid,
+        actionToken: check.actionToken
+      });
     } catch (err: any) {
       console.error('Error in /api/auth/verify-pin:', err);
       return res.status(500).json({ verified: false, error: 'পিন যাচাই করতে সার্ভার সমস্যা হয়েছে।' });
@@ -3055,6 +3336,7 @@ async function startServer() {
       }
 
       const newPinHash = hashSecret(cleanNewPin);
+      // Clear all saved WebAuthn biometric credentials when PIN is reset
       await updateDoc(doc(db, 'users', targetUid), {
         pinHash: newPinHash,
         pinSet: true,
@@ -3065,6 +3347,9 @@ async function startServer() {
         appLockCode: cleanNewPin,
         walletPin: '',
         securityPin: '',
+        biometricsEnabled: false,
+        biometricCredentialId: '',
+        biometricCredentials: [],
         pinUpdatedAt: new Date(now).toISOString(),
         updatedAt: new Date(now).toISOString()
       });
@@ -3075,6 +3360,9 @@ async function startServer() {
         uid: targetUid,
         pinHash: newPinHash,
         pinSet: true,
+        biometricsEnabled: false,
+        biometricCredentialId: '',
+        biometricCredentials: [],
         forcePinResetOnNextLogin: false
       });
 
@@ -3087,20 +3375,7 @@ async function startServer() {
     }
   });
 
-  // Helper to verify a 4-digit PIN cleanly against userData
-  function verifyMemberFourDigitPin(userData: any, candidatePin: string): boolean {
-    const cleanPin = String(candidatePin || '').trim().replace(/[০-৯]/g, d => String('০১২৩৪৫৬৭৮৯'.indexOf(d)));
-    if (!/^\d{4}$/.test(cleanPin) || !userData) return false;
-    if (userData.pinHash && verifySecret(cleanPin, userData.pinHash)) {
-      return true;
-    }
-    const legacyCandidates = [userData.pin, userData.appLockCode, userData.walletPin, userData.securityPin]
-      .filter((v) => v !== undefined && v !== null)
-      .map((v) => String(v).trim().replace(/[০-৯]/g, d => String('০১২৩৪৫৬৭৮৯'.indexOf(d))));
-    return legacyCandidates.some((legacy) => /^\d{4}$/.test(legacy) && legacy === cleanPin);
-  }
-
-  // Instant 4-digit PIN change (requires current PIN, updates immediately without admin approval)
+  // Instant 4-digit PIN change (requires current PIN with server rate limit OR WebAuthn actionToken; clears saved biometrics)
   app.post('/api/auth/change-pin', async (req, res) => {
     try {
       await ensureServerFirestoreAuth();
@@ -3108,14 +3383,18 @@ async function startServer() {
 
       const targetUid = String(req.body?.uid || req.body?.userId || '').trim();
       const providedToken = String(req.headers['x-session-token'] || req.body?.activeSessionToken || '').trim();
+      const actionToken = String(req.body?.actionToken || '').trim();
       const currentPin = String(req.body?.currentPin || '').trim().replace(/[০-৯]/g, d => String('০১২৩৪৫৬৭৮৯'.indexOf(d)));
       const newPin = String(req.body?.newPin || '').trim().replace(/[০-৯]/g, d => String('০১২৩৪৫৬৭৮৯'.indexOf(d)));
 
       if (!targetUid) return res.status(400).json({ success: false, error: 'ব্যবহারকারী আইডি পাওয়া যায়নি।' });
-      if (!/^\d{4}$/.test(currentPin) || !/^\d{4}$/.test(newPin)) {
+      if (!/^\d{4}$/.test(newPin)) {
+        return res.status(400).json({ success: false, error: 'সঠিক 4 সংখ্যার নতুন পিন প্রদান করুন।' });
+      }
+      if (!actionToken && !/^\d{4}$/.test(currentPin)) {
         return res.status(400).json({ success: false, error: 'সঠিক 4 সংখ্যার বর্তমান এবং নতুন পিন প্রদান করুন।' });
       }
-      if (currentPin === newPin) {
+      if (currentPin && currentPin === newPin) {
         return res.status(400).json({ success: false, error: 'নতুন পিন বর্তমান পিনের থেকে আলাদা হতে হবে।' });
       }
 
@@ -3131,19 +3410,49 @@ async function startServer() {
       if (!uSnap.exists()) return res.status(404).json({ success: false, error: 'ব্যবহারকারী পাওয়া যায়নি।' });
       const userData = uSnap.data() as any;
 
-      if (!verifyMemberFourDigitPin(userData, currentPin)) {
-        return res.status(401).json({ success: false, error: 'বর্তমান 4 সংখ্যার পিন সঠিক নয়।' });
+      let verified = false;
+      if (actionToken) {
+        const tokRes = await consumeSingleUseActionToken({
+          tokenId: actionToken,
+          uid: targetUid,
+          actionType: 'change_pin'
+        });
+        if (!tokRes.ok) {
+          return res.status(401).json({ success: false, error: tokRes.error || 'বায়োমেট্রিক যাচাই ব্যর্থ হয়েছে।' });
+        }
+        verified = true;
+      } else {
+        const pinCheck = await verifyMemberPinWithRateLimit(targetUid, userData, currentPin);
+        if (!pinCheck.verified) {
+          return res.status(pinCheck.status).json({
+            success: false,
+            locked: Boolean(pinCheck.locked),
+            remainingAttempts: pinCheck.remainingAttempts,
+            error: pinCheck.error || 'বর্তমান 4 সংখ্যার পিন সঠিক নয়।'
+          });
+        }
+        verified = true;
+      }
+
+      if (!verified) {
+        return res.status(401).json({ success: false, error: 'বর্তমান নিরাপত্তা যাচাই ব্যর্থ হয়েছে।' });
       }
 
       const nowIso = new Date().toISOString();
       const newPinHash = hashSecret(newPin);
+      // Delete all saved WebAuthn keys on PIN change/reset
       await updateDoc(userRef, {
         pin: newPin,
         pinHash: newPinHash,
         appLockCode: newPin,
+        walletPin: '',
+        securityPin: '',
         pinSet: true,
         pinFailedAttempts: 0,
         pinLockedUntil: 0,
+        biometricsEnabled: false,
+        biometricCredentialId: '',
+        biometricCredentials: [],
         pinUpdatedAt: nowIso,
         updatedAt: nowIso
       });
@@ -3153,14 +3462,14 @@ async function startServer() {
       await addDoc(collection(db, 'user_notifications'), {
         userId: targetUid,
         title: 'সিকিউরিটি পিন পরিবর্তিত হয়েছে',
-        body: 'আপনার 4 সংখ্যার পিন সফলভাবে পরিবর্তন করা হয়েছে। আপনি না করে থাকলে অবিলম্বে আমাদের সাথে যোগাযোগ করুন।',
+        body: 'আপনার 4 সংখ্যার পিন সফলভাবে পরিবর্তন করা হয়েছে এবং নিরাপত্তার জন্য পূর্বের সংরক্ষিত বায়োমেট্রিক কী রিসেট করা হয়েছে।',
         message: 'আপনার 4 সংখ্যার পিন সফলভাবে পরিবর্তন করা হয়েছে।',
         category: 'security',
         read: false,
         createdAt: nowIso
       }).catch(() => {});
 
-      return res.json({ success: true, pinHash: newPinHash });
+      return res.json({ success: true, pinHash: newPinHash, biometricsCleared: true });
     } catch (err: any) {
       console.error('[Change PIN Error]:', err);
       return res.status(500).json({ success: false, error: 'পিন পরিবর্তন করতে সমস্যা হয়েছে।' });
@@ -3176,6 +3485,7 @@ async function startServer() {
       const targetUid = String(req.body?.uid || req.body?.userId || '').trim();
       const action = String(req.body?.action || '').trim();
       const providedToken = String(req.headers['x-session-token'] || req.body?.activeSessionToken || '').trim();
+      const actionToken = String(req.body?.actionToken || '').trim();
       const pin = String(req.body?.pin || '').trim().replace(/[০-৯]/g, d => String('০১২৩৪৫৬৭৮৯'.indexOf(d)));
       const passcode = String(req.body?.passcode || '').trim().replace(/[০-৯]/g, d => String('০১২৩৪৫৬৭৮৯'.indexOf(d)));
       const currentCode = String(req.body?.currentCode || '').trim().replace(/[০-৯]/g, d => String('০১২৩৪৫৬৭৮৯'.indexOf(d)));
@@ -3207,9 +3517,44 @@ async function startServer() {
         return res.json({ success: true, verified: true });
       }
 
+      const verifyTwoStepActionAuth = async (expectedActionType: string): Promise<{ ok: boolean; status: number; error?: string; locked?: boolean; remainingAttempts?: number }> => {
+        if (actionToken) {
+          const tokRes = await consumeSingleUseActionToken({
+            tokenId: actionToken,
+            uid: targetUid,
+            actionType: expectedActionType
+          });
+          if (tokRes.ok) return { ok: true, status: 200 };
+          return { ok: false, status: 401, error: tokRes.error || 'বায়োমেট্রিক যাচাই ব্যর্থ হয়েছে।' };
+        }
+        if (expectedActionType !== 'two_step_enable' && userData.twoStepPasscodeHash && /^\d{6}$/.test(currentCode)) {
+          if (verifySecret(currentCode, userData.twoStepPasscodeHash)) {
+            return { ok: true, status: 200 };
+          }
+          return { ok: false, status: 401, error: 'বর্তমান 6 সংখ্যার কোড সঠিক নয়।' };
+        }
+        const pinCheck = await verifyMemberPinWithRateLimit(targetUid, userData, pin);
+        if (!pinCheck.verified) {
+          return {
+            ok: false,
+            status: pinCheck.status,
+            locked: pinCheck.locked,
+            remainingAttempts: pinCheck.remainingAttempts,
+            error: pinCheck.error
+          };
+        }
+        return { ok: true, status: 200 };
+      };
+
       if (action === 'enable') {
-        if (!verifyMemberFourDigitPin(userData, pin)) {
-          return res.status(401).json({ success: false, error: 'আপনার বর্তমান 4 সংখ্যার পিন সঠিক নয়।' });
+        const authRes = await verifyTwoStepActionAuth('two_step_enable');
+        if (!authRes.ok) {
+          return res.status(authRes.status).json({
+            success: false,
+            locked: Boolean(authRes.locked),
+            remainingAttempts: authRes.remainingAttempts,
+            error: authRes.error || 'আপনার বর্তমান 4 সংখ্যার পিন সঠিক নয়।'
+          });
         }
         if (!/^\d{6}$/.test(passcode)) {
           return res.status(400).json({ success: false, error: 'সঠিক 6 সংখ্যার পাসকোড প্রদান করুন।' });
@@ -3225,11 +3570,14 @@ async function startServer() {
       }
 
       if (action === 'change') {
-        const currentVerified =
-          (userData.twoStepPasscodeHash && /^\d{6}$/.test(currentCode) && verifySecret(currentCode, userData.twoStepPasscodeHash)) ||
-          verifyMemberFourDigitPin(userData, pin);
-        if (!currentVerified) {
-          return res.status(401).json({ success: false, error: 'বর্তমান 6 সংখ্যার কোড সঠিক নয়।' });
+        const authRes = await verifyTwoStepActionAuth('two_step_change');
+        if (!authRes.ok) {
+          return res.status(authRes.status).json({
+            success: false,
+            locked: Boolean(authRes.locked),
+            remainingAttempts: authRes.remainingAttempts,
+            error: authRes.error || 'বর্তমান 6 সংখ্যার কোড সঠিক নয়।'
+          });
         }
         if (!/^\d{6}$/.test(passcode)) {
           return res.status(400).json({ success: false, error: 'সঠিক 6 সংখ্যার নতুন পাসকোড দিন।' });
@@ -3245,11 +3593,14 @@ async function startServer() {
       }
 
       if (action === 'disable') {
-        const verifiedForDisable =
-          (userData.twoStepPasscodeHash && /^\d{6}$/.test(currentCode) && verifySecret(currentCode, userData.twoStepPasscodeHash)) ||
-          verifyMemberFourDigitPin(userData, pin);
-        if (!verifiedForDisable) {
-          return res.status(401).json({ success: false, error: 'টু-স্টেপ বন্ধ করতে সঠিক 4 সংখ্যার পিন বা বর্তমান 6 সংখ্যার কোড দিন।' });
+        const authRes = await verifyTwoStepActionAuth('two_step_disable');
+        if (!authRes.ok) {
+          return res.status(authRes.status).json({
+            success: false,
+            locked: Boolean(authRes.locked),
+            remainingAttempts: authRes.remainingAttempts,
+            error: authRes.error || 'টু-স্টেপ বন্ধ করতে সঠিক 4 সংখ্যার পিন বা বর্তমান 6 সংখ্যার কোড দিন।'
+          });
         }
         await updateDoc(userRef, {
           twoStepEnabled: false,
@@ -3266,86 +3617,219 @@ async function startServer() {
     }
   });
 
-  // Real Biometric WebAuthn Challenge / Register / Verify / Disable Store
-  const inMemoryBiometricChallenges = new Map<string, { challenge: string; uid: string; purpose: string; expiresAt: number }>();
-
+  // Production WebAuthn Biometrics via @simplewebauthn/server (5-minute single-use Firestore challenges)
   app.post('/api/biometric/challenge', async (req, res) => {
     try {
-      const uid = String(req.body?.uid || '').trim();
-      const purpose = String(req.body?.purpose || 'verify').trim();
-      if (!uid) return res.status(400).json({ success: false, error: 'UID required' });
+      await ensureServerFirestoreAuth();
+      if (!db) return res.status(503).json({ success: false, error: 'Database unavailable' });
 
-      const raw = crypto.randomBytes(32);
-      const challenge = raw.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
-      inMemoryBiometricChallenges.set(`${uid}:${purpose}`, {
-        challenge,
+      const uid = String(req.body?.uid || req.body?.userId || '').trim();
+      const purposeRaw = String(req.body?.purpose || 'verify').trim();
+      const purpose = (['register', 'verify', 'admin_unlock'].includes(purposeRaw) ? purposeRaw : 'verify') as 'register' | 'verify' | 'admin_unlock';
+      const actionType = String(req.body?.actionType || (purpose === 'register' ? 'biometric_register' : purpose === 'admin_unlock' ? 'admin_unlock' : 'pin_unlock')).trim();
+      const actionPayload = req.body?.actionPayload ?? {};
+      const providedToken = String(req.headers['x-session-token'] || req.body?.activeSessionToken || '').trim();
+
+      if (!uid) return res.status(400).json({ success: false, error: 'ব্যবহারকারী আইডি প্রয়োজন।' });
+
+      if (providedToken) {
+        const sessCheck = await validateUserSessionOnServer(uid, providedToken);
+        if (!sessCheck.valid) {
+          return res.status(401).json({ success: false, error: sessCheck.message || 'সেশন বৈধ নয়।' });
+        }
+      }
+
+      const uSnap = await getDoc(doc(db, 'users', uid));
+      if (!uSnap.exists()) {
+        return res.status(404).json({ success: false, error: 'ব্যবহারকারী পাওয়া যায়নি।' });
+      }
+      const userData = uSnap.data() as any;
+      if (userData?.accountDeleted === true || userData?.status === 'deleted') {
+        return res.status(403).json({ success: false, error: 'এই অ্যাকাউন্টটি নিষ্ক্রিয়।' });
+      }
+      if (purpose === 'admin_unlock' && !isOfficialAdminEmail(userData?.email)) {
+        return res.status(403).json({ success: false, error: 'শুধুমাত্র অফিসিয়াল এডমিন এই অপারেশন চালাতে পারবেন।' });
+      }
+
+      const { rpID, expectedRPIDs, expectedOrigins, rpName } = resolveWebAuthnConfig(req);
+      const challengeId = `WCH_${crypto.randomBytes(20).toString('hex')}`;
+      const now = Date.now();
+      const expiresAt = now + 5 * 60 * 1000; // 5 minutes single-use expiry
+      const actionPayloadHash = computeActionPayloadHash(actionType, actionPayload);
+
+      const storedCreds = Array.isArray(userData?.biometricCredentials)
+        ? userData.biometricCredentials.filter((c: any) => c && typeof c.id === 'string' && typeof c.publicKey === 'string' && c.publicKey.length > 0)
+        : [];
+
+      let options: any;
+      if (purpose === 'register') {
+        options = await generateRegistrationOptions({
+          rpName,
+          rpID,
+          userID: new Uint8Array(Buffer.from(uid, 'utf8')),
+          userName: String(userData.phone || userData.email || userData.memberId || uid),
+          userDisplayName: String(userData.name || 'BNB Member'),
+          timeout: 60000,
+          attestationType: 'none',
+          excludeCredentials: [],
+          authenticatorSelection: {
+            authenticatorAttachment: 'platform',
+            userVerification: 'required',
+            residentKey: 'preferred'
+          }
+        });
+      } else {
+        if (storedCreds.length === 0) {
+          return res.status(404).json({
+            success: false,
+            noCredentials: true,
+            error: 'এই অ্যাকাউন্টে এখনও কোনো ডিভাইস বায়োমেট্রিক যুক্ত করা হয়নি।'
+          });
+        }
+        options = await generateAuthenticationOptions({
+          rpID,
+          timeout: 60000,
+          userVerification: 'required',
+          allowCredentials: storedCreds.map((c: any) => ({
+            id: String(c.id),
+            ...(Array.isArray(c.transports) && c.transports.length > 0 ? { transports: c.transports } : { transports: ['internal'] })
+          }))
+        });
+      }
+
+      await setDoc(doc(db, 'webauthn_challenges', challengeId), {
+        challengeId,
+        challenge: options.challenge,
         uid,
         purpose,
-        expiresAt: Date.now() + 2 * 60 * 1000
+        actionType,
+        actionPayloadHash,
+        rpID,
+        expectedRPIDs,
+        expectedOrigins,
+        used: false,
+        createdAtMs: now,
+        expiresAt,
+        createdAt: new Date(now).toISOString()
       });
 
-      return res.json({ success: true, challenge });
-    } catch {
-      return res.status(500).json({ success: false, error: 'Failed to generate biometric challenge' });
+      return res.json({
+        success: true,
+        challengeId,
+        challenge: options.challenge,
+        rpId: rpID,
+        options,
+        expiresAt
+      });
+    } catch (err: any) {
+      console.error('[WebAuthn Challenge Error]:', err);
+      return res.status(500).json({ success: false, error: 'বায়োমেট্রিক চ্যালেঞ্জ তৈরি করতে সমস্যা হয়েছে।' });
     }
   });
-
-  function decodeClientDataChallenge(clientDataJSONBase64Url: string): string | null {
-    try {
-      const padded = clientDataJSONBase64Url.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((clientDataJSONBase64Url.length + 3) % 4);
-      const parsed = JSON.parse(Buffer.from(padded, 'base64').toString('utf8'));
-      return String(parsed?.challenge || '');
-    } catch {
-      return null;
-    }
-  }
 
   app.post('/api/biometric/register', async (req, res) => {
     try {
       await ensureServerFirestoreAuth();
       if (!db) return res.status(503).json({ success: false, error: 'Database unavailable' });
 
-      const { uid, credentialId, rawId, clientDataJSON, deviceLabel, platform } = req.body || {};
-      const targetUid = String(uid || '').trim();
-      if (!targetUid || !credentialId || !clientDataJSON) {
-        return res.status(400).json({ success: false, error: 'বায়োমেট্রিক তথ্য অসম্পূর্ণ।' });
+      const targetUid = String(req.body?.uid || req.body?.userId || '').trim();
+      const challengeId = String(req.body?.challengeId || '').trim();
+      const regResponse = req.body?.attestationResponse || req.body?.response;
+      const deviceLabel = String(req.body?.deviceLabel || 'Device Biometric').slice(0, 80);
+      const platform = String(req.body?.platform || 'mobile').slice(0, 40);
+      const providedToken = String(req.headers['x-session-token'] || req.body?.activeSessionToken || '').trim();
+
+      if (!targetUid || !challengeId || !regResponse?.id || !regResponse?.response?.clientDataJSON || !regResponse?.response?.attestationObject) {
+        return res.status(400).json({ success: false, error: 'বায়োমেট্রিক নিবন্ধনের তথ্য অসম্পূর্ণ।' });
       }
 
-      const chKey = `${targetUid}:register`;
-      const pendingCh = inMemoryBiometricChallenges.get(chKey);
-      inMemoryBiometricChallenges.delete(chKey);
-      const decodedChallenge = decodeClientDataChallenge(String(clientDataJSON));
-      if (!pendingCh || pendingCh.expiresAt < Date.now() || decodedChallenge !== pendingCh.challenge) {
-        return res.status(401).json({ success: false, error: 'বায়োমেট্রিক সেশন চ্যালেঞ্জ বৈধ নয়। আবার চেষ্টা করুন।' });
+      if (providedToken) {
+        const sessCheck = await validateUserSessionOnServer(targetUid, providedToken);
+        if (!sessCheck.valid) {
+          return res.status(401).json({ success: false, error: sessCheck.message || 'সেশন বৈধ নয়।' });
+        }
       }
+
+      // Single-use atomic challenge consumption (5 minutes expiry)
+      const chRef = doc(db, 'webauthn_challenges', challengeId);
+      const chData = await runTransaction(db, async (t) => {
+        const snap = await t.get(chRef);
+        if (!snap.exists()) throw new Error('challenge_not_found');
+        const data = snap.data() as any;
+        if (data.used === true) throw new Error('challenge_used');
+        if (Date.now() > Number(data.expiresAt || 0)) throw new Error('challenge_expired');
+        if (String(data.uid || '') !== targetUid || data.purpose !== 'register') throw new Error('challenge_mismatch');
+        t.update(chRef, { used: true, usedAt: new Date().toISOString() });
+        return data;
+      });
+
+      const cfg = resolveWebAuthnConfig(req);
+      const expectedOrigins = Array.from(new Set([...(Array.isArray(chData.expectedOrigins) ? chData.expectedOrigins : []), ...cfg.expectedOrigins]));
+      const expectedRPIDs = Array.from(new Set([...(Array.isArray(chData.expectedRPIDs) ? chData.expectedRPIDs : []), ...(chData.rpID ? [chData.rpID] : []), ...cfg.expectedRPIDs]));
+
+      const verification = await verifyRegistrationResponse({
+        response: regResponse,
+        expectedChallenge: chData.challenge,
+        expectedOrigin: expectedOrigins,
+        expectedRPID: expectedRPIDs,
+        requireUserVerification: true,
+        requireUserPresence: true
+      });
+
+      if (!verification.verified || !verification.registrationInfo) {
+        return res.status(401).json({ success: false, error: 'বায়োমেট্রিক ক্রিপ্টোগ্রাফিক যাচাই ব্যর্থ হয়েছে।' });
+      }
+
+      const { credential, credentialDeviceType, credentialBackedUp } = verification.registrationInfo;
+      const credentialId = String(credential.id);
+      const publicKeyB64Url = Buffer.from(credential.publicKey).toString('base64url');
+      const transports = Array.isArray(regResponse.response?.transports) && regResponse.response.transports.length > 0
+        ? regResponse.response.transports.map((t: any) => String(t))
+        : (Array.isArray(credential.transports) && credential.transports.length > 0 ? credential.transports : ['internal']);
 
       const userRef = doc(db, 'users', targetUid);
       const uSnap = await getDoc(userRef);
       if (!uSnap.exists()) return res.status(404).json({ success: false, error: 'ব্যবহারকারী পাওয়া যায়নি।' });
 
-      const existingCreds = Array.isArray(uSnap.data()?.biometricCredentials) ? uSnap.data()!.biometricCredentials : [];
+      const existingCreds = Array.isArray(uSnap.data()?.biometricCredentials)
+        ? uSnap.data()!.biometricCredentials.filter((c: any) => c && typeof c.publicKey === 'string' && c.publicKey.length > 0)
+        : [];
       const nowIso = new Date().toISOString();
-      const filtered = existingCreds.filter((c: any) => c?.id !== credentialId).slice(-4);
+      const filtered = existingCreds.filter((c: any) => c?.id !== credentialId).slice(-9);
       filtered.push({
-        id: String(credentialId),
-        rawId: String(rawId || credentialId),
-        deviceLabel: String(deviceLabel || 'Device Biometric').slice(0, 80),
-        platform: String(platform || 'mobile').slice(0, 40),
+        id: credentialId,
+        rawId: credentialId,
+        publicKey: publicKeyB64Url,
+        counter: Number(credential.counter) || 0,
+        transports,
+        deviceType: credentialDeviceType,
+        backedUp: Boolean(credentialBackedUp),
+        deviceLabel,
+        platform,
         createdAt: nowIso,
         lastUsedAt: nowIso
       });
 
       await updateDoc(userRef, {
         biometricsEnabled: true,
-        biometricCredentialId: String(credentialId),
+        biometricCredentialId: credentialId,
         biometricCredentials: filtered,
         updatedAt: nowIso
       });
 
-      return res.json({ success: true, credentialId: String(credentialId) });
+      return res.json({
+        success: true,
+        verified: true,
+        credentialId,
+        deviceCount: filtered.length
+      });
     } catch (err: any) {
-      console.error('[Biometric Register Error]:', err);
-      return res.status(500).json({ success: false, error: 'বায়োমেট্রিক নিবন্ধন ব্যর্থ হয়েছে।' });
+      const code = String(err?.message || '');
+      if (code === 'challenge_used' || code === 'challenge_expired' || code === 'challenge_not_found' || code === 'challenge_mismatch') {
+        return res.status(401).json({ success: false, error: 'বায়োমেট্রিক সেশন চ্যালেঞ্জ মেয়াদোত্তীর্ণ বা ব্যবহৃত হয়েছে। আবার চেষ্টা করুন।' });
+      }
+      console.error('[WebAuthn Register Error]:', err);
+      return res.status(401).json({ success: false, error: 'বায়োমেট্রিক নিবন্ধন যাচাই ব্যর্থ হয়েছে।' });
     }
   });
 
@@ -3354,45 +3838,116 @@ async function startServer() {
       await ensureServerFirestoreAuth();
       if (!db) return res.status(503).json({ verified: false, error: 'Database unavailable' });
 
-      const { uid, credentialId, clientDataJSON } = req.body || {};
-      const targetUid = String(uid || '').trim();
-      if (!targetUid || !credentialId || !clientDataJSON) {
-        return res.status(400).json({ verified: false, error: 'বায়োমেট্রিক তথ্য পাওয়া যায়নি।' });
+      const targetUid = String(req.body?.uid || req.body?.userId || '').trim();
+      const challengeId = String(req.body?.challengeId || '').trim();
+      const authResponse = req.body?.assertionResponse || req.body?.response;
+      const actionType = String(req.body?.actionType || 'pin_unlock').trim() || 'pin_unlock';
+      const actionPayload = req.body?.actionPayload ?? {};
+      const providedToken = String(req.headers['x-session-token'] || req.body?.activeSessionToken || '').trim();
+
+      if (!targetUid || !challengeId || !authResponse?.id || !authResponse?.response?.clientDataJSON || !authResponse?.response?.authenticatorData || !authResponse?.response?.signature) {
+        return res.status(400).json({ verified: false, error: 'বায়োমেট্রিক যাচাইয়ের তথ্য অসম্পূর্ণ।' });
       }
 
-      const chKey = `${targetUid}:verify`;
-      const pendingCh = inMemoryBiometricChallenges.get(chKey);
-      inMemoryBiometricChallenges.delete(chKey);
-      const decodedChallenge = decodeClientDataChallenge(String(clientDataJSON));
-      if (!pendingCh || pendingCh.expiresAt < Date.now() || decodedChallenge !== pendingCh.challenge) {
-        return res.status(401).json({ verified: false, error: 'বায়োমেট্রিক চ্যালেঞ্জ মেয়াদোত্তীর্ণ বা ভুল।' });
+      if (providedToken) {
+        const sessCheck = await validateUserSessionOnServer(targetUid, providedToken);
+        if (!sessCheck.valid) {
+          return res.status(401).json({ verified: false, error: sessCheck.message || 'সেশন বৈধ নয়।' });
+        }
       }
+
+      const expectedPayloadHash = computeActionPayloadHash(actionType, actionPayload);
+
+      // Single-use atomic challenge consumption (5 minutes expiry + action binding check)
+      const chRef = doc(db, 'webauthn_challenges', challengeId);
+      const chData = await runTransaction(db, async (t) => {
+        const snap = await t.get(chRef);
+        if (!snap.exists()) throw new Error('challenge_not_found');
+        const data = snap.data() as any;
+        if (data.used === true) throw new Error('challenge_used');
+        if (Date.now() > Number(data.expiresAt || 0)) throw new Error('challenge_expired');
+        if (String(data.uid || '') !== targetUid || data.purpose !== 'verify') throw new Error('challenge_mismatch');
+        if (String(data.actionType || '') !== actionType || String(data.actionPayloadHash || '') !== expectedPayloadHash) {
+          throw new Error('action_binding_mismatch');
+        }
+        t.update(chRef, { used: true, usedAt: new Date().toISOString() });
+        return data;
+      });
 
       const userRef = doc(db, 'users', targetUid);
       const uSnap = await getDoc(userRef);
       if (!uSnap.exists()) return res.status(404).json({ verified: false, error: 'ব্যবহারকারী পাওয়া যায়নি।' });
 
       const uData = uSnap.data() as any;
-      const storedList: any[] = Array.isArray(uData?.biometricCredentials) ? uData.biometricCredentials : [];
-      const matchesStored =
-        uData?.biometricCredentialId === credentialId ||
-        storedList.some((c) => c?.id === credentialId || c?.rawId === credentialId);
+      if (uData?.accountDeleted === true || uData?.status === 'deleted') {
+        return res.status(403).json({ verified: false, error: 'এই অ্যাকাউন্টটি নিষ্ক্রিয়।' });
+      }
 
-      if (!matchesStored) {
-        return res.status(401).json({ verified: false, error: 'নিবন্ধিত বায়োমেট্রিকের সাথে মিল পাওয়া যায়নি।' });
+      const storedList: any[] = Array.isArray(uData?.biometricCredentials) ? uData.biometricCredentials : [];
+      const matchedCred = storedList.find(
+        (c) => c && typeof c.publicKey === 'string' && c.publicKey.length > 0 && (c.id === authResponse.id || c.rawId === authResponse.rawId || c.id === authResponse.rawId)
+      );
+
+      if (!matchedCred) {
+        return res.status(401).json({ verified: false, error: 'নিবন্ধিত ডিভাইস বায়োমেট্রিকের সাথে মিল পাওয়া যায়নি। পিন দিয়ে চেষ্টা করুন।' });
+      }
+
+      const cfg = resolveWebAuthnConfig(req);
+      const expectedOrigins = Array.from(new Set([...(Array.isArray(chData.expectedOrigins) ? chData.expectedOrigins : []), ...cfg.expectedOrigins]));
+      const expectedRPIDs = Array.from(new Set([...(Array.isArray(chData.expectedRPIDs) ? chData.expectedRPIDs : []), ...(chData.rpID ? [chData.rpID] : []), ...cfg.expectedRPIDs]));
+
+      const verification = await verifyAuthenticationResponse({
+        response: authResponse,
+        expectedChallenge: chData.challenge,
+        expectedOrigin: expectedOrigins,
+        expectedRPID: expectedRPIDs,
+        credential: {
+          id: String(matchedCred.id),
+          publicKey: new Uint8Array(Buffer.from(matchedCred.publicKey, 'base64url')),
+          counter: Number(matchedCred.counter) || 0,
+          transports: Array.isArray(matchedCred.transports) ? matchedCred.transports : ['internal']
+        },
+        requireUserVerification: true
+      });
+
+      if (!verification.verified) {
+        return res.status(401).json({ verified: false, error: 'বায়োমেট্রিক স্বাক্ষর যাচাই ব্যর্থ হয়েছে।' });
       }
 
       const nowIso = new Date().toISOString();
-      const updatedList = storedList.map((c) => (c?.id === credentialId ? { ...c, lastUsedAt: nowIso } : c));
+      const newCounter = Number(verification.authenticationInfo.newCounter) || 0;
+      const updatedList = storedList.map((c) =>
+        c?.id === matchedCred.id ? { ...c, counter: newCounter, lastUsedAt: nowIso } : c
+      );
       await updateDoc(userRef, {
         biometricCredentials: updatedList,
         updatedAt: nowIso
       }).catch(() => {});
 
-      return res.json({ verified: true });
+      const tokenRes = await createSingleUseActionToken({
+        uid: targetUid,
+        actionType,
+        actionPayload,
+        method: 'webauthn'
+      });
+
+      return res.json({
+        verified: true,
+        uid: targetUid,
+        credentialId: matchedCred.id,
+        actionToken: tokenRes.actionToken,
+        expiresAt: tokenRes.expiresAt
+      });
     } catch (err: any) {
-      console.error('[Biometric Verify Error]:', err);
-      return res.status(500).json({ verified: false, error: 'বায়োমেট্রিক যাচাই ব্যর্থ হয়েছে।' });
+      const code = String(err?.message || '');
+      if (code === 'challenge_used' || code === 'challenge_expired' || code === 'challenge_not_found' || code === 'challenge_mismatch') {
+        return res.status(401).json({ verified: false, error: 'বায়োমেট্রিক চ্যালেঞ্জ মেয়াদোত্তীর্ণ বা ইতিমধ্যে ব্যবহৃত হয়েছে।' });
+      }
+      if (code === 'action_binding_mismatch') {
+        return res.status(401).json({ verified: false, error: 'এই বায়োমেট্রিক যাচাইটি বর্তমান অ্যাকশনের সাথে মিলছে না।' });
+      }
+      console.error('[WebAuthn Verify Error]:', err);
+      return res.status(401).json({ verified: false, error: 'বায়োমেট্রিক যাচাই ব্যর্থ হয়েছে। পিন ব্যবহার করুন।' });
     }
   });
 
@@ -3402,6 +3957,7 @@ async function startServer() {
       if (!db) return res.status(503).json({ success: false, error: 'Database unavailable' });
 
       const targetUid = String(req.body?.uid || '').trim();
+      const credentialIdToRemove = String(req.body?.credentialId || '').trim();
       const providedToken = String(req.headers['x-session-token'] || req.body?.activeSessionToken || '').trim();
       if (!targetUid) return res.status(400).json({ success: false, error: 'UID required' });
 
@@ -3412,15 +3968,67 @@ async function startServer() {
         }
       }
 
-      await updateDoc(doc(db, 'users', targetUid), {
+      const userRef = doc(db, 'users', targetUid);
+      if (credentialIdToRemove) {
+        const uSnap = await getDoc(userRef);
+        const existingCreds = Array.isArray(uSnap.data()?.biometricCredentials) ? uSnap.data()!.biometricCredentials : [];
+        const remaining = existingCreds.filter((c: any) => c?.id !== credentialIdToRemove);
+        await updateDoc(userRef, {
+          biometricsEnabled: remaining.length > 0,
+          biometricCredentialId: remaining[remaining.length - 1]?.id || '',
+          biometricCredentials: remaining,
+          updatedAt: new Date().toISOString()
+        });
+        return res.json({ success: true, remainingCount: remaining.length });
+      }
+
+      await updateDoc(userRef, {
         biometricsEnabled: false,
         biometricCredentialId: '',
         biometricCredentials: [],
         updatedAt: new Date().toISOString()
       });
-      return res.json({ success: true });
+      return res.json({ success: true, remainingCount: 0 });
     } catch {
       return res.status(500).json({ success: false, error: 'বায়োমেট্রিক বন্ধ করা যায়নি।' });
+    }
+  });
+
+  // Server-authoritative single-use consumption endpoint for action-bound PIN/WebAuthn tokens
+  app.post('/api/security/consume-action-token', async (req, res) => {
+    try {
+      await ensureServerFirestoreAuth();
+      if (!db) return res.status(503).json({ verified: false, error: 'Database unavailable' });
+
+      const uid = String(req.body?.uid || req.body?.userId || '').trim();
+      const actionToken = String(req.body?.actionToken || '').trim();
+      const actionType = String(req.body?.actionType || '').trim();
+      const actionPayload = req.body?.actionPayload ?? {};
+      const providedToken = String(req.headers['x-session-token'] || req.body?.activeSessionToken || '').trim();
+
+      if (!uid || !actionToken || !actionType) {
+        return res.status(400).json({ verified: false, error: 'নিরাপত্তা টোকেন ও অ্যাকশনের তথ্য আবশ্যক।' });
+      }
+      if (providedToken) {
+        const sessCheck = await validateUserSessionOnServer(uid, providedToken);
+        if (!sessCheck.valid) {
+          return res.status(401).json({ verified: false, error: sessCheck.message || 'সেশন বৈধ নয়।' });
+        }
+      }
+
+      const tokRes = await consumeSingleUseActionToken({
+        tokenId: actionToken,
+        uid,
+        actionType,
+        actionPayload
+      });
+
+      if (!tokRes.ok) {
+        return res.status(401).json({ verified: false, error: tokRes.error || 'অ্যাকশন ভেরিফিকেশন ব্যর্থ হয়েছে।' });
+      }
+      return res.json({ verified: true, consumed: true, method: tokRes.method });
+    } catch {
+      return res.status(500).json({ verified: false, error: 'অ্যাকশন টোকেন যাচাই করতে সমস্যা হয়েছে।' });
     }
   });
 
@@ -3865,14 +4473,15 @@ async function startServer() {
 
       const targetUid = String(req.body?.uid || req.body?.userId || '').trim();
       const pin = String(req.body?.pin || '').trim().replace(/[০-৯]/g, d => String('০১২৩৪৫৬৭৮৯'.indexOf(d)));
+      const actionToken = String(req.body?.actionToken || '').trim();
       const confirmed = req.body?.confirmed === true;
       const providedToken = String(req.headers['x-session-token'] || req.body?.activeSessionToken || '').trim();
 
       if (!targetUid || !confirmed) {
         return res.status(400).json({ success: false, error: 'অ্যাকাউন্ট মুছে ফেলার সম্মতি প্রয়োজন।' });
       }
-      if (!/^\d{4}$/.test(pin)) {
-        return res.status(400).json({ success: false, error: 'সঠিক 4 সংখ্যার পিন প্রদান করুন।' });
+      if (!actionToken && !/^\d{4}$/.test(pin)) {
+        return res.status(400).json({ success: false, error: 'সঠিক 4 সংখ্যার পিন বা বায়োমেট্রিক যাচাই প্রদান করুন।' });
       }
 
       if (providedToken) {
@@ -3890,8 +4499,25 @@ async function startServer() {
       if (isOfficialAdminEmail(userData?.email)) {
         return res.status(403).json({ success: false, error: 'অফিসিয়াল এডমিন অ্যাকাউন্ট মুছে ফেলা যাবে না।' });
       }
-      if (!verifyMemberFourDigitPin(userData, pin)) {
-        return res.status(401).json({ success: false, error: 'আপনার 4 সংখ্যার পিন সঠিক নয়।' });
+      if (actionToken) {
+        const tokRes = await consumeSingleUseActionToken({
+          tokenId: actionToken,
+          uid: targetUid,
+          actionType: 'delete_account'
+        });
+        if (!tokRes.ok) {
+          return res.status(401).json({ success: false, error: tokRes.error || 'বায়োমেট্রিক যাচাই ব্যর্থ হয়েছে।' });
+        }
+      } else {
+        const pinCheck = await verifyMemberPinWithRateLimit(targetUid, userData, pin);
+        if (!pinCheck.verified) {
+          return res.status(pinCheck.status).json({
+            success: false,
+            locked: Boolean(pinCheck.locked),
+            remainingAttempts: pinCheck.remainingAttempts,
+            error: pinCheck.error || 'আপনার 4 সংখ্যার পিন সঠিক নয়।'
+          });
+        }
       }
 
       const oldEmail = String(userData?.email || '').trim().toLowerCase();
@@ -3981,6 +4607,14 @@ async function startServer() {
           success: false,
           code: 'session_invalidated',
           error: sessionCheck.message || 'অন্য ডিভাইসে লগইন হওয়ায় আপনার সেশন বাতিল করা হয়েছে।'
+        });
+      }
+
+      const actionTokCheck = await maybeConsumeUserActionToken(req, cleanUserId);
+      if (!actionTokCheck.ok) {
+        return res.status(401).json({
+          success: false,
+          error: actionTokCheck.error || 'অ্যাকশন ভেরিফিকেশন টোকেন বৈধ নয়।'
         });
       }
 
@@ -4350,6 +4984,14 @@ async function startServer() {
         });
       }
 
+      const actionTokCheck = await maybeConsumeUserActionToken(req, cleanUserId);
+      if (!actionTokCheck.ok) {
+        return res.status(401).json({
+          success: false,
+          error: actionTokCheck.error || 'উইথড্র ভেরিফিকেশন টোকেন বৈধ নয়।'
+        });
+      }
+
       // Server-authoritative AdMob withdrawal settings
       let usdToBdtRate = 120;
       let minWithdrawUsd = 1;
@@ -4548,6 +5190,14 @@ async function startServer() {
           success: false,
           code: 'session_invalidated',
           error: sessionCheck.message || 'অন্য ডিভাইসে লগইন হওয়ায় আপনার সেশন বাতিল করা হয়েছে।'
+        });
+      }
+
+      const actionTokCheck = await maybeConsumeUserActionToken(req, cleanSenderUid);
+      if (!actionTokCheck.ok) {
+        return res.status(401).json({
+          success: false,
+          error: actionTokCheck.error || 'ট্রান্সফার ভেরিফিকেশন টোকেন বৈধ নয়।'
         });
       }
       if (!Number.isFinite(amount) || amount <= 0 || charge < 0) {
@@ -4765,6 +5415,14 @@ async function startServer() {
           success: false,
           code: 'session_invalidated',
           error: sessionCheck.message || 'অন্য ডিভাইসে লগইন হওয়ায় আপনার সেশন বাতিল করা হয়েছে।'
+        });
+      }
+
+      const actionTokCheck = await maybeConsumeUserActionToken(req, cleanUserId);
+      if (!actionTokCheck.ok) {
+        return res.status(401).json({
+          success: false,
+          error: actionTokCheck.error || 'সেন্ড মানি ভেরিফিকেশন টোকেন বৈধ নয়।'
         });
       }
 
@@ -6116,6 +6774,17 @@ async function startServer() {
         }
       }
 
+      let adminActionToken: string | undefined;
+      if (req.body?.actionType) {
+        const tok = await createSingleUseActionToken({
+          uid: targetAdminUid,
+          actionType: String(req.body.actionType),
+          actionPayload: req.body.actionPayload ?? {},
+          method: 'pin'
+        });
+        adminActionToken = tok.actionToken;
+      }
+
       return res.json({
         success: true,
         adminToken,
@@ -6123,6 +6792,7 @@ async function startServer() {
         email: OFFICIAL_ADMIN_EMAIL,
         role: resolvedRole,
         activeSessionToken: adminActiveSessionToken,
+        ...(adminActionToken ? { actionToken: adminActionToken } : {}),
         user: {
           ...buildSafeUserPayload({ ...officialAdminDoc, role: 'admin', memberId: 'MAIN_ADMIN', approved: true, status: 'active' }),
           ...(adminActiveSessionToken ? { activeSessionToken: adminActiveSessionToken, activeSessionCount: 1 } : {})
@@ -6134,11 +6804,171 @@ async function startServer() {
     }
   });
 
+  // Post-login Official Admin WebAuthn unlock endpoint (requires active single-device session + @simplewebauthn verification)
+  app.post('/api/admin/auth/biometric-session', async (req, res) => {
+    try {
+      await ensureServerFirestoreAuth();
+      if (!db) {
+        return res.status(503).json({ verified: false, success: false, error: 'database_unavailable' });
+      }
+
+      const targetUid = String(req.body?.uid || req.body?.userId || '').trim();
+      const challengeId = String(req.body?.challengeId || '').trim();
+      const authResponse = req.body?.assertionResponse || req.body?.response;
+      const actionType = String(req.body?.actionType || 'admin_unlock').trim() || 'admin_unlock';
+      const actionPayload = req.body?.actionPayload ?? {};
+      const providedToken = String(req.headers['x-session-token'] || req.body?.activeSessionToken || '').trim();
+      const cleanFirebaseAuthUid = String(req.body?.firebaseAuthUid || '').trim();
+
+      if (!targetUid || !challengeId || !authResponse?.id || !authResponse?.response?.clientDataJSON || !authResponse?.response?.authenticatorData || !authResponse?.response?.signature) {
+        return res.status(400).json({ verified: false, success: false, error: 'বায়োমেট্রিক যাচাইয়ের তথ্য অসম্পূর্ণ।' });
+      }
+
+      const officialAdminDoc = await ensureOfficialAdminDoc();
+      if (!officialAdminDoc || !officialAdminDoc.uid || String(officialAdminDoc.uid) !== targetUid) {
+        return res.status(403).json({ verified: false, success: false, error: 'শুধুমাত্র অফিসিয়াল এডমিন এই অপারেশন চালাতে পারবেন।' });
+      }
+      if (officialAdminDoc.isAdminBanned === true || !isOfficialAdminEmail(officialAdminDoc.email)) {
+        return res.status(403).json({ verified: false, success: false, error: 'admin_banned' });
+      }
+
+      if (providedToken) {
+        const sessCheck = await validateUserSessionOnServer(targetUid, providedToken);
+        if (!sessCheck.valid) {
+          return res.status(401).json({ verified: false, success: false, error: sessCheck.message || 'সেশন বৈধ নয়।' });
+        }
+      }
+
+      const expectedPayloadHash = computeActionPayloadHash(actionType, actionPayload);
+      const chRef = doc(db, 'webauthn_challenges', challengeId);
+      const chData = await runTransaction(db, async (t) => {
+        const snap = await t.get(chRef);
+        if (!snap.exists()) throw new Error('challenge_not_found');
+        const data = snap.data() as any;
+        if (data.used === true) throw new Error('challenge_used');
+        if (Date.now() > Number(data.expiresAt || 0)) throw new Error('challenge_expired');
+        if (String(data.uid || '') !== targetUid || data.purpose !== 'admin_unlock') throw new Error('challenge_mismatch');
+        if (String(data.actionType || '') !== actionType || String(data.actionPayloadHash || '') !== expectedPayloadHash) {
+          throw new Error('action_binding_mismatch');
+        }
+        t.update(chRef, { used: true, usedAt: new Date().toISOString() });
+        return data;
+      });
+
+      const storedList: any[] = Array.isArray(officialAdminDoc.biometricCredentials) ? officialAdminDoc.biometricCredentials : [];
+      const matchedCred = storedList.find(
+        (c) => c && typeof c.publicKey === 'string' && c.publicKey.length > 0 && (c.id === authResponse.id || c.rawId === authResponse.rawId || c.id === authResponse.rawId)
+      );
+      if (!matchedCred) {
+        return res.status(401).json({ verified: false, success: false, error: 'নিবন্ধিত এডমিন বায়োমেট্রিকের সাথে মিল পাওয়া যায়নি। পিন ব্যবহার করুন।' });
+      }
+
+      const cfg = resolveWebAuthnConfig(req);
+      const expectedOrigins = Array.from(new Set([...(Array.isArray(chData.expectedOrigins) ? chData.expectedOrigins : []), ...cfg.expectedOrigins]));
+      const expectedRPIDs = Array.from(new Set([...(Array.isArray(chData.expectedRPIDs) ? chData.expectedRPIDs : []), ...(chData.rpID ? [chData.rpID] : []), ...cfg.expectedRPIDs]));
+
+      const verification = await verifyAuthenticationResponse({
+        response: authResponse,
+        expectedChallenge: chData.challenge,
+        expectedOrigin: expectedOrigins,
+        expectedRPID: expectedRPIDs,
+        credential: {
+          id: String(matchedCred.id),
+          publicKey: new Uint8Array(Buffer.from(matchedCred.publicKey, 'base64url')),
+          counter: Number(matchedCred.counter) || 0,
+          transports: Array.isArray(matchedCred.transports) ? matchedCred.transports : ['internal']
+        },
+        requireUserVerification: true
+      });
+
+      if (!verification.verified) {
+        return res.status(401).json({ verified: false, success: false, error: 'এডমিন বায়োমেট্রিক স্বাক্ষর যাচাই ব্যর্থ হয়েছে।' });
+      }
+
+      const now = Date.now();
+      const nowIso = new Date(now).toISOString();
+      const newCounter = Number(verification.authenticationInfo.newCounter) || 0;
+      const updatedList = storedList.map((c) =>
+        c?.id === matchedCred.id ? { ...c, counter: newCounter, lastUsedAt: nowIso } : c
+      );
+      const adminRef = doc(db, 'users', targetUid);
+      await updateDoc(adminRef, {
+        biometricCredentials: updatedList,
+        pinFailedAttempts: 0,
+        pinLockedUntil: 0,
+        updatedAt: nowIso
+      }).catch(() => {});
+
+      const resolvedRole = 'super_admin';
+      const exp = now + 12 * 60 * 60 * 1000;
+      if (cleanFirebaseAuthUid && cleanFirebaseAuthUid.length >= 10) {
+        await setDoc(
+          doc(db, 'admins', cleanFirebaseAuthUid),
+          {
+            adminUid: targetUid,
+            email: OFFICIAL_ADMIN_EMAIL,
+            role: resolvedRole,
+            pinVerified: true,
+            grantedAt: nowIso,
+            expiresAt: exp
+          },
+          { merge: true }
+        ).catch(() => {});
+      }
+
+      const adminToken = signAdminToken({
+        adminUid: targetUid,
+        email: OFFICIAL_ADMIN_EMAIL,
+        role: resolvedRole,
+        pinVerified: true,
+        firebaseAuthUid: cleanFirebaseAuthUid || undefined,
+        exp
+      });
+
+      const tok = await createSingleUseActionToken({
+        uid: targetUid,
+        actionType,
+        actionPayload,
+        method: 'webauthn'
+      });
+
+      return res.json({
+        verified: true,
+        success: true,
+        adminToken,
+        adminUid: targetUid,
+        email: OFFICIAL_ADMIN_EMAIL,
+        role: resolvedRole,
+        credentialId: matchedCred.id,
+        actionToken: tok.actionToken,
+        user: buildSafeUserPayload({
+          ...officialAdminDoc,
+          biometricCredentials: updatedList,
+          role: 'admin',
+          memberId: 'MAIN_ADMIN',
+          approved: true,
+          status: 'active'
+        }),
+        expiresAt: exp
+      });
+    } catch (err: any) {
+      const code = String(err?.message || '');
+      if (code === 'challenge_used' || code === 'challenge_expired' || code === 'challenge_not_found' || code === 'challenge_mismatch') {
+        return res.status(401).json({ verified: false, success: false, error: 'বায়োমেট্রিক চ্যালেঞ্জ মেয়াদোত্তীর্ণ বা ইতিমধ্যে ব্যবহৃত হয়েছে।' });
+      }
+      if (code === 'action_binding_mismatch') {
+        return res.status(401).json({ verified: false, success: false, error: 'এই বায়োমেট্রিক যাচাইটি বর্তমান অ্যাকশনের সাথে মিলছে না।' });
+      }
+      console.error('[Admin Biometric Unlock Error]:', err);
+      return res.status(401).json({ verified: false, success: false, error: 'এডমিন বায়োমেট্রিক যাচাই ব্যর্থ হয়েছে। পিন ব্যবহার করুন।' });
+    }
+  });
+
   // Per-action 4-digit Admin Security PIN Verification (enforced every time before saving member edits or sending notices/messages)
   app.post('/api/admin/auth/verify-pin', requireAdminAuth, async (req, res) => {
     try {
       await ensureServerFirestoreAuth();
-      const { pin } = req.body || {};
+      const { pin, actionType, actionPayload } = req.body || {};
       const cleanPin = String(pin || '').trim().replace(/[০-৯]/g, (d) => String('০১২৩৪৫৬৭৮৯'.indexOf(d)));
 
       if (!/^\d{4}$/.test(cleanPin)) {
@@ -6236,7 +7066,18 @@ async function startServer() {
       }
       await updateDoc(adminRef, resetPayload).catch(() => {});
 
-      return res.json({ success: true });
+      let adminActionToken: string | undefined;
+      if (actionType) {
+        const tok = await createSingleUseActionToken({
+          uid: String(officialAdminDoc.uid),
+          actionType: String(actionType),
+          actionPayload: actionPayload ?? {},
+          method: 'pin'
+        });
+        adminActionToken = tok.actionToken;
+      }
+
+      return res.json({ success: true, ...(adminActionToken ? { actionToken: adminActionToken } : {}) });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err?.message || 'admin_pin_verify_error', message: 'পিন যাচাই করতে সমস্যা হয়েছে।' });
     }
@@ -6442,6 +7283,10 @@ async function startServer() {
       if (!db) {
         return res.status(500).json({ error: "Database instance not connected on backend" });
       }
+      const admTok = await maybeConsumeAdminActionToken(req);
+      if (!admTok.ok) {
+        return res.status(401).json({ success: false, error: admTok.error || 'অ্যাকশন ভেরিফিকেশন ব্যর্থ হয়েছে।' });
+      }
 
       let affectedUsers = 0;
       let deletedAccounts = 0;
@@ -6574,6 +7419,10 @@ async function startServer() {
 
   // REST API: Manual targeted push notification dispatch
   app.post('/api/send-targeted-push', requireAdminAuth, async (req, res) => {
+    const admTok = await maybeConsumeAdminActionToken(req);
+    if (!admTok.ok) {
+      return res.status(401).json({ success: false, error: admTok.error || 'অ্যাকশন ভেরিফিকেশন ব্যর্থ হয়েছে।' });
+    }
     const { title, message, imageUrl, deepLink, targetType, targetValue } = req.body;
 
     if (!title || !message) {
@@ -6690,6 +7539,10 @@ async function startServer() {
       if (!db) {
         return res.status(500).json({ error: "Database not connected" });
       }
+      const admTok = await maybeConsumeAdminActionToken(req);
+      if (!admTok.ok) {
+        return res.status(401).json({ success: false, error: admTok.error || 'অ্যাকশন ভেরিফিকেশন ব্যর্থ হয়েছে।' });
+      }
 
       const nowIso = new Date().toISOString();
       const userRef = doc(db, 'users', userId);
@@ -6790,6 +7643,10 @@ async function startServer() {
       if (!db) {
         return res.status(500).json({ error: "Database not connected" });
       }
+      const admTok = await maybeConsumeAdminActionToken(req);
+      if (!admTok.ok) {
+        return res.status(401).json({ success: false, error: admTok.error || 'অ্যাকশন ভেরিফিকেশন ব্যর্থ হয়েছে।' });
+      }
 
       const nowIso = new Date().toISOString();
       const userRef = doc(db, 'users', userId);
@@ -6837,6 +7694,10 @@ async function startServer() {
       if (!db) {
         return res.status(500).json({ error: "Database not connected" });
       }
+      const admTok = await maybeConsumeAdminActionToken(req);
+      if (!admTok.ok) {
+        return res.status(401).json({ success: false, error: admTok.error || 'অ্যাকশন ভেরিফিকেশন ব্যর্থ হয়েছে।' });
+      }
       const safeUpdates: Record<string, any> = { ...updates, updatedAt: new Date().toISOString() };
       if (safeUpdates.balance !== undefined && safeUpdates.mainBalance === undefined) {
         safeUpdates.mainBalance = Number(safeUpdates.balance);
@@ -6848,6 +7709,9 @@ async function startServer() {
         safeUpdates.pinHash = hashSecret(cleanAdminPin);
         safeUpdates.pin = cleanAdminPin;
         safeUpdates.appLockCode = cleanAdminPin;
+        safeUpdates.biometricsEnabled = false;
+        safeUpdates.biometricCredentialId = '';
+        safeUpdates.biometricCredentials = [];
       } else {
         delete safeUpdates.pin;
       }
@@ -8644,6 +9508,10 @@ async function startServer() {
       if (!db) {
         return res.status(503).json({ success: false, error: 'db_unavailable' });
       }
+      const admTok = await maybeConsumeAdminActionToken(req);
+      if (!admTok.ok) {
+        return res.status(401).json({ success: false, error: 'action_token_invalid', message: admTok.error || 'অ্যাকশন ভেরিফিকেশন ব্যর্থ হয়েছে।' });
+      }
 
       const cleanTrx = String(trxId).trim().toUpperCase();
       const payDocRef = doc(db, 'detected_payments', `PAY_${cleanTrx}`);
@@ -8785,6 +9653,10 @@ async function startServer() {
       }
       if (!db) {
         return res.status(503).json({ success: false, error: 'db_unavailable' });
+      }
+      const admTok = await maybeConsumeAdminActionToken(req);
+      if (!admTok.ok) {
+        return res.status(401).json({ success: false, error: 'action_token_invalid', message: admTok.error || 'অ্যাকশন ভেরিফিকেশন ব্যর্থ হয়েছে।' });
       }
 
       const cleanTrx = String(trxId).trim().toUpperCase();
@@ -9527,12 +10399,22 @@ async function startServer() {
 
       const userData = userSnap.data() || {};
 
-      // PIN Check if provided
-      if (pin) {
-        const cleanPin = String(pin).trim();
-        const storedPin = String(userData.pin || '').trim();
-        if (storedPin && cleanPin !== storedPin) {
-          return res.status(400).json({ success: false, error: 'ভুল সিকিউরিটি পিন নম্বর!' });
+      // Verify actionToken OR server rate-limited PIN
+      const hasActionToken = Boolean(String(req.body?.actionToken || req.headers['x-action-token'] || '').trim());
+      if (hasActionToken) {
+        const actionTokCheck = await maybeConsumeUserActionToken(req, targetUserId);
+        if (!actionTokCheck.ok) {
+          return res.status(401).json({ success: false, error: actionTokCheck.error || 'রিচার্জ ভেরিফিকেশন টোকেন বৈধ নয়।' });
+        }
+      } else if (pin) {
+        const pinCheck = await verifyMemberPinWithRateLimit(targetUserId, userData, String(pin));
+        if (!pinCheck.verified) {
+          return res.status(pinCheck.status).json({
+            success: false,
+            locked: pinCheck.locked,
+            remainingAttempts: pinCheck.remainingAttempts,
+            error: pinCheck.error || 'ভুল সিকিউরিটি পিন নম্বর!'
+          });
         }
       }
 
@@ -10051,6 +10933,12 @@ async function startServer() {
   app.post('/api/admin-fix-serial', requireAdminAuth, async (req, res) => {
     try {
       const execute = req.body?.execute === true;
+      if (execute) {
+        const admTok = await maybeConsumeAdminActionToken(req);
+        if (!admTok.ok) {
+          return res.status(401).json({ success: false, error: admTok.error || 'অ্যাকশন ভেরিফিকেশন ব্যর্থ হয়েছে।' });
+        }
+      }
       const snap = await getDocs(collection(db, 'users'));
       const allDocs: Array<{ id: string; data: any }> = [];
       snap.forEach(d => allDocs.push({ id: d.id, data: d.data() }));

@@ -9,7 +9,7 @@ import { NotificationInboxModal, isGeneralTransactionNotif, isOtpNotification } 
 import { BNBVirtualAssistant } from './BNBVirtualAssistant';
 import TransactionExchangeIcon from './TransactionExchangeIcon';
 import { filterTransactionsLast60Days, cleanupExpiredTransactions } from '../lib/transactionCleanup';
-import { toEnglishDigits, t as i18nT, Language } from '../lib/i18n';
+import { toEnglishDigits, t as i18nT, Language, getStoredLanguage } from '../lib/i18n';
 import { translateBnbText } from '../lib/bnbTranslator';
 import { db } from '../lib/firebase';
 import { 
@@ -116,7 +116,10 @@ import QardScreen from './QardScreen';
 import AgentScreen from './AgentScreen';
 import { QardLiveTicker } from './QardLiveTicker';
 import ProfileView from './ProfileView';
-import { formatBanglaAmount, hasCompletedSamityProfile } from '../lib/memberUtils';
+import { formatBanglaAmount, hasCompletedSamityProfile, verifyUserPinWithServer, convertBengaliToEnglishDigits } from '../lib/memberUtils';
+import { hasRealBiometricEnrolled, verifyRealBiometric, consumeServerActionToken } from '../lib/biometricAuth';
+import { BiometricStatusNotice } from './BiometricAutoTrigger';
+import { ActionPinBiometricModal } from './ActionPinBiometricModal';
 import MoneyExchangeModule from './MoneyExchangeModule';
 import { BNBMobileBankingPortal } from './BNBMobileBankingPortal';
 // JenifyPaymentGateway inlined below
@@ -2030,6 +2033,81 @@ export const Dashboard = React.memo(function Dashboard({
   const [checkedGates, setCheckedGates] = useState<string[]>([]);
   const [networkCheckComplete, setNetworkCheckComplete] = useState(false);
 
+  const [transferBioChecking, setTransferBioChecking] = useState(false);
+  const [transferBioError, setTransferBioError] = useState('');
+  const [shopBioChecking, setShopBioChecking] = useState(false);
+  const [shopBioError, setShopBioError] = useState('');
+  const [pendingPinAction, setPendingPinAction] = useState<
+    | { kind: 'safe_deal'; dealId: string; dealTitle: string; dealPrice: number; qty: number }
+    | { kind: 'safi_premium'; itemName: string; itemPrice: number }
+    | null
+  >(null);
+
+  const verifyDashboardActionAuth = async (
+    enteredPin: string,
+    actionType: string,
+    actionPayload: Record<string, any>,
+    ui?: {
+      setChecking?: React.Dispatch<React.SetStateAction<boolean>>;
+      setBioError?: React.Dispatch<React.SetStateAction<string>>;
+    }
+  ): Promise<{ ok: boolean; error?: string }> => {
+    ui?.setBioError?.('');
+    const cleanPin = convertBengaliToEnglishDigits(enteredPin || '').replace(/\D/g, '').trim();
+    if (!cleanPin) {
+      if (!hasRealBiometricEnrolled(liveUser)) {
+        return { ok: false, error: 'অনুগ্রহ করে আপনার ৪ ডিজিটের সিকিউরিটি পিন দিন।' };
+      }
+      ui?.setChecking?.(true);
+      try {
+        const bioRes = await verifyRealBiometric(liveUser, getStoredLanguage(), {
+          actionType,
+          actionPayload
+        });
+        if (!bioRes.verified || !bioRes.actionToken) {
+          const msg = bioRes.message || 'ফিঙ্গারপ্রিন্ট যাচাই সম্পন্ন হয়নি। অনুগ্রহ করে ৪ সংখ্যার পিন দিন।';
+          ui?.setBioError?.(msg);
+          return { ok: false, error: msg };
+        }
+        const consumed = await consumeServerActionToken(
+          liveUser.uid,
+          bioRes.actionToken,
+          actionType,
+          actionPayload
+        );
+        if (!consumed.ok) {
+          const msg = consumed.error || 'বায়োমেট্রিক টোকেন যাচাই করা যায়নি। অনুগ্রহ করে ৪ সংখ্যার পিন দিন।';
+          ui?.setBioError?.(msg);
+          return { ok: false, error: msg };
+        }
+        return { ok: true };
+      } finally {
+        ui?.setChecking?.(false);
+      }
+    }
+
+    const pinRes = await verifyUserPinWithServer(liveUser, cleanPin, { actionType, actionPayload });
+    if (!pinRes.verified) {
+      const msg = pinRes.error || 'ভুল সিকিউরিটি পিন! সঠিক ৪-ডিজিটের পিন টাইপ করুন।';
+      ui?.setBioError?.(msg);
+      return { ok: false, error: msg };
+    }
+    if (pinRes.actionToken) {
+      const consumed = await consumeServerActionToken(
+        liveUser.uid,
+        pinRes.actionToken,
+        actionType,
+        actionPayload
+      );
+      if (!consumed.ok) {
+        const msg = consumed.error || 'সিকিউরিটি টোকেন যাচাই ব্যর্থ হয়েছে।';
+        ui?.setBioError?.(msg);
+        return { ok: false, error: msg };
+      }
+    }
+    return { ok: true };
+  };
+
   // Shop Gadgets items definition
   const shopItems = [
     { id: 'item-1', name: 'Premium Airpods Max', price: 1200, icon: '🎧', description: 'হাই-ফাই নয়েজ ক্যানসেলিং হেডফোন' },
@@ -2612,8 +2690,8 @@ export const Dashboard = React.memo(function Dashboard({
   };
 
   // Execute fund transfer between internal sectors or to bank / external MFS
-  const handleExecuteTransfer = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleExecuteTransfer = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
     if (liveUser?.isDemo) {
       if (onTriggerDemoAuth) {
         onTriggerDemoAuth();
@@ -2636,13 +2714,14 @@ export const Dashboard = React.memo(function Dashboard({
       return;
     }
 
-    if (!transferSenderPin.trim()) {
-      setFormError('স্থানান্তর সম্পন্ন করতে আপনার 4-ডিজিটের সিকিউরিটি পিন দিন।');
-      return;
-    }
-
-    if (transferSenderPin !== liveUser.pin) {
-      setFormError('ভুল সিকিউরিটি পিন! সঠিক 4-ডিজিটের পিন টাইপ করুন।');
+    const transferAuth = await verifyDashboardActionAuth(
+      transferSenderPin,
+      'dashboard_fund_transfer',
+      { transferType, transferSector, amount: amt, receiver: searchedMember?.uid || '' },
+      { setChecking: setTransferBioChecking, setBioError: setTransferBioError }
+    );
+    if (!transferAuth.ok) {
+      setFormError(transferAuth.error || 'ভুল সিকিউরিটি পিন বা বায়োমেট্রিক যাচাই ব্যর্থ হয়েছে।');
       return;
     }
 
@@ -3488,27 +3567,7 @@ export const Dashboard = React.memo(function Dashboard({
     }, 1500);
   };
 
-  const handleJoinSafeDeal = async (dealId: string, dealTitle: string, dealPrice: number) => {
-    if (liveUser?.isDemo) {
-      setShowDemoAuthPrompt(true);
-      return;
-    }
-
-    const qtyStr = prompt(`"${dealTitle}" ডিলে অংশ নিতে কত পিস/লিটার অর্ডার করতে চান টাইপ করুন:`, "1");
-    if (!qtyStr) return;
-    const qty = parseInt(qtyStr);
-    if (isNaN(qty) || qty <= 0) {
-      alert("অনুগ্রহ করে সঠিক সংখ্যা লিখুন।");
-      return;
-    }
-
-    const pin = prompt(`ক্রয় সম্পন্ন করতে আপনার 4 ডিজিটের সিকিউরিটি পিন নাম্বার টাইপ করুনঃ`);
-    if (!pin) return;
-    if (pin !== liveUser.pin) {
-      alert("ভুল পিন কোড!");
-      return;
-    }
-
+  const executeJoinSafeDeal = async (dealId: string, dealTitle: string, dealPrice: number, qty: number) => {
     setLoading(true);
     try {
       const totalAmount = dealPrice * qty;
@@ -3570,6 +3629,23 @@ export const Dashboard = React.memo(function Dashboard({
     }
   };
 
+  const handleJoinSafeDeal = async (dealId: string, dealTitle: string, dealPrice: number) => {
+    if (liveUser?.isDemo) {
+      setShowDemoAuthPrompt(true);
+      return;
+    }
+
+    const qtyStr = prompt(`"${dealTitle}" ডিলে অংশ নিতে কত পিস/লিটার অর্ডার করতে চান টাইপ করুন:`, "1");
+    if (!qtyStr) return;
+    const qty = parseInt(qtyStr);
+    if (isNaN(qty) || qty <= 0) {
+      alert("অনুগ্রহ করে সঠিক সংখ্যা লিখুন।");
+      return;
+    }
+
+    setPendingPinAction({ kind: 'safe_deal', dealId, dealTitle, dealPrice, qty });
+  };
+
   const handleToggleCardLock = async () => {
     if (!liveUser) return;
     try {
@@ -3587,10 +3663,11 @@ export const Dashboard = React.memo(function Dashboard({
     }
   };
 
-  const handleShopTransferSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleShopTransferSubmit = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
     setShopTransferErr('');
     setShopTransferSucc('');
+    setShopBioError('');
     
     if (!liveUser) return;
     
@@ -3605,8 +3682,14 @@ export const Dashboard = React.memo(function Dashboard({
       return;
     }
     
-    if (shopTransferPin !== liveUser.pin) {
-      setShopTransferErr('ভুল পিন নাম্বার প্রদান করেছেন।');
+    const authCheck = await verifyDashboardActionAuth(
+      shopTransferPin,
+      'shop_wallet_transfer',
+      { shopDir, amountNum },
+      { setChecking: setShopBioChecking, setBioError: setShopBioError }
+    );
+    if (!authCheck.ok) {
+      setShopTransferErr(authCheck.error || 'ভুল পিন বা বায়োমেট্রিক যাচাই ব্যর্থ হয়েছে।');
       return;
     }
     
@@ -3644,24 +3727,12 @@ export const Dashboard = React.memo(function Dashboard({
     }
   };
 
-  const handleBuyPremiumSafi = async (itemName: string, itemPrice: number) => {
+  const executeBuyPremiumSafi = async (itemName: string, itemPrice: number) => {
     if (!liveUser) return;
-    
-    const confirmBuy = confirm(`আপনি কি ৳ ${itemPrice.toLocaleString('en-US')} টাকা দিয়ে "${itemName}" পণ্যটি কিনতে চান?`);
-    if (!confirmBuy) return;
-    
-    const pin = prompt(`ক্রয় সম্পন্ন করতে আপনার 4 ডিজিটের সিকিউরিটি পিন নাম্বার টাইপ করুনঃ`);
-    if (!pin) return;
-    if (pin !== liveUser.pin) {
-      alert("ভুল পিন নাম্বার প্রদান করেছেন।");
-      return;
-    }
-    
     if (itemPrice > (liveUser.balance || 0)) {
       alert("আপনার মেইন ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই।");
       return;
     }
-    
     try {
       setLoading(true);
       const userRef = doc(db, "users", liveUser.uid);
@@ -3693,6 +3764,20 @@ export const Dashboard = React.memo(function Dashboard({
     }
   };
 
+  const handleBuyPremiumSafi = async (itemName: string, itemPrice: number) => {
+    if (!liveUser) return;
+    
+    const confirmBuy = confirm(`আপনি কি ৳ ${itemPrice.toLocaleString('en-US')} টাকা দিয়ে "${itemName}" পণ্যটি কিনতে চান?`);
+    if (!confirmBuy) return;
+    
+    if (itemPrice > (liveUser.balance || 0)) {
+      alert("আপনার মেইন ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই।");
+      return;
+    }
+
+    setPendingPinAction({ kind: 'safi_premium', itemName, itemPrice });
+  };
+
   const handleWithdrawSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!liveUser) return;
@@ -3709,8 +3794,12 @@ export const Dashboard = React.memo(function Dashboard({
       return;
     }
     
-    if (withdrawPin !== liveUser.pin) {
-      alert("ভুল সিকিউরিটি পিন নাম্বার প্রদান করেছেন।");
+    const authCheck = await verifyDashboardActionAuth(withdrawPin, 'dashboard_withdraw', {
+      amountNum,
+      withdrawMethod
+    });
+    if (!authCheck.ok) {
+      alert(authCheck.error || "ভুল সিকিউরিটি পিন নাম্বার প্রদান করেছেন।");
       return;
     }
     
@@ -3783,8 +3872,9 @@ export const Dashboard = React.memo(function Dashboard({
         alert("আপনার মেইন ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই।");
         return;
       }
-      if (qardPin !== liveUser.pin) {
-        alert("ভুল সিকিউরিটি পিন নাম্বার প্রদান করেছেন।");
+      const authCheck = await verifyDashboardActionAuth(qardPin, 'dashboard_qard_donate', { amountNum });
+      if (!authCheck.ok) {
+        alert(authCheck.error || "ভুল সিকিউরিটি পিন নাম্বার প্রদান করেছেন।");
         return;
       }
     }
@@ -3848,8 +3938,9 @@ export const Dashboard = React.memo(function Dashboard({
       return;
     }
     
-    if (qardPin !== liveUser.pin) {
-      alert("ভুল সিকিউরিটি পিন নাম্বার প্রদান করেছেন।");
+    const authCheck = await verifyDashboardActionAuth(qardPin, 'dashboard_qard_apply', { amountNum });
+    if (!authCheck.ok) {
+      alert(authCheck.error || "ভুল সিকিউরিটি পিন নাম্বার প্রদান করেছেন।");
       return;
     }
     
@@ -3955,14 +4046,17 @@ export const Dashboard = React.memo(function Dashboard({
     
     // Validate balance and pin if paying online
     if (checkoutPaymentMethod === 'main' || checkoutPaymentMethod === 'shop') {
-      if (checkoutPin !== liveUser.pin) {
-        alert("ভুল সিকিউরিটি পিন নাম্বার প্রদান করেছেন।");
-        return;
-      }
-      
       const userBalance = checkoutPaymentMethod === 'main' ? (liveUser.balance || 0) : (liveUser.superShopBalance || 0);
       if (grandTotal > userBalance) {
         alert(`আপনার ${checkoutPaymentMethod === 'main' ? 'মেইন ওয়ালেটে' : 'সুপার শপ ওয়ালেটে'} পর্যাপ্ত ব্যালেন্স নেই।`);
+        return;
+      }
+      const authCheck = await verifyDashboardActionAuth(checkoutPin, 'dashboard_shop_checkout', {
+        productId: item.id,
+        grandTotal
+      });
+      if (!authCheck.ok) {
+        alert(authCheck.error || "ভুল সিকিউরিটি পিন নাম্বার প্রদান করেছেন।");
         return;
       }
     }
@@ -4896,14 +4990,26 @@ export const Dashboard = React.memo(function Dashboard({
                   type="password"
                   maxLength={4}
                   value={transferSenderPin}
-                  onChange={(e) => setTransferSenderPin(e.target.value.replace(/\D/g, ''))}
+                  onChange={(e) => {
+                    setTransferSenderPin(e.target.value.replace(/\D/g, ''));
+                    setTransferBioError('');
+                  }}
                   placeholder="****"
-                  required
                   className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-4 py-3 text-center font-mono tracking-widest text-base font-black text-slate-900 focus:outline-none focus:bg-white focus:border-emerald-600 focus:ring-1 focus:ring-emerald-600"
                 />
                 <p className="text-[9.5px] text-slate-400 font-bold text-center">
-                  *ট্রানজেকশন নিশ্চিত করতে আপনার 4 সংখ্যার সঠিক পিন নম্বরটি প্রবেশ করান।
+                  *ট্রানজেকশন নিশ্চিত করতে পিন দিন অথবা নিচের সিস্টেম বায়োমেট্রিক দিয়ে যাচাই করুন।
                 </p>
+                <BiometricStatusNotice
+                  enrolled={hasRealBiometricEnrolled(liveUser)}
+                  checking={transferBioChecking}
+                  errorMsg={transferBioError}
+                  onRetry={() => {
+                    setTransferType('member');
+                    setTransferSector('samity');
+                    handleExecuteTransfer();
+                  }}
+                />
               </div>
 
               {/* Submit Button */}
@@ -5549,14 +5655,23 @@ export const Dashboard = React.memo(function Dashboard({
                       <input
                         type="password"
                         maxLength={4}
-                        required
                         value={transferSenderPin}
-                        onChange={(e) => setTransferSenderPin(e.target.value)}
+                        onChange={(e) => {
+                          setTransferSenderPin(e.target.value.replace(/\D/g, ''));
+                          setTransferBioError('');
+                        }}
                         placeholder="4 সংখ্যার পিন"
                         className="block w-full px-3 py-1.5 bg-white border border-slate-205 rounded-xl text-xs font-mono text-slate-850 text-center tracking-widest"
                       />
                     </div>
                   </div>
+
+                  <BiometricStatusNotice
+                    enrolled={hasRealBiometricEnrolled(liveUser)}
+                    checking={transferBioChecking}
+                    errorMsg={transferBioError}
+                    onRetry={() => handleExecuteTransfer()}
+                  />
 
                         {/* Submit Button */}
                         <button
@@ -5716,6 +5831,10 @@ export const Dashboard = React.memo(function Dashboard({
           setShopTransferPin={setShopTransferPin}
           shopTransferLoading={shopTransferLoading}
           setShopTransferLoading={setShopTransferLoading}
+          shopBioEnrolled={hasRealBiometricEnrolled(liveUser)}
+          shopBioChecking={shopBioChecking}
+          shopBioError={shopBioError}
+          onShopBiometricTrigger={() => handleShopTransferSubmit()}
           handleBuyPremiumSafi={handleBuyPremiumSafi}
           expandedNoticeId={expandedNoticeId}
           setExpandedNoticeId={setExpandedNoticeId}
@@ -5950,6 +6069,48 @@ export const Dashboard = React.memo(function Dashboard({
         }
         language={appLanguage === 'en' ? 'en' : 'bn'}
       />
+
+      {liveUser && (
+        <ActionPinBiometricModal
+          isOpen={Boolean(pendingPinAction)}
+          title={
+            pendingPinAction?.kind === 'safe_deal'
+              ? 'নিরাপদ ডিল অর্ডার নিশ্চিত করুন'
+              : 'সাফি প্রিমিয়াম অর্ডার নিশ্চিত করুন'
+          }
+          description={
+            pendingPinAction?.kind === 'safe_deal'
+              ? `"${pendingPinAction.dealTitle}" (${pendingPinAction.qty} পিস, মোট ৳${(pendingPinAction.dealPrice * pendingPinAction.qty).toLocaleString('en-US')}) অর্ডার সম্পন্ন করতে পিন অথবা বায়োমেট্রিক দিয়ে যাচাই করুন।`
+              : pendingPinAction?.kind === 'safi_premium'
+              ? `"${pendingPinAction.itemName}" (৳${pendingPinAction.itemPrice.toLocaleString('en-US')}) ক্রয় সম্পন্ন করতে পিন অথবা বায়োমেট্রিক দিয়ে যাচাই করুন।`
+              : ''
+          }
+          user={liveUser}
+          actionType={pendingPinAction?.kind === 'safe_deal' ? 'safe_deal_join' : 'safi_premium_buy'}
+          actionPayload={
+            pendingPinAction?.kind === 'safe_deal'
+              ? {
+                  dealId: pendingPinAction.dealId,
+                  qty: pendingPinAction.qty,
+                  totalAmount: pendingPinAction.dealPrice * pendingPinAction.qty
+                }
+              : pendingPinAction?.kind === 'safi_premium'
+              ? { itemName: pendingPinAction.itemName, itemPrice: pendingPinAction.itemPrice }
+              : {}
+          }
+          onClose={() => setPendingPinAction(null)}
+          onVerified={async () => {
+            const act = pendingPinAction;
+            setPendingPinAction(null);
+            if (!act) return;
+            if (act.kind === 'safe_deal') {
+              await executeJoinSafeDeal(act.dealId, act.dealTitle, act.dealPrice, act.qty);
+            } else if (act.kind === 'safi_premium') {
+              await executeBuyPremiumSafi(act.itemName, act.itemPrice);
+            }
+          }}
+        />
+      )}
     </div>
   );
 });

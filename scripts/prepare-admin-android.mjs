@@ -27,16 +27,21 @@ function updateBuildGradle() {
 
 function updateStringsXml() {
   const stringsPath = path.join(ROOT, 'android/app/src/main/res/values/strings.xml');
+  const existing = fs.existsSync(stringsPath) ? fs.readFileSync(stringsPath, 'utf8') : '';
+  const admobMatch = existing.match(/<string\s+name="admob_app_id"[^>]*>([^<]+)<\/string>/);
+  const admobAppId = admobMatch ? admobMatch[1].trim() : 'ca-app-pub-3915991252409555~8837060762';
+
   const content = `<?xml version='1.0' encoding='utf-8'?>
 <resources>
     <string name="app_name">${ADMIN_APP_NAME}</string>
     <string name="title_activity_main">${ADMIN_APP_NAME}</string>
     <string name="package_name">${ADMIN_APP_ID}</string>
     <string name="custom_url_scheme">${ADMIN_APP_ID}</string>
+    <string name="admob_app_id">${admobAppId}</string>
 </resources>
 `;
   fs.writeFileSync(stringsPath, content, 'utf8');
-  console.log(`[AdminAPK] Updated strings.xml -> ${ADMIN_APP_NAME} (${ADMIN_APP_ID})`);
+  console.log(`[AdminAPK] Updated strings.xml -> ${ADMIN_APP_NAME} (${ADMIN_APP_ID}) with admob_app_id`);
 }
 
 function updateAndroidManifest() {

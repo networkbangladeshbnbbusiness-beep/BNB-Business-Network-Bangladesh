@@ -20,8 +20,11 @@ import {
   verifyRealBiometric,
   disableRealBiometric,
   getLocalDeviceBiometricCredentialId,
+  clearLocalBiometricCache,
+  hasRealBiometricEnrolled,
   BiometricSupportInfo
 } from '../lib/biometricAuth';
+import { useBiometricAutoPrompt, BiometricStatusNotice } from './BiometricAutoTrigger';
 import { apiUrl } from '../config/api';
 import { getSessionAuthHeaders } from '../lib/sessionGuard';
 import { useBackHandler } from '../lib/navigationManager';
@@ -36,7 +39,6 @@ import {
   ChevronRight,
   ChevronDown,
   Lock,
-  Fingerprint,
   KeyRound,
   Smartphone,
   Trash2,
@@ -147,8 +149,11 @@ export const DrawerMenu = React.memo(function DrawerMenu({
   const [biometricSupport, setBiometricSupport] = useState<BiometricSupportInfo | null>(null);
   const [biometricChecking, setBiometricChecking] = useState(false);
   const [biometricEnabledLocal, setBiometricEnabledLocal] = useState<boolean>(() =>
-    Boolean(user?.biometricsEnabled || getLocalDeviceBiometricCredentialId(user?.uid))
+    hasRealBiometricEnrolled(user)
   );
+  const [changePinActionToken, setChangePinActionToken] = useState('');
+  const [twoStepActionToken, setTwoStepActionToken] = useState('');
+  const [deleteActionToken, setDeleteActionToken] = useState('');
 
   // Two-Step 6-Digit Verification states
   const [twoStepEnabledLocal, setTwoStepEnabledLocal] = useState<boolean>(() => Boolean(user?.twoStepEnabled));
@@ -173,7 +178,7 @@ export const DrawerMenu = React.memo(function DrawerMenu({
 
   // Sync props when user doc changes
   useEffect(() => {
-    setBiometricEnabledLocal(Boolean(user?.biometricsEnabled || getLocalDeviceBiometricCredentialId(user?.uid)));
+    setBiometricEnabledLocal(hasRealBiometricEnrolled(user));
     setTwoStepEnabledLocal(Boolean(user?.twoStepEnabled));
     if (typeof user?.notificationsEnabled === 'boolean') {
       setNotificationsEnabled(user.notificationsEnabled);
@@ -183,7 +188,7 @@ export const DrawerMenu = React.memo(function DrawerMenu({
       setNotificationsMuted(user.notificationsMuted);
       localStorage.setItem('amb_notify_muted', String(user.notificationsMuted));
     }
-  }, [user?.uid, user?.biometricsEnabled, user?.twoStepEnabled, user?.notificationsEnabled, user?.notificationsMuted]);
+  }, [user?.uid, user?.biometricsEnabled, user?.biometricCredentials, user?.twoStepEnabled, user?.notificationsEnabled, user?.notificationsMuted]);
 
   // Reset sub-page & forms when drawer closes
   useEffect(() => {
@@ -201,6 +206,9 @@ export const DrawerMenu = React.memo(function DrawerMenu({
     setNewPin('');
     setConfirmPin('');
     setShowPins(false);
+    setChangePinActionToken('');
+    setTwoStepActionToken('');
+    setDeleteActionToken('');
     setTwoStepPinVerify('');
     setTwoStepCurrentCode('');
     setTwoStepNewCode('');
@@ -211,6 +219,52 @@ export const DrawerMenu = React.memo(function DrawerMenu({
     setConfirmLogoutAll(false);
     setTwoStepActionMode(twoStepEnabledLocal ? 'change' : 'enable');
   }, [activePage, securityView, twoStepEnabledLocal]);
+
+  const changePinBiometricPrompt = useBiometricAutoPrompt({
+    active: isOpen && activePage === 'security' && securityView === 'change_pin' && !changePinActionToken,
+    user,
+    actionType: 'change_pin',
+    actionPayload: { uid: user?.uid || '' },
+    onVerified: (res) => {
+      if (res.actionToken) {
+        setChangePinActionToken(res.actionToken);
+        setFeedback({ type: 'success', message: isBn ? 'বায়োমেট্রিক যাচাই সম্পন্ন! এখন নতুন ৪ ডিজিট পিন সেট করুন।' : 'Biometric verified! Enter your new 4-digit PIN.' });
+      }
+    }
+  });
+
+  const twoStepActionType =
+    twoStepActionMode === 'enable'
+      ? 'two_step_enable'
+      : twoStepActionMode === 'change'
+      ? 'two_step_change'
+      : 'two_step_disable';
+
+  const twoStepBiometricPrompt = useBiometricAutoPrompt({
+    active: isOpen && activePage === 'security' && securityView === 'two_step' && !twoStepActionToken,
+    user,
+    actionType: twoStepActionType,
+    actionPayload: { uid: user?.uid || '', action: twoStepActionMode },
+    onVerified: (res) => {
+      if (res.actionToken) {
+        setTwoStepActionToken(res.actionToken);
+        setFeedback({ type: 'success', message: isBn ? 'বায়োমেট্রিক যাচাই সম্পন্ন!' : 'Biometric verified!' });
+      }
+    }
+  });
+
+  const deleteAccountBiometricPrompt = useBiometricAutoPrompt({
+    active: isOpen && activePage === 'security' && securityView === 'delete_account' && !deleteActionToken,
+    user,
+    actionType: 'delete_account',
+    actionPayload: { uid: user?.uid || '' },
+    onVerified: (res) => {
+      if (res.actionToken) {
+        setDeleteActionToken(res.actionToken);
+        setFeedback({ type: 'success', message: isBn ? 'বায়োমেট্রিক যাচাই সম্পন্ন! এখন অ্যাকাউন্ট মুছে ফেলা নিশ্চিত করুন।' : 'Biometric verified!' });
+      }
+    }
+  });
 
   // Load real device biometric support when opening Biometric screen
   useEffect(() => {
@@ -310,7 +364,7 @@ export const DrawerMenu = React.memo(function DrawerMenu({
     const cNew = convertBengaliToEnglishDigits(newPin).replace(/\D/g, '').trim();
     const cConfirm = convertBengaliToEnglishDigits(confirmPin).replace(/\D/g, '').trim();
 
-    if (!/^\d{4}$/.test(cOld) || !/^\d{4}$/.test(cNew)) {
+    if ((!changePinActionToken && !/^\d{4}$/.test(cOld)) || !/^\d{4}$/.test(cNew)) {
       setFeedback({ type: 'error', message: i18nT('pinLengthError', lang) });
       return;
     }
@@ -318,7 +372,7 @@ export const DrawerMenu = React.memo(function DrawerMenu({
       setFeedback({ type: 'error', message: i18nT('pinMismatchError', lang) });
       return;
     }
-    if (cOld === cNew) {
+    if (!changePinActionToken && cOld === cNew) {
       setFeedback({ type: 'error', message: i18nT('pinSameError', lang) });
       return;
     }
@@ -334,11 +388,13 @@ export const DrawerMenu = React.memo(function DrawerMenu({
         body: JSON.stringify({
           uid: user.uid,
           currentPin: cOld,
-          newPin: cNew
+          newPin: cNew,
+          ...(changePinActionToken ? { actionToken: changePinActionToken, actionType: 'change_pin', actionPayload: { uid: user.uid } } : {})
         })
       });
       const data = await resp.json().catch(() => null);
       if (!resp.ok || !data?.success) {
+        setChangePinActionToken('');
         setFeedback({
           type: 'error',
           message:
@@ -348,6 +404,9 @@ export const DrawerMenu = React.memo(function DrawerMenu({
         return;
       }
 
+      clearLocalBiometricCache(user.uid);
+      setBiometricEnabledLocal(false);
+      setChangePinActionToken('');
       try {
         sessionStorage.setItem('amb_verified_pin', cNew);
         localStorage.setItem('amb_user_pin', cNew);
@@ -390,19 +449,22 @@ export const DrawerMenu = React.memo(function DrawerMenu({
     setFeedback(null);
     setIsSubmitting(true);
     try {
-      const res = await verifyRealBiometric(user, lang);
+      const res = await verifyRealBiometric(user, lang, {
+        actionType: 'biometric_test',
+        actionPayload: { uid: user.uid }
+      });
       setFeedback({ type: res.verified ? 'success' : 'error', message: res.message });
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  const handleDisableBiometric = async () => {
+  const handleDisableBiometric = async (credentialId?: string) => {
     setFeedback(null);
     setIsSubmitting(true);
     try {
-      const res = await disableRealBiometric(user, lang);
-      if (res.success) {
+      const res = await disableRealBiometric(user, lang, credentialId);
+      if (res.success && (!credentialId || Number(res.remainingCount || 0) === 0)) {
         setBiometricEnabledLocal(false);
       }
       setFeedback({ type: res.success ? 'success' : 'error', message: res.message });
@@ -438,7 +500,7 @@ export const DrawerMenu = React.memo(function DrawerMenu({
       }
     }
 
-    if (twoStepActionMode === 'enable' && !/^\d{4}$/.test(cPin)) {
+    if (twoStepActionMode === 'enable' && !twoStepActionToken && !/^\d{4}$/.test(cPin)) {
       setFeedback({ type: 'error', message: i18nT('pinLengthError', lang) });
       return;
     }
@@ -456,11 +518,19 @@ export const DrawerMenu = React.memo(function DrawerMenu({
           action: twoStepActionMode,
           pin: cPin,
           currentCode: cCurrent,
-          passcode: cNew
+          passcode: cNew,
+          ...(twoStepActionToken
+            ? {
+                actionToken: twoStepActionToken,
+                actionType: twoStepActionType,
+                actionPayload: { uid: user.uid, action: twoStepActionMode }
+              }
+            : {})
         })
       });
       const data = await resp.json().catch(() => null);
       if (!resp.ok || !data?.success) {
+        setTwoStepActionToken('');
         setFeedback({
           type: 'error',
           message:
@@ -472,6 +542,7 @@ export const DrawerMenu = React.memo(function DrawerMenu({
 
       const nextEnabled = Boolean(data.twoStepEnabled);
       setTwoStepEnabledLocal(nextEnabled);
+      setTwoStepActionToken('');
       setTwoStepPinVerify('');
       setTwoStepCurrentCode('');
       setTwoStepNewCode('');
@@ -606,7 +677,7 @@ export const DrawerMenu = React.memo(function DrawerMenu({
     }
 
     const cPin = convertBengaliToEnglishDigits(deletePinInput).replace(/\D/g, '').trim();
-    if (!/^\d{4}$/.test(cPin)) {
+    if (!deleteActionToken && !/^\d{4}$/.test(cPin)) {
       setFeedback({ type: 'error', message: i18nT('pinLengthError', lang) });
       return;
     }
@@ -622,11 +693,13 @@ export const DrawerMenu = React.memo(function DrawerMenu({
         body: JSON.stringify({
           uid: user.uid,
           pin: cPin,
-          confirmed: true
+          confirmed: true,
+          ...(deleteActionToken ? { actionToken: deleteActionToken, actionType: 'delete_account', actionPayload: { uid: user.uid } } : {})
         })
       });
       const data = await resp.json().catch(() => null);
       if (!resp.ok || !data?.success) {
+        setDeleteActionToken('');
         setFeedback({
           type: 'error',
           message: data?.error || (isBn ? 'অ্যাকাউন্ট মুছে ফেলা যায়নি।' : 'Failed to delete account.')
@@ -634,6 +707,7 @@ export const DrawerMenu = React.memo(function DrawerMenu({
         return;
       }
 
+      clearLocalBiometricCache(user.uid);
       onClose();
       onLogout(false, true);
     } catch {
@@ -1068,7 +1142,7 @@ export const DrawerMenu = React.memo(function DrawerMenu({
                       className="w-full min-h-[58px] px-4 py-3.5 flex items-center gap-3 text-left hover:bg-slate-50 dark:hover:bg-slate-800/60 transition cursor-pointer"
                     >
                       <div className="w-9 h-9 rounded-xl bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 flex items-center justify-center shrink-0">
-                        <Fingerprint className="w-4.5 h-4.5" />
+                        <ShieldCheck className="w-4.5 h-4.5" />
                       </div>
                       <div className="flex-1 min-w-0">
                         <div className="flex items-center justify-between gap-2">
@@ -1176,6 +1250,13 @@ export const DrawerMenu = React.memo(function DrawerMenu({
                     {i18nT('changePinInstantNote', lang)}
                   </p>
 
+                  <BiometricStatusNotice
+                    enrolled={changePinBiometricPrompt.enrolled && !changePinActionToken}
+                    checking={changePinBiometricPrompt.checking}
+                    errorMsg={changePinBiometricPrompt.errorMsg}
+                    onRetry={changePinBiometricPrompt.retryBiometric}
+                  />
+
                   <div className="flex justify-end">
                     <button
                       type="button"
@@ -1187,23 +1268,25 @@ export const DrawerMenu = React.memo(function DrawerMenu({
                     </button>
                   </div>
 
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1.5">
-                      {i18nT('currentPinLabel', lang)}
-                    </label>
-                    <input
-                      type={showPins ? 'text' : 'password'}
-                      inputMode="numeric"
-                      maxLength={4}
-                      required
-                      value={oldPin}
-                      onChange={(e) =>
-                        setOldPin(convertBengaliToEnglishDigits(e.target.value).replace(/\D/g, '').slice(0, 4))
-                      }
-                      placeholder="• • • •"
-                      className="w-full px-4 py-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-center font-mono text-lg font-bold tracking-[0.4em] text-slate-900 dark:text-white focus:outline-none focus:border-emerald-600"
-                    />
-                  </div>
+                  {!changePinActionToken && (
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1.5">
+                        {i18nT('currentPinLabel', lang)}
+                      </label>
+                      <input
+                        type={showPins ? 'text' : 'password'}
+                        inputMode="numeric"
+                        maxLength={4}
+                        required={!changePinActionToken}
+                        value={oldPin}
+                        onChange={(e) =>
+                          setOldPin(convertBengaliToEnglishDigits(e.target.value).replace(/\D/g, '').slice(0, 4))
+                        }
+                        placeholder="• • • •"
+                        className="w-full px-4 py-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-center font-mono text-lg font-bold tracking-[0.4em] text-slate-900 dark:text-white focus:outline-none focus:border-emerald-600"
+                      />
+                    </div>
+                  )}
 
                   <div>
                     <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1.5">
@@ -1263,7 +1346,7 @@ export const DrawerMenu = React.memo(function DrawerMenu({
                           : 'bg-slate-100 dark:bg-slate-800 text-slate-500'
                       }`}
                     >
-                      <Fingerprint className="w-6 h-6" />
+                      <ShieldCheck className="w-6 h-6" />
                     </div>
                     <div>
                       <h3 className="text-sm font-black text-slate-900 dark:text-white">
@@ -1294,8 +1377,41 @@ export const DrawerMenu = React.memo(function DrawerMenu({
                     </div>
                   )}
 
+                  {Array.isArray(user?.biometricCredentials) && user.biometricCredentials.length > 0 && (
+                    <div className="space-y-2">
+                      <p className="text-xs font-bold text-slate-600 dark:text-slate-300">
+                        {isBn ? 'যুক্ত ডিভাইসসমূহ:' : 'Enrolled Devices:'}
+                      </p>
+                      <div className="space-y-1.5">
+                        {user.biometricCredentials.map((cred: any) => (
+                          <div
+                            key={cred.id}
+                            className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 px-3 py-2 text-xs"
+                          >
+                            <div className="min-w-0">
+                              <p className="font-bold text-slate-800 dark:text-slate-100 truncate">
+                                {cred.deviceLabel || 'Device Biometric'}
+                              </p>
+                              <p className="text-[10px] text-slate-500 font-mono">
+                                {cred.id === getLocalDeviceBiometricCredentialId(user?.uid) ? (isBn ? 'এই ডিভাইস' : 'This device') : cred.platform || 'mobile'}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={isSubmitting}
+                              onClick={() => handleDisableBiometric(cred.id)}
+                              className="px-2.5 py-1 rounded-lg bg-rose-50 text-rose-700 font-bold hover:bg-rose-100 shrink-0 cursor-pointer"
+                            >
+                              {isBn ? 'মুছুন' : 'Remove'}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   <div className="space-y-2.5 pt-1">
-                    {!biometricEnabledLocal ? (
+                    {!getLocalDeviceBiometricCredentialId(user?.uid) && (
                       <button
                         type="button"
                         disabled={isSubmitting || biometricChecking || !biometricSupport?.supported}
@@ -1305,7 +1421,8 @@ export const DrawerMenu = React.memo(function DrawerMenu({
                         {isSubmitting && <RefreshCw className="w-4 h-4 animate-spin" />}
                         <span>{i18nT('biometricEnableBtn', lang)}</span>
                       </button>
-                    ) : (
+                    )}
+                    {biometricEnabledLocal && (
                       <>
                         <button
                           type="button"
@@ -1319,7 +1436,7 @@ export const DrawerMenu = React.memo(function DrawerMenu({
                         <button
                           type="button"
                           disabled={isSubmitting}
-                          onClick={handleDisableBiometric}
+                          onClick={() => handleDisableBiometric()}
                           className="w-full py-3 rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 text-xs font-bold hover:bg-rose-100 transition cursor-pointer disabled:opacity-50"
                         >
                           {i18nT('biometricDisableBtn', lang)}
@@ -1384,26 +1501,35 @@ export const DrawerMenu = React.memo(function DrawerMenu({
                     onSubmit={handleTwoStepSubmit}
                     className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-4 space-y-3.5"
                   >
+                    <BiometricStatusNotice
+                      enrolled={twoStepBiometricPrompt.enrolled && !twoStepActionToken}
+                      checking={twoStepBiometricPrompt.checking}
+                      errorMsg={twoStepBiometricPrompt.errorMsg}
+                      onRetry={twoStepBiometricPrompt.retryBiometric}
+                    />
+
                     {twoStepActionMode === 'enable' ? (
-                      <div>
-                        <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1.5">
-                          {i18nT('currentPinLabel', lang)}
-                        </label>
-                        <input
-                          type="password"
-                          inputMode="numeric"
-                          maxLength={4}
-                          required
-                          value={twoStepPinVerify}
-                          onChange={(e) =>
-                            setTwoStepPinVerify(
-                              convertBengaliToEnglishDigits(e.target.value).replace(/\D/g, '').slice(0, 4)
-                            )
-                          }
-                          placeholder="• • • •"
-                          className="w-full px-4 py-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-center font-mono text-base font-bold tracking-[0.4em] text-slate-900 dark:text-white focus:outline-none focus:border-emerald-600"
-                        />
-                      </div>
+                      !twoStepActionToken && (
+                        <div>
+                          <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1.5">
+                            {i18nT('currentPinLabel', lang)}
+                          </label>
+                          <input
+                            type="password"
+                            inputMode="numeric"
+                            maxLength={4}
+                            required={!twoStepActionToken}
+                            value={twoStepPinVerify}
+                            onChange={(e) =>
+                              setTwoStepPinVerify(
+                                convertBengaliToEnglishDigits(e.target.value).replace(/\D/g, '').slice(0, 4)
+                              )
+                            }
+                            placeholder="• • • •"
+                            className="w-full px-4 py-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-center font-mono text-base font-bold tracking-[0.4em] text-slate-900 dark:text-white focus:outline-none focus:border-emerald-600"
+                          />
+                        </div>
+                      )
                     ) : (
                       <div>
                         <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1.5">
@@ -1768,25 +1894,34 @@ export const DrawerMenu = React.memo(function DrawerMenu({
                     </span>
                   </label>
 
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1.5">
-                      {i18nT('currentPinLabel', lang)}
-                    </label>
-                    <input
-                      type="password"
-                      inputMode="numeric"
-                      maxLength={4}
-                      required
-                      value={deletePinInput}
-                      onChange={(e) =>
-                        setDeletePinInput(
-                          convertBengaliToEnglishDigits(e.target.value).replace(/\D/g, '').slice(0, 4)
-                        )
-                      }
-                      placeholder="• • • •"
-                      className="w-full px-4 py-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-center font-mono text-lg font-bold tracking-[0.4em] text-slate-900 dark:text-white focus:outline-none focus:border-rose-600"
-                    />
-                  </div>
+                  <BiometricStatusNotice
+                    enrolled={deleteAccountBiometricPrompt.enrolled && !deleteActionToken}
+                    checking={deleteAccountBiometricPrompt.checking}
+                    errorMsg={deleteAccountBiometricPrompt.errorMsg}
+                    onRetry={deleteAccountBiometricPrompt.retryBiometric}
+                  />
+
+                  {!deleteActionToken && (
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1.5">
+                        {i18nT('currentPinLabel', lang)}
+                      </label>
+                      <input
+                        type="password"
+                        inputMode="numeric"
+                        maxLength={4}
+                        required={!deleteActionToken}
+                        value={deletePinInput}
+                        onChange={(e) =>
+                          setDeletePinInput(
+                            convertBengaliToEnglishDigits(e.target.value).replace(/\D/g, '').slice(0, 4)
+                          )
+                        }
+                        placeholder="• • • •"
+                        className="w-full px-4 py-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-center font-mono text-lg font-bold tracking-[0.4em] text-slate-900 dark:text-white focus:outline-none focus:border-rose-600"
+                      />
+                    </div>
+                  )}
 
                   <button
                     type="submit"

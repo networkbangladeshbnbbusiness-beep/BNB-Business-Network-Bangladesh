@@ -8,7 +8,10 @@ import SamityRequestForm from './SamityRequestForm';
 import UnifiedBackButton from './UnifiedBackButton';
 import { isOfficialAdminUser } from '../lib/adminAccessControl';
 import { BNBPaymentReceiptModal, PaymentReceiptData } from './BNBPaymentReceiptModal';
-import { verifyUserPin, getNextSequentialMemberId } from '../lib/memberUtils';
+import { verifyUserPinWithServer, convertBengaliToEnglishDigits, getNextSequentialMemberId } from '../lib/memberUtils';
+import { hasRealBiometricEnrolled, verifyRealBiometric, consumeServerActionToken } from '../lib/biometricAuth';
+import { BiometricStatusNotice, useBiometricAutoPrompt } from './BiometricAutoTrigger';
+import { getStoredLanguage } from '../lib/i18n';
 import { 
   collection, 
   query, 
@@ -1305,8 +1308,12 @@ export const SamityScreen = React.memo(function SamityScreen({
       setCustomAlert({ title: "⚠️ কারণ প্রয়োজন", message: "কেন আপনি সমবায় সমিতি সঞ্চয় বন্ধ/লিভ নিতে চান তা বিস্তারিত লিখুন।" });
       return;
     }
-    if (!verifyUserPin(user, switchSecurityPin)) {
-      setCustomAlert({ title: "❌ ভুল পিন কোড", message: "আপনার 4 ডিজিটের সিকিউরিটি পিন কোডটি সঠিক নয়!" });
+    const switchOffAuth = await verifySamityActionAuth(switchSecurityPin, 'samity_auto_savings_off', {
+      uid: user.uid,
+      reason: switchOffReason.trim()
+    });
+    if (!switchOffAuth.ok) {
+      setCustomAlert({ title: "❌ যাচাই ব্যর্থ", message: switchOffAuth.error || "আপনার 4 ডিজিটের সিকিউরিটি পিন কোডটি সঠিক নয়!" });
       return;
     }
 
@@ -1438,8 +1445,12 @@ export const SamityScreen = React.memo(function SamityScreen({
       setCustomAlert({ title: "⚠️ কারণ আবশ্যক", message: "সঞ্চয় পুনরায় চালু (ON) করার কারণ উল্লেখ করুন।" });
       return;
     }
-    if (!verifyUserPin(user, switchSecurityPin)) {
-      setCustomAlert({ title: "❌ ভুল পিন কোড", message: "আপনার 4 ডিজিটের সিকিউরিটি পিন কোডটি সঠিক নয়!" });
+    const switchOnAuth = await verifySamityActionAuth(switchSecurityPin, 'samity_auto_savings_on', {
+      uid: user.uid,
+      reason: switchOnReason.trim()
+    });
+    if (!switchOnAuth.ok) {
+      setCustomAlert({ title: "❌ যাচাই ব্যর্থ", message: switchOnAuth.error || "আপনার 4 ডিজিটের সিকিউরিটি পিন কোডটি সঠিক নয়!" });
       return;
     }
 
@@ -1540,8 +1551,12 @@ export const SamityScreen = React.memo(function SamityScreen({
       });
       return;
     }
-    if (!verifyUserPin(user, ownerUpgradePin)) {
-      setCustomAlert({ title: "❌ ভুল পিন কোড", message: "আপনার 4 ডিজিটের সিকিউরিটি পিন কোডটি সঠিক নয়!" });
+    const ownerAuth = await verifySamityActionAuth(ownerUpgradePin, 'samity_upgrade_owner', {
+      uid: user.uid,
+      category: 'owner'
+    });
+    if (!ownerAuth.ok) {
+      setCustomAlert({ title: "❌ যাচাই ব্যর্থ", message: ownerAuth.error || "আপনার 4 ডিজিটের সিকিউরিটি পিন কোডটি সঠিক নয়!" });
       return;
     }
 
@@ -1806,13 +1821,12 @@ export const SamityScreen = React.memo(function SamityScreen({
       });
       return;
     }
-    const userPin = String(user?.pin || (user as any)?.pinCode || (user as any)?.securityPin || '').trim();
-    if (userPin && shareholderUpgradePin.trim() !== userPin) {
-      setCustomAlert({ title: "❌ ভুল পিন কোড", message: "আপনার 4 ডিজিটের সিকিউরিটি পিন কোডটি সঠিক নয়!" });
-      return;
-    }
-    if (!userPin && shareholderUpgradePin.trim().length !== 4) {
-      setCustomAlert({ title: "❌ 4 ডিজিটের পিন আবশ্যক", message: "অনুগ্রহ করে আপনার 4 ডিজিটের সিকিউরিটি পিন কোড দিন।" });
+    const shAuth = await verifySamityActionAuth(shareholderUpgradePin, 'samity_upgrade_shareholder', {
+      uid: user.uid,
+      category: 'shareholder'
+    });
+    if (!shAuth.ok) {
+      setCustomAlert({ title: "❌ যাচাই ব্যর্থ", message: shAuth.error || "আপনার 4 ডিজিটের সিকিউরিটি পিন কোডটি সঠিক নয়!" });
       return;
     }
 
@@ -1885,13 +1899,12 @@ export const SamityScreen = React.memo(function SamityScreen({
       });
       return;
     }
-    const userPin = String(user?.pin || (user as any)?.pinCode || (user as any)?.securityPin || '').trim();
-    if (userPin && investorUpgradePin.trim() !== userPin) {
-      setCustomAlert({ title: "❌ ভুল পিন কোড", message: "আপনার 4 ডিজিটের সিকিউরিটি পিন কোডটি সঠিক নয়!" });
-      return;
-    }
-    if (!userPin && investorUpgradePin.trim().length !== 4) {
-      setCustomAlert({ title: "❌ 4 ডিজিটের পিন আবশ্যক", message: "অনুগ্রহ করে আপনার 4 ডিজিটের সিকিউরিটি পিন কোড দিন।" });
+    const invAuth = await verifySamityActionAuth(investorUpgradePin, 'samity_upgrade_investor', {
+      uid: user.uid,
+      category: 'investor'
+    });
+    if (!invAuth.ok) {
+      setCustomAlert({ title: "❌ যাচাই ব্যর্থ", message: invAuth.error || "আপনার 4 ডিজিটের সিকিউরিটি পিন কোডটি সঠিক নয়!" });
       return;
     }
 
@@ -2638,6 +2651,55 @@ export const SamityScreen = React.memo(function SamityScreen({
   // Custom Savings deposit state variables
   const [customDepositAmount, setCustomDepositAmount] = useState<string>('');
   const [customDepositPin, setCustomDepositPin] = useState<string>('');
+  const [samityBioChecking, setSamityBioChecking] = useState(false);
+  const [samityBioError, setSamityBioError] = useState('');
+
+  const verifySamityActionAuth = async (
+    enteredPin: string,
+    actionType: string,
+    actionPayload: Record<string, unknown>
+  ): Promise<{ ok: boolean; error?: string }> => {
+    setSamityBioError('');
+    const cleanPin = convertBengaliToEnglishDigits(enteredPin || '').trim();
+    if (!cleanPin) {
+      if (!hasRealBiometricEnrolled(user)) {
+        return { ok: false, error: 'অনুগ্রহ করে আপনার ৪ ডিজিটের সিকিউরিটি পিন দিন।' };
+      }
+      setSamityBioChecking(true);
+      try {
+        const bioRes = await verifyRealBiometric(user, getStoredLanguage(), {
+          actionType,
+          actionPayload
+        });
+        if (!bioRes.verified || !bioRes.actionToken) {
+          const msg = bioRes.message || 'ফিঙ্গারপ্রিন্ট যাচাই সফল হয়নি। অনুগ্রহ করে ৪ ডিজিটের পিন দিন।';
+          setSamityBioError(msg);
+          return { ok: false, error: msg };
+        }
+        const consumed = await consumeServerActionToken(
+          user.uid,
+          bioRes.actionToken,
+          actionType,
+          actionPayload
+        );
+        if (!consumed.ok) {
+          const msg = consumed.error || 'বায়োমেট্রিক টোকেন যাচাই করা যায়নি। অনুগ্রহ করে ৪ ডিজিটের পিন ব্যবহার করুন।';
+          setSamityBioError(msg);
+          return { ok: false, error: msg };
+        }
+        return { ok: true };
+      } finally {
+        setSamityBioChecking(false);
+      }
+    }
+    const pinCheck = await verifyUserPinWithServer(user, cleanPin, { actionType, actionPayload });
+    if (!pinCheck.verified) {
+      const msg = pinCheck.error || 'ভুল ৪ ডিজিটের সিকিউরিটি পিন কোড!';
+      setSamityBioError(msg);
+      return { ok: false, error: msg };
+    }
+    return { ok: true };
+  };
 
   // Fallbacks for dynamic DPS and profit balances
   const userDps = effectiveUser.dpsBalance !== undefined ? effectiveUser.dpsBalance : (effectiveUser.savings || 0);
@@ -2802,8 +2864,13 @@ export const SamityScreen = React.memo(function SamityScreen({
       return;
     }
 
-    if (!depositPin || depositPin !== user.pin) {
-      setFormError('ভুল 4-ডিজিটের সিকিউরিটি পিন! আবার চেষ্টা করুন।');
+    const depAuth = await verifySamityActionAuth(depositPin, 'samity_coop_deposit', {
+      uid: user.uid,
+      amount: amt,
+      purpose: depositPurpose
+    });
+    if (!depAuth.ok) {
+      setFormError(depAuth.error || 'ভুল 4-ডিজিটের সিকিউরিটি পিন! আবার চেষ্টা করুন।');
       return;
     }
 
@@ -2899,8 +2966,12 @@ export const SamityScreen = React.memo(function SamityScreen({
       return;
     }
 
-    if (!pin || pin !== user.pin) {
-      setFormError('ভুল 4-ডিজিটের সিকিউরিটি পিন! আবার চেষ্টা করুন।');
+    const customDepAuth = await verifySamityActionAuth(pin, 'samity_custom_savings', {
+      uid: user.uid,
+      amount: amountToDeposit
+    });
+    if (!customDepAuth.ok) {
+      setFormError(customDepAuth.error || 'ভুল 4-ডিজিটের সিকিউরিটি পিন! আবার চেষ্টা করুন।');
       return;
     }
 
@@ -2987,8 +3058,12 @@ export const SamityScreen = React.memo(function SamityScreen({
       return;
     }
 
-    if (!withdrawPin || withdrawPin !== user.pin) {
-      setFormError('ভুল 4-ডিজিটের সিকিউরিটি পিন! আবার চেষ্টা করুন।');
+    const wdAuth = await verifySamityActionAuth(withdrawPin, 'samity_savings_withdraw', {
+      uid: user.uid,
+      amount: amt
+    });
+    if (!wdAuth.ok) {
+      setFormError(wdAuth.error || 'ভুল 4-ডিজিটের সিকিউরিটি পিন! আবার চেষ্টা করুন।');
       return;
     }
 
@@ -3065,8 +3140,12 @@ export const SamityScreen = React.memo(function SamityScreen({
       return;
     }
 
-    if (!loanApplyPin || loanApplyPin !== user.pin) {
-      setFormError('ভুল সিকিউরিটি পিন! লোন আবেদন বাতিল করা হয়েছে।');
+    const loanAuth = await verifySamityActionAuth(loanApplyPin, 'samity_loan_apply', {
+      uid: user.uid,
+      amount: amt
+    });
+    if (!loanAuth.ok) {
+      setFormError(loanAuth.error || 'ভুল সিকিউরিটি পিন! লোন আবেদন বাতিল করা হয়েছে।');
       return;
     }
 
@@ -3321,154 +3400,200 @@ export const SamityScreen = React.memo(function SamityScreen({
     }
   };
 
-  const handleDeactivateScheme = async () => {
-    setFormError('');
-    setFormSuccess('');
-    if (!samityPinInput || samityPinInput !== user.pin) {
-      setFormError('ভুল সিকিউরিটি পিন! আবার চেষ্টা করুন।');
-      setSamityPinPrompt('none');
-      setSamityPinInput('');
-      return;
-    }
+  const executeSchemeToggle = async (mode: 'close' | 'active' | 'pay_reactivate') => {
     setActionLoading(true);
     try {
-      const userRef = doc(db, 'users', user.uid);
-      await updateDoc(userRef, {
-        samitySchemeActive: false
-      });
-      
-      await addDoc(collection(db, 'user_notifications'), {
-        id: `notif-deact-${Date.now()}`,
-        userId: user.uid,
-        memberId: user.memberId || 'N/A',
-        title: '🔴 মাসিক বিনিয়োগ সাময়িকভাবে বন্ধ করা হয়েছে',
-        body: `আপনার মাসিক বিনিয়োগ স্কিমটি বন্ধ করা হয়েছে। নতুন মাসিক কিস্তি আর অটো-ডেবিট হবে না। 25শে ডিসেম্বরের পূর্বে আপনার সঞ্চিত টাকা উত্তোলন করতে পারবেন না।`,
-        read: false,
-        isPersonal: true,
-        category: 'samity_msg',
-        createdAt: new Date().toISOString()
-      });
+      if (mode === 'close') {
+        const userRef = doc(db, 'users', user.uid);
+        await updateDoc(userRef, {
+          samitySchemeActive: false
+        });
 
-      setFormSuccess('সফল! আপনার মাসিক বিনিয়োগ স্কিমটি সাময়িকভাবে বন্ধ (Inactive) করা হয়েছে।');
+        await addDoc(collection(db, 'user_notifications'), {
+          id: `notif-deact-${Date.now()}`,
+          userId: user.uid,
+          memberId: user.memberId || 'N/A',
+          title: '🔴 মাসিক বিনিয়োগ সাময়িকভাবে বন্ধ করা হয়েছে',
+          body: `আপনার মাসিক বিনিয়োগ স্কিমটি বন্ধ করা হয়েছে। নতুন মাসিক কিস্তি আর অটো-ডেবিট হবে না। 25শে ডিসেম্বরের পূর্বে আপনার সঞ্চিত টাকা উত্তোলন করতে পারবেন না।`,
+          read: false,
+          isPersonal: true,
+          category: 'samity_msg',
+          createdAt: new Date().toISOString()
+        });
+
+        setFormSuccess('সফল! আপনার মাসিক বিনিয়োগ স্কিমটি সাময়িকভাবে বন্ধ (Inactive) করা হয়েছে।');
+        setSamityPinPrompt('none');
+        setSamityPinInput('');
+        setSamityBioError('');
+        syncLiveProfile();
+      } else if (mode === 'active') {
+        const userRef = doc(db, 'users', user.uid);
+        await updateDoc(userRef, {
+          samitySchemeActive: true,
+          dueMonths: 0
+        });
+
+        await addDoc(collection(db, 'user_notifications'), {
+          id: `notif-act-${Date.now()}`,
+          userId: user.uid,
+          memberId: user.memberId || 'N/A',
+          title: '🟢 মাসিক বিনিয়োগ স্কিম পুনরায় চালু করা হয়েছে',
+          body: `আপনার কো-অপারেটিভ মাসিক বিনিয়োগ স্কিমটি সফলভাবে পুনরায় সচল করা হয়েছে। নিয়মিত কিস্তি অটো-ডেবিট আবার শুরু হবে।`,
+          read: false,
+          isPersonal: true,
+          category: 'samity_msg',
+          createdAt: new Date().toISOString()
+        });
+
+        setFormSuccess('আলহামদুলিল্লাহ! আপনার মাসিক বিনিয়োগ স্কিমটি পুনরায় সফলভাবে চালু (Active) করা হয়েছে।');
+        setSamityPinPrompt('none');
+        setSamityPinInput('');
+        setSamityBioError('');
+        syncLiveProfile();
+      } else if (mode === 'pay_reactivate') {
+        const targetAmt = targetMonthlyRate;
+        const dueMonths = effectiveUser.dueMonths || 1;
+        const totalDueAmount = targetAmt * dueMonths;
+        const curBal = getEffectiveBalance(effectiveUser);
+
+        if (curBal < totalDueAmount) {
+          throw new Error(`বকেয়া কিস্তি পরিশোধ করার জন্য আপনার মেইন ব্যালেন্সে পর্যাপ্ত টাকা নেই। মোট প্রয়োজন ৳${totalDueAmount.toLocaleString('bn-BD')} BDT, কিন্তু আপনার মেইন ব্যালেন্স ৳${curBal.toLocaleString('bn-BD')} BDT।`);
+        }
+
+        const userRef = doc(db, 'users', effectiveUser.uid);
+        const newSavings = userSavings + totalDueAmount;
+        const newBal = curBal - totalDueAmount;
+
+        await updateDoc(userRef, {
+          balance: newBal,
+          mainBalance: newBal,
+          savings: newSavings,
+          dpsBalance: newSavings,
+          samitySchemeActive: true,
+          dueMonths: 0
+        });
+
+        await addDoc(collection(db, 'transactions'), {
+          userId: effectiveUser.uid,
+          userName: effectiveUser.name,
+          memberId: effectiveUser.memberId || effectiveUser.phone,
+          type: 'deposit',
+          typeLabel: 'বকেয়া কিস্তি ও পুনঃসচলকরণ',
+          amount: totalDueAmount,
+          status: 'success',
+          description: `মাসিক স্কিম পুনঃসচলকরণ কালে বকেয়া ${dueMonths} মাসের কিস্তি পরিশোধ করা হয়েছে।`,
+          createdAt: new Date().toISOString()
+        });
+
+        await addDoc(collection(db, 'user_notifications'), {
+          id: `notif-arrear-${Date.now()}`,
+          userId: user.uid,
+          memberId: user.memberId || 'N/A',
+          title: '🟢 বকেয়া কিস্তি পরিশোধ ও স্কিম সচল সফল',
+          body: `বকেয়া কিস্তি পরিশোধ করে আপনার কো-অপারেটিভ মাসিক বিনিয়োগ স্কিমটি পুনরায় সফলভাবে চালু করা হয়েছে।`,
+          read: false,
+          isPersonal: true,
+          category: 'samity_msg',
+          createdAt: new Date().toISOString()
+        });
+
+        setFormSuccess(`বকেয়া ৳${totalDueAmount.toLocaleString('bn-BD')} BDT পরিশোধপূর্বক আপনার স্কিম সফলভাবে পুনরায় সচল করা হয়েছে।`);
+        setSamityPinPrompt('none');
+        setSamityPinInput('');
+        setSamityBioError('');
+        syncLiveProfile();
+      }
+    } catch (e: any) {
+      setFormError(e?.message || 'স্কিম আপডেট করতে সমস্যা হয়েছে।');
       setSamityPinPrompt('none');
       setSamityPinInput('');
-      syncLiveProfile();
-    } catch (e: any) {
-      setFormError('স্কিম বন্ধ করতে সমস্যা হয়েছে: ' + e.message);
     } finally {
       setActionLoading(false);
     }
+  };
+
+  const samitySchemeBioPrompt = useBiometricAutoPrompt({
+    active: samityPinPrompt !== 'none',
+    user,
+    actionType: samityPinPrompt !== 'none' ? `samity_scheme_${samityPinPrompt}` : 'samity_scheme',
+    actionPayload: {
+      uid: user?.uid || '',
+      mode: samityPinPrompt,
+      dueMonths: effectiveUser.dueMonths || 1,
+      rate: targetMonthlyRate
+    },
+    onVerified: async (res) => {
+      if (samityPinPrompt === 'none' || !user?.uid) return;
+      const mode = samityPinPrompt;
+      if (res.actionToken) {
+        const consumed = await consumeServerActionToken(
+          user.uid,
+          res.actionToken,
+          `samity_scheme_${mode}`,
+          {
+            uid: user.uid,
+            mode,
+            dueMonths: effectiveUser.dueMonths || 1,
+            rate: targetMonthlyRate
+          }
+        );
+        if (!consumed.ok) {
+          const msg = consumed.error || 'বায়োমেট্রিক টোকেন যাচাই করা যায়নি। ৪ ডিজিটের পিন ব্যবহার করুন।';
+          setSamityBioError(msg);
+          setFormError(msg);
+          return;
+        }
+      }
+      await executeSchemeToggle(mode);
+    }
+  });
+
+  const handleDeactivateScheme = async () => {
+    setFormError('');
+    setFormSuccess('');
+    const authCheck = await verifySamityActionAuth(samityPinInput, 'samity_scheme_close', {
+      uid: user.uid,
+      mode: 'close',
+      dueMonths: effectiveUser.dueMonths || 1,
+      rate: targetMonthlyRate
+    });
+    if (!authCheck.ok) {
+      setFormError(authCheck.error || 'ভুল সিকিউরিটি পিন! আবার চেষ্টা করুন।');
+      return;
+    }
+    await executeSchemeToggle('close');
   };
 
   const handleReactivateScheme = async () => {
     setFormError('');
     setFormSuccess('');
-    if (!samityPinInput || samityPinInput !== user.pin) {
-      setFormError('ভুল সিকিউরিটি পিন! আবার চেষ্টা করুন।');
-      setSamityPinPrompt('none');
-      setSamityPinInput('');
+    const authCheck = await verifySamityActionAuth(samityPinInput, 'samity_scheme_active', {
+      uid: user.uid,
+      mode: 'active',
+      dueMonths: effectiveUser.dueMonths || 1,
+      rate: targetMonthlyRate
+    });
+    if (!authCheck.ok) {
+      setFormError(authCheck.error || 'ভুল সিকিউরিটি পিন! আবার চেষ্টা করুন।');
       return;
     }
-    setActionLoading(true);
-    try {
-      const userRef = doc(db, 'users', user.uid);
-      await updateDoc(userRef, {
-        samitySchemeActive: true,
-        dueMonths: 0
-      });
-
-      await addDoc(collection(db, 'user_notifications'), {
-        id: `notif-act-${Date.now()}`,
-        userId: user.uid,
-        memberId: user.memberId || 'N/A',
-        title: '🟢 মাসিক বিনিয়োগ স্কিম পুনরায় চালু করা হয়েছে',
-        body: `আপনার কো-অপারেটিভ মাসিক বিনিয়োগ স্কিমটি সফলভাবে পুনরায় সচল করা হয়েছে। নিয়মিত কিস্তি অটো-ডেবিট আবার শুরু হবে।`,
-        read: false,
-        isPersonal: true,
-        category: 'samity_msg',
-        createdAt: new Date().toISOString()
-      });
-
-      setFormSuccess('আলহামদুলিল্লাহ! আপনার মাসিক বিনিয়োগ স্কিমটি পুনরায় সফলভাবে চালু (Active) করা হয়েছে।');
-      setSamityPinPrompt('none');
-      setSamityPinInput('');
-      syncLiveProfile();
-    } catch (e: any) {
-      setFormError('স্কিম চালু করতে সমস্যা হয়েছে: ' + e.message);
-    } finally {
-      setActionLoading(false);
-    }
+    await executeSchemeToggle('active');
   };
 
   const handlePayArrearsAndReactivate = async () => {
     setFormError('');
     setFormSuccess('');
-    const userSamityPin = effectiveUser?.pin ? String(effectiveUser.pin).trim() : '';
-    if (!samityPinInput || !userSamityPin || samityPinInput.trim() !== userSamityPin) {
-      setFormError('ভুল সিকিউরিটি পিন! আবার চেষ্টা করুন।');
-      setSamityPinPrompt('none');
-      setSamityPinInput('');
+    const authCheck = await verifySamityActionAuth(samityPinInput, 'samity_scheme_pay_reactivate', {
+      uid: user.uid,
+      mode: 'pay_reactivate',
+      dueMonths: effectiveUser.dueMonths || 1,
+      rate: targetMonthlyRate
+    });
+    if (!authCheck.ok) {
+      setFormError(authCheck.error || 'ভুল সিকিউরিটি পিন! আবার চেষ্টা করুন।');
       return;
     }
-    setActionLoading(true);
-    try {
-      const targetAmt = targetMonthlyRate;
-      const dueMonths = effectiveUser.dueMonths || 1;
-      const totalDueAmount = targetAmt * dueMonths;
-      const curBal = getEffectiveBalance(effectiveUser);
-
-      if (curBal < totalDueAmount) {
-        throw new Error(`বকেয়া কিস্তি পরিশোধ করার জন্য আপনার মেইন ব্যালেন্সে পর্যাপ্ত টাকা নেই। মোট প্রয়োজন ৳${totalDueAmount.toLocaleString('bn-BD')} BDT, কিন্তু আপনার মেইন ব্যালেন্স ৳${curBal.toLocaleString('bn-BD')} BDT।`);
-      }
-
-      const userRef = doc(db, 'users', effectiveUser.uid);
-      const newSavings = userSavings + totalDueAmount;
-      const newBal = curBal - totalDueAmount;
-
-      await updateDoc(userRef, {
-        balance: newBal,
-        mainBalance: newBal,
-        savings: newSavings,
-        dpsBalance: newSavings,
-        samitySchemeActive: true,
-        dueMonths: 0
-      });
-
-      await addDoc(collection(db, 'transactions'), {
-        userId: effectiveUser.uid,
-        userName: effectiveUser.name,
-        memberId: effectiveUser.memberId || effectiveUser.phone,
-        type: 'deposit',
-        typeLabel: 'বকেয়া কিস্তি ও পুনঃসচলকরণ',
-        amount: totalDueAmount,
-        status: 'success',
-        description: `মাসিক স্কিম পুনঃসচলকরণ কালে বকেয়া ${dueMonths} মাসের কিস্তি পরিশোধ করা হয়েছে।`,
-        createdAt: new Date().toISOString()
-      });
-
-      await addDoc(collection(db, 'user_notifications'), {
-        id: `notif-arrear-${Date.now()}`,
-        userId: user.uid,
-        memberId: user.memberId || 'N/A',
-        title: '🟢 বকেয়া কিস্তি পরিশোধ ও স্কিম সচল সফল',
-        body: `বকেয়া কিস্তি পরিশোধ করে আপনার কো-অপারেটিভ মাসিক বিনিয়োগ স্কিমটি পুনরায় সফলভাবে চালু করা হয়েছে।`,
-        read: false,
-        isPersonal: true,
-        category: 'samity_msg',
-        createdAt: new Date().toISOString()
-      });
-
-      setFormSuccess(`বকেয়া ৳${totalDueAmount.toLocaleString('bn-BD')} BDT পরিশোধপূর্বক আপনার স্কিম সফলভাবে পুনরায় সচল করা হয়েছে।`);
-      setSamityPinPrompt('none');
-      setSamityPinInput('');
-      syncLiveProfile();
-    } catch (e: any) {
-      setFormError(e.message || 'বকেয়া পরিশোধ করা সম্ভব হয়নি।');
-      setSamityPinPrompt('none');
-      setSamityPinInput('');
-    } finally {
-      setActionLoading(false);
-    }
+    await executeSchemeToggle('pay_reactivate');
   };
 
   const handleSetReferrer = async () => {
@@ -3549,8 +3674,14 @@ export const SamityScreen = React.memo(function SamityScreen({
       return;
     }
 
-    if (shareTransferPin !== user.pin) {
-      setFormError('ভুল 4-ডিজিটের সিকিউরিটি পিন! দয়া করে সঠিক পিন দিন।');
+    const shareAuth = await verifySamityActionAuth(shareTransferPin, 'samity_share_transfer', {
+      uid: user.uid,
+      receiverUid: recipient.uid,
+      sharesCount: count,
+      pricePerShare: price
+    });
+    if (!shareAuth.ok) {
+      setFormError(shareAuth.error || 'ভুল 4-ডিজিটের সিকিউরিটি পিন! দয়া করে সঠিক পিন দিন।');
       return;
     }
 
@@ -5641,12 +5772,17 @@ export const SamityScreen = React.memo(function SamityScreen({
                     <label className="block text-slate-600 font-extrabold mb-1.5">সিকিউরিটি পিন নম্বর</label>
                     <input
                       type="password"
-                      required
                       maxLength={4}
                       value={shareTransferPin}
                       onChange={(e) => setShareTransferPin(e.target.value.replace(/\D/g, ''))}
                       className="block w-full py-2.5 px-3 bg-slate-50 border border-slate-200 rounded-xl text-slate-850 text-xs font-bold tracking-widest text-center"
-                      placeholder="••••"
+                      placeholder={hasRealBiometricEnrolled(user) ? 'পিন (ঐচ্ছিক - ফিঙ্গারপ্রিন্ট সচল)' : '••••'}
+                    />
+                    <BiometricStatusNotice
+                      enrolled={hasRealBiometricEnrolled(user)}
+                      checking={samityBioChecking}
+                      errorMsg={samityBioError}
+                      className="mt-1.5"
                     />
                   </div>
 
@@ -6272,8 +6408,14 @@ export const SamityScreen = React.memo(function SamityScreen({
                       maxLength={4}
                       value={customDepositPin}
                       onChange={(e) => setCustomDepositPin(e.target.value)}
-                      placeholder="•••• আপনার অ্যাকাউন্ট পিন"
+                      placeholder={hasRealBiometricEnrolled(user) ? 'পিন (ঐচ্ছিক - ফিঙ্গারপ্রিন্ট সচল)' : '•••• আপনার অ্যাকাউন্ট পিন'}
                       className="w-full bg-slate-50 border border-slate-200 p-2.5 rounded-xl text-xs text-slate-800 text-center tracking-widest focus:outline-none focus:bg-white focus:border-amber-500"
+                    />
+                    <BiometricStatusNotice
+                      enrolled={hasRealBiometricEnrolled(user)}
+                      checking={samityBioChecking}
+                      errorMsg={samityBioError}
+                      className="mt-1.5"
                     />
                   </div>
 
@@ -6407,11 +6549,16 @@ export const SamityScreen = React.memo(function SamityScreen({
                   <input
                     type="password"
                     maxLength={4}
-                    required
                     value={loanApplyPin}
                     onChange={(e) => setLoanApplyPin(e.target.value)}
-                    placeholder="•••• আপনার 4 ডিজিটের একাউন্ট পিন"
+                    placeholder={hasRealBiometricEnrolled(user) ? 'পিন (ঐচ্ছিক - ফিঙ্গারপ্রিন্ট সচল)' : '•••• আপনার 4 ডিজিটের একাউন্ট পিন'}
                     className="w-full bg-slate-50 border border-slate-200 p-2.5 rounded-xl text-xs text-slate-800 text-center tracking-widest focus:outline-none focus:bg-white focus:border-teal-500"
+                  />
+                  <BiometricStatusNotice
+                    enrolled={hasRealBiometricEnrolled(user)}
+                    checking={samityBioChecking}
+                    errorMsg={samityBioError}
+                    className="mt-1.5"
                   />
                 </div>
 
@@ -6575,11 +6722,16 @@ export const SamityScreen = React.memo(function SamityScreen({
                   <input
                     type="password"
                     maxLength={4}
-                    required
                     value={withdrawPin}
                     onChange={(e) => setWithdrawPin(e.target.value)}
-                    placeholder="•••• আপনার 4 ডিজিটের অ্যাকাউন্ট পিন"
+                    placeholder={hasRealBiometricEnrolled(user) ? 'পিন (ঐচ্ছিক - ফিঙ্গারপ্রিন্ট সচল)' : '•••• আপনার 4 ডিজিটের অ্যাকাউন্ট পিন'}
                     className="w-full bg-slate-50 border border-slate-200 p-2.5 rounded-xl text-xs text-slate-800 text-center tracking-widest focus:outline-none focus:bg-white focus:border-rose-500"
+                  />
+                  <BiometricStatusNotice
+                    enrolled={hasRealBiometricEnrolled(user)}
+                    checking={samityBioChecking}
+                    errorMsg={samityBioError}
+                    className="mt-1.5"
                   />
                 </div>
 
@@ -6651,11 +6803,16 @@ export const SamityScreen = React.memo(function SamityScreen({
                   <input
                     type="password"
                     maxLength={4}
-                    required
                     value={depositPin}
                     onChange={(e) => setDepositPin(e.target.value)}
-                    placeholder="•••• আপনার 4 ডিজিটের অ্যাকাউন্ট পিন"
+                    placeholder={hasRealBiometricEnrolled(user) ? 'পিন (ঐচ্ছিক - ফিঙ্গারপ্রিন্ট সচল)' : '•••• আপনার 4 ডিজিটের অ্যাকাউন্ট পিন'}
                     className="w-full bg-slate-50 border border-slate-200 p-2.5 rounded-xl text-xs text-slate-800 text-center tracking-widest focus:outline-none focus:bg-white focus:border-teal-500"
+                  />
+                  <BiometricStatusNotice
+                    enrolled={hasRealBiometricEnrolled(user)}
+                    checking={samityBioChecking}
+                    errorMsg={samityBioError}
+                    className="mt-1.5"
                   />
                 </div>
 
@@ -7490,6 +7647,13 @@ export const SamityScreen = React.memo(function SamityScreen({
                       className="block w-full text-center tracking-[1em] font-mono py-3 px-4 bg-slate-50 border border-slate-200 rounded-2xl focus:outline-none focus:ring-2 focus:ring-teal-500 focus:bg-white text-lg font-black text-slate-900 placeholder:tracking-normal placeholder:text-sm placeholder:font-sans"
                       placeholder="••••"
                     />
+                    <BiometricStatusNotice
+                      enrolled={hasRealBiometricEnrolled(user)}
+                      checking={samitySchemeBioPrompt.checking || samityBioChecking}
+                      errorMsg={samityBioError || samitySchemeBioPrompt.errorMsg}
+                      onRetry={samitySchemeBioPrompt.retryBiometric}
+                      className="mt-2"
+                    />
                   </div>
                 </div>
 
@@ -7500,6 +7664,7 @@ export const SamityScreen = React.memo(function SamityScreen({
                     onClick={() => {
                       setSamityPinPrompt('none');
                       setSamityPinInput('');
+                      setSamityBioError('');
                     }}
                     className="flex-1 py-3 px-4 border border-slate-200 hover:bg-slate-50 text-slate-500 hover:text-slate-700 text-xs font-black rounded-2xl transition active:scale-95 cursor-pointer text-center"
                   >
@@ -7516,7 +7681,7 @@ export const SamityScreen = React.memo(function SamityScreen({
                         handlePayArrearsAndReactivate();
                       }
                     }}
-                    disabled={actionLoading || samityPinInput.length < 4}
+                    disabled={actionLoading || samityBioChecking || (samityPinInput.length < 4 && !hasRealBiometricEnrolled(user))}
                     className={`flex-grow py-3 px-4 text-white text-xs font-black rounded-2xl shadow-md transition active:scale-95 cursor-pointer text-center disabled:opacity-40 disabled:pointer-events-none ${
                       samityPinPrompt === 'close' 
                         ? 'bg-rose-600 hover:bg-rose-700 shadow-rose-600/10' 
@@ -7814,11 +7979,16 @@ export const SamityScreen = React.memo(function SamityScreen({
                         type="password"
                         maxLength={4}
                         pattern="\d*"
-                        required
                         value={ownerUpgradePin}
                         onChange={(e) => setOwnerUpgradePin(e.target.value.replace(/\D/g, ''))}
-                        placeholder="••••"
+                        placeholder={hasRealBiometricEnrolled(user) ? 'পিন (ঐচ্ছিক - ফিঙ্গারপ্রিন্ট সচল)' : '••••'}
                         className="w-full text-center tracking-[0.5em] font-mono py-2.5 px-3 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-rose-500 text-base font-black text-slate-900"
+                      />
+                      <BiometricStatusNotice
+                        enrolled={hasRealBiometricEnrolled(user)}
+                        checking={samityBioChecking}
+                        errorMsg={samityBioError}
+                        className="mt-1.5"
                       />
                     </div>
 
@@ -7832,7 +8002,7 @@ export const SamityScreen = React.memo(function SamityScreen({
                       </button>
                       <button
                         type="submit"
-                        disabled={ownerUpgrading || !ownerAgree || ownerUpgradePin.length < 4}
+                        disabled={ownerUpgrading || samityBioChecking || !ownerAgree || (ownerUpgradePin.length < 4 && !hasRealBiometricEnrolled(user))}
                         className="w-2/3 py-2.5 bg-gradient-to-r from-red-600 to-rose-700 hover:from-red-700 hover:to-rose-800 text-white font-black text-xs rounded-xl transition shadow-md shadow-rose-600/20 disabled:opacity-50 cursor-pointer flex items-center justify-center gap-1"
                       >
                         {ownerUpgrading ? (
@@ -8044,11 +8214,16 @@ export const SamityScreen = React.memo(function SamityScreen({
                         type="password"
                         maxLength={4}
                         pattern="\d*"
-                        required
                         value={shareholderUpgradePin}
                         onChange={(e) => setShareholderUpgradePin(e.target.value.replace(/\D/g, ''))}
-                        placeholder="••••"
+                        placeholder={hasRealBiometricEnrolled(user) ? 'পিন (ঐচ্ছিক - ফিঙ্গারপ্রিন্ট সচল)' : '••••'}
                         className="w-full text-center tracking-[0.5em] font-mono py-2.5 px-3 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-500 text-base font-black text-slate-900"
+                      />
+                      <BiometricStatusNotice
+                        enrolled={hasRealBiometricEnrolled(user)}
+                        checking={samityBioChecking}
+                        errorMsg={samityBioError}
+                        className="mt-1.5"
                       />
                     </div>
 
@@ -8062,7 +8237,7 @@ export const SamityScreen = React.memo(function SamityScreen({
                       </button>
                       <button
                         type="submit"
-                        disabled={shareholderUpgrading || !shareholderAgree || shareholderUpgradePin.length < 4}
+                        disabled={shareholderUpgrading || samityBioChecking || !shareholderAgree || (shareholderUpgradePin.length < 4 && !hasRealBiometricEnrolled(user))}
                         className="w-2/3 py-2.5 bg-gradient-to-r from-amber-600 to-yellow-600 hover:from-amber-700 hover:to-yellow-700 text-white font-black text-xs rounded-xl transition shadow-md shadow-amber-600/20 disabled:opacity-50 cursor-pointer flex items-center justify-center gap-1"
                       >
                         {shareholderUpgrading ? (
@@ -8267,11 +8442,16 @@ export const SamityScreen = React.memo(function SamityScreen({
                         type="password"
                         maxLength={4}
                         pattern="\d*"
-                        required
                         value={investorUpgradePin}
                         onChange={(e) => setInvestorUpgradePin(e.target.value.replace(/\D/g, ''))}
-                        placeholder="••••"
+                        placeholder={hasRealBiometricEnrolled(user) ? 'পিন (ঐচ্ছিক - ফিঙ্গারপ্রিন্ট সচল)' : '••••'}
                         className="w-full text-center tracking-[0.5em] font-mono py-2.5 px-3 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-500 text-base font-black text-slate-900"
+                      />
+                      <BiometricStatusNotice
+                        enrolled={hasRealBiometricEnrolled(user)}
+                        checking={samityBioChecking}
+                        errorMsg={samityBioError}
+                        className="mt-1.5"
                       />
                     </div>
 
@@ -8285,7 +8465,7 @@ export const SamityScreen = React.memo(function SamityScreen({
                       </button>
                       <button
                         type="submit"
-                        disabled={investorUpgrading || !investorAgree || investorUpgradePin.length < 4}
+                        disabled={investorUpgrading || samityBioChecking || !investorAgree || (investorUpgradePin.length < 4 && !hasRealBiometricEnrolled(user))}
                         className="w-2/3 py-2.5 bg-gradient-to-r from-slate-700 to-slate-900 hover:from-slate-800 hover:to-slate-950 text-white font-black text-xs rounded-xl transition shadow-md disabled:opacity-50 cursor-pointer flex items-center justify-center gap-1"
                       >
                         {investorUpgrading ? (
@@ -8463,11 +8643,16 @@ export const SamityScreen = React.memo(function SamityScreen({
                         type="password"
                         maxLength={4}
                         pattern="\d*"
-                        required
                         value={switchSecurityPin}
                         onChange={(e) => setSwitchSecurityPin(e.target.value.replace(/\D/g, ''))}
-                        placeholder="••••"
+                        placeholder={hasRealBiometricEnrolled(user) ? 'পিন (ঐচ্ছিক - ফিঙ্গারপ্রিন্ট সচল)' : '••••'}
                         className="w-full text-center tracking-[0.5em] font-mono py-2.5 px-3 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-rose-500 text-base font-black text-slate-900"
+                      />
+                      <BiometricStatusNotice
+                        enrolled={hasRealBiometricEnrolled(user)}
+                        checking={samityBioChecking}
+                        errorMsg={samityBioError}
+                        className="mt-1.5"
                       />
                     </div>
 
@@ -8481,7 +8666,7 @@ export const SamityScreen = React.memo(function SamityScreen({
                       </button>
                       <button
                         type="submit"
-                        disabled={switchSubmitting || switchSecurityPin.length < 4 || !switchOffReason.trim()}
+                        disabled={switchSubmitting || samityBioChecking || (switchSecurityPin.length < 4 && !hasRealBiometricEnrolled(user)) || !switchOffReason.trim()}
                         className="w-2/3 py-2.5 bg-rose-600 hover:bg-rose-700 text-white font-black text-xs rounded-xl transition shadow-md shadow-rose-600/20 disabled:opacity-50 cursor-pointer flex items-center justify-center gap-1"
                       >
                         {switchSubmitting ? (
@@ -8521,11 +8706,16 @@ export const SamityScreen = React.memo(function SamityScreen({
                         type="password"
                         maxLength={4}
                         pattern="\d*"
-                        required
                         value={switchSecurityPin}
                         onChange={(e) => setSwitchSecurityPin(e.target.value.replace(/\D/g, ''))}
-                        placeholder="••••"
+                        placeholder={hasRealBiometricEnrolled(user) ? 'পিন (ঐচ্ছিক - ফিঙ্গারপ্রিন্ট সচল)' : '••••'}
                         className="w-full text-center tracking-[0.5em] font-mono py-2.5 px-3 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-500 text-base font-black text-slate-900"
+                      />
+                      <BiometricStatusNotice
+                        enrolled={hasRealBiometricEnrolled(user)}
+                        checking={samityBioChecking}
+                        errorMsg={samityBioError}
+                        className="mt-1.5"
                       />
                     </div>
 
@@ -8539,7 +8729,7 @@ export const SamityScreen = React.memo(function SamityScreen({
                       </button>
                       <button
                         type="submit"
-                        disabled={switchSubmitting || switchSecurityPin.length < 4 || !switchOnReason.trim()}
+                        disabled={switchSubmitting || samityBioChecking || (switchSecurityPin.length < 4 && !hasRealBiometricEnrolled(user)) || !switchOnReason.trim()}
                         className="w-2/3 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs rounded-xl transition shadow-md shadow-emerald-600/20 disabled:opacity-50 cursor-pointer flex items-center justify-center gap-1"
                       >
                         {switchSubmitting ? (
@@ -8666,20 +8856,21 @@ export const SamityScreen = React.memo(function SamityScreen({
                       </button>
                     </div>
                   ) : (
-                    <form onSubmit={(e) => {
+                    <form onSubmit={async (e) => {
                       e.preventDefault();
                       const amt = hasFixedAmount ? slotInfo.assignedAmount : (parseFloat(extraInvestAmount) || 0);
                       if (amt <= 0) {
                         setCustomAlert({ title: '⚠️ পরিমাণ সঠিক নয়', message: 'অনুগ্রহ করে একটি বৈধ ইনভেস্টমেন্ট পরিমাণ প্রদান করুন।' });
                         return;
                       }
-                      const userPin = String(user?.pin || (user as any)?.pinCode || (user as any)?.securityPin || '').trim();
-                      if (userPin && extraInvestPin.trim() !== userPin) {
-                        setCustomAlert({ title: '❌ ভুল পিন কোড', message: 'আপনার ৪ ডিজিটের সিকিউরিটি পিন কোডটি সঠিক নয়!' });
-                        return;
-                      }
-                      if (!userPin && extraInvestPin.trim().length !== 4) {
-                        setCustomAlert({ title: '❌ ৪ ডিজিটের পিন আবশ্যক', message: 'অনুগ্রহ করে আপনার ৪ ডিজিটের পিন কোড প্রদান করুন।' });
+                      const extraAuth = await verifySamityActionAuth(extraInvestPin, 'samity_extra_invest', {
+                        uid: user.uid,
+                        quarterId: extraInvestQuarter?.id || '',
+                        year: trackerSelectedYear,
+                        amount: amt
+                      });
+                      if (!extraAuth.ok) {
+                        setCustomAlert({ title: '❌ যাচাই ব্যর্থ', message: extraAuth.error || 'আপনার ৪ ডিজিটের সিকিউরিটি পিন কোডটি সঠিক নয়!' });
                         return;
                       }
                       if (extraInvestQuarter) {
@@ -8754,11 +8945,16 @@ export const SamityScreen = React.memo(function SamityScreen({
                           type="password"
                           maxLength={4}
                           pattern="\d*"
-                          required
                           value={extraInvestPin}
                           onChange={(e) => setExtraInvestPin(e.target.value.replace(/\D/g, ''))}
-                          placeholder="••••"
+                          placeholder={hasRealBiometricEnrolled(user) ? 'পিন (ঐচ্ছিক - ফিঙ্গারপ্রিন্ট সচল)' : '••••'}
                           className="w-full text-center tracking-[0.5em] font-mono py-2.5 px-3 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-500 text-base font-black text-slate-900"
+                        />
+                        <BiometricStatusNotice
+                          enrolled={hasRealBiometricEnrolled(user)}
+                          checking={samityBioChecking}
+                          errorMsg={samityBioError}
+                          className="mt-1.5"
                         />
                       </div>
 
@@ -8772,7 +8968,7 @@ export const SamityScreen = React.memo(function SamityScreen({
                         </button>
                         <button
                           type="submit"
-                          disabled={quarterlyPaying || extraInvestPin.length < 4 || (!hasFixedAmount && !extraInvestAmount)}
+                          disabled={quarterlyPaying || samityBioChecking || (extraInvestPin.length < 4 && !hasRealBiometricEnrolled(user)) || (!hasFixedAmount && !extraInvestAmount)}
                           className="w-2/3 py-2.5 bg-gradient-to-r from-amber-600 to-emerald-600 hover:from-amber-700 hover:to-emerald-700 text-white font-black text-xs rounded-xl transition shadow-md shadow-amber-600/20 disabled:opacity-50 cursor-pointer flex items-center justify-center gap-1.5"
                         >
                           {quarterlyPaying ? (
