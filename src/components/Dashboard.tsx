@@ -24,7 +24,6 @@ import {
   AutoRechargeIcon,
   BillPayIcon,
   AgentIcon,
-  AboutIcon,
   AdEarnIcon
 } from './SectionIcons';
 import { maybeShowInterstitialOnNavigation } from '../lib/admobService';
@@ -4388,20 +4387,7 @@ export const Dashboard = React.memo(function Dashboard({
                   </h4>
                 </div>
 
-                {/* 12. BNB আমাদের লক্ষ্য */}
-                <div 
-                  onClick={() => handleServiceClick('about', () => setModalType('about'))}
-                  className="flex flex-col items-center text-center cursor-pointer active:scale-95 transition-transform group"
-                >
-                  <div className="w-12 h-12 sm:w-14 sm:h-14 flex items-center justify-center shrink-0">
-                    {renderGridServiceIcon('about', AboutIcon)}
-                  </div>
-                  <h4 className="text-[10.5px] sm:text-[11.5px] font-black text-slate-900 leading-tight mt-1 line-clamp-2 text-center tracking-tight font-sans">
-                    {getTxt('cardAboutTitle', 'BNB আমাদের লক্ষ্য')}
-                  </h4>
-                </div>
-
-                {/* 13. অ্যাড দেখে ইনকাম (Watch Ads & Earn - Circular Icon matching all Home Sections) */}
+                {/* 12. এড দেখে ইনকাম করুন (Watch Ads & Earn - Circular Icon in former BNB লক্ষ্যমাত্রা slot) */}
                 {appConfig?.admobConfig?.enabled !== false && (
                   <button
                     type="button"
@@ -4412,7 +4398,7 @@ export const Dashboard = React.memo(function Dashboard({
                       {renderGridServiceIcon('ad_earn', AdEarnIcon)}
                     </div>
                     <h4 className="text-[10.5px] sm:text-[11.5px] font-black text-slate-900 leading-tight mt-1 line-clamp-2 text-center tracking-tight font-sans">
-                      {appLanguage === 'en' ? 'Watch Ads & Earn' : 'অ্যাড দেখে ইনকাম'}
+                      {appLanguage === 'en' ? 'Watch Ads & Earn' : 'এড দেখে ইনকাম করুন'}
                     </h4>
                   </button>
                 )}

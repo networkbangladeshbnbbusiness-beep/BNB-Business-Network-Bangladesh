@@ -34,6 +34,8 @@ public class NativeBiometricPlugin extends Plugin {
     private static final String KEYSTORE_ALIAS_PREFIX = "BNB_BIOMETRIC_KEY_";
     private static final String PREF_NAME = "bnb_native_bio_prefs";
     private static final int STRONG_AUTH = BiometricManager.Authenticators.BIOMETRIC_STRONG;
+    private static final int ANY_BIOMETRIC_AUTH = BiometricManager.Authenticators.BIOMETRIC_STRONG
+            | BiometricManager.Authenticators.BIOMETRIC_WEAK;
 
     private String getStoredKeyAlias(String uid) {
         if (uid == null || uid.isEmpty()) return null;
@@ -103,22 +105,132 @@ public class NativeBiometricPlugin extends Plugin {
         JSObject ret = new JSObject();
         try {
             BiometricManager biometricManager = BiometricManager.from(getContext());
-            int canAuth = biometricManager.canAuthenticate(STRONG_AUTH);
-            boolean available = (canAuth == BiometricManager.BIOMETRIC_SUCCESS);
-            ret.put("available", available);
-            ret.put("status", canAuth);
+            int canStrongAuth = biometricManager.canAuthenticate(STRONG_AUTH);
+            int canAnyAuth = biometricManager.canAuthenticate(ANY_BIOMETRIC_AUTH);
+            boolean strongAvailable = (canStrongAuth == BiometricManager.BIOMETRIC_SUCCESS);
+            boolean deviceAvailable = (canAnyAuth == BiometricManager.BIOMETRIC_SUCCESS);
+            ret.put("available", strongAvailable);
+            ret.put("deviceBiometricAvailable", deviceAvailable);
+            ret.put("status", canAnyAuth);
+            ret.put("strongStatus", canStrongAuth);
             ret.put("biometryType", "fingerprint");
-            ret.put("noneEnrolled", canAuth == BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED);
-            if (!available) {
-                ret.put("reason", getUnavailableReasonBn(canAuth));
+            ret.put("noneEnrolled", canAnyAuth == BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED);
+            if (!deviceAvailable) {
+                ret.put("reason", getUnavailableReasonBn(canAnyAuth));
+            } else if (!strongAvailable) {
+                ret.put("reason", getUnavailableReasonBn(canStrongAuth));
             }
             call.resolve(ret);
         } catch (Exception e) {
             ret.put("available", false);
+            ret.put("deviceBiometricAvailable", false);
             ret.put("error", e.getMessage());
-            ret.put("reason", "ডিভাইসের ফিঙ্গারপ্রিন্ট সেন্সর পরীক্ষা করা যায়নি। পিন ব্যবহার করুন।");
+            ret.put("reason", "এই ফোনে ফিঙ্গারপ্রিন্ট সুবিধা পাওয়া যায়নি। PIN ব্যবহার করুন।");
             call.resolve(ret);
         }
+    }
+
+    @PluginMethod
+    public void verifyDeviceBiometric(PluginCall call) {
+        String title = call.getString("title", "আঙুল দিয়ে খুলুন");
+        String subtitle = call.getString("subtitle", "ফোনের ফিঙ্গারপ্রিন্ট সেন্সরে আঙুল দিন");
+        String negativeText = call.getString("negativeText", "PIN ব্যবহার করুন");
+
+        BiometricManager biometricManager = BiometricManager.from(getContext());
+        int canAuth = biometricManager.canAuthenticate(ANY_BIOMETRIC_AUTH);
+        if (canAuth != BiometricManager.BIOMETRIC_SUCCESS) {
+            JSObject ret = new JSObject();
+            ret.put("verified", false);
+            ret.put("unsupported", true);
+            ret.put("noneEnrolled", canAuth == BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED);
+            ret.put("message", canAuth == BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED
+                    ? "এই ফোনে কোনো ফিঙ্গারপ্রিন্ট সেট করা নেই। PIN ব্যবহার করুন।"
+                    : "এই ফোনে ফিঙ্গারপ্রিন্ট সেন্সর পাওয়া যায়নি। PIN ব্যবহার করুন।");
+            call.resolve(ret);
+            return;
+        }
+
+        if (!(getBridge().getActivity() instanceof FragmentActivity)) {
+            JSObject ret = new JSObject();
+            ret.put("verified", false);
+            ret.put("unsupported", true);
+            ret.put("message", "এই ফোনে ফিঙ্গারপ্রিন্ট চালু করা যায়নি। PIN ব্যবহার করুন।");
+            call.resolve(ret);
+            return;
+        }
+
+        final boolean[] settled = new boolean[]{false};
+
+        getBridge().getActivity().runOnUiThread(() -> {
+            try {
+                BiometricPrompt.PromptInfo promptInfo = new BiometricPrompt.PromptInfo.Builder()
+                        .setTitle(title)
+                        .setSubtitle(subtitle)
+                        .setNegativeButtonText(negativeText)
+                        .setAllowedAuthenticators(ANY_BIOMETRIC_AUTH)
+                        .build();
+
+                BiometricPrompt biometricPrompt = new BiometricPrompt(
+                        (FragmentActivity) getBridge().getActivity(),
+                        ContextCompat.getMainExecutor(getContext()),
+                        new BiometricPrompt.AuthenticationCallback() {
+                            @Override
+                            public void onAuthenticationError(int errorCode, @NonNull CharSequence errString) {
+                                super.onAuthenticationError(errorCode, errString);
+                                if (settled[0]) return;
+                                settled[0] = true;
+                                boolean usePin = (errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON);
+                                boolean cancelled = usePin
+                                        || errorCode == BiometricPrompt.ERROR_USER_CANCELED
+                                        || errorCode == BiometricPrompt.ERROR_CANCELED;
+                                boolean noHardware = errorCode == BiometricPrompt.ERROR_NO_BIOMETRICS
+                                        || errorCode == BiometricPrompt.ERROR_HW_NOT_PRESENT
+                                        || errorCode == BiometricPrompt.ERROR_HW_UNAVAILABLE;
+                                JSObject errRet = new JSObject();
+                                errRet.put("verified", false);
+                                errRet.put("usePin", usePin);
+                                errRet.put("cancelled", cancelled);
+                                errRet.put("unsupported", noHardware);
+                                errRet.put("errorCode", errorCode);
+                                if (usePin) {
+                                    errRet.put("message", "PIN ব্যবহার করুন।");
+                                } else if (noHardware) {
+                                    errRet.put("message", "এই ফোনে ফিঙ্গারপ্রিন্ট সুবিধা পাওয়া যায়নি। PIN ব্যবহার করুন।");
+                                } else if (cancelled) {
+                                    errRet.put("message", "ফিঙ্গারপ্রিন্ট যাচাই বাতিল হয়েছে। আবার চেষ্টা করুন অথবা PIN ব্যবহার করুন।");
+                                } else {
+                                    errRet.put("message", "ফিঙ্গারপ্রিন্ট মেলেনি। আবার চেষ্টা করুন অথবা PIN ব্যবহার করুন।");
+                                }
+                                call.resolve(errRet);
+                            }
+
+                            @Override
+                            public void onAuthenticationSucceeded(@NonNull BiometricPrompt.AuthenticationResult result) {
+                                super.onAuthenticationSucceeded(result);
+                                if (settled[0]) return;
+                                settled[0] = true;
+                                JSObject ret = new JSObject();
+                                ret.put("verified", true);
+                                call.resolve(ret);
+                            }
+
+                            @Override
+                            public void onAuthenticationFailed() {
+                                super.onAuthenticationFailed();
+                            }
+                        });
+
+                biometricPrompt.authenticate(promptInfo);
+            } catch (Exception e) {
+                if (settled[0]) return;
+                settled[0] = true;
+                JSObject errRet = new JSObject();
+                errRet.put("verified", false);
+                errRet.put("unsupported", true);
+                errRet.put("message", "এই ফোনে ফিঙ্গারপ্রিন্ট চালু করা যায়নি। PIN ব্যবহার করুন।");
+                call.resolve(errRet);
+            }
+        });
     }
 
     @PluginMethod

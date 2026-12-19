@@ -1,6 +1,24 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { User, Transaction, AppConfig, SAMITY_MONTHS, SAMITY_YEARS, SAMITY_QUARTERLY_MONTHS, MemberNominee, getUniquePaidMonthsCount, normalizePaidMonthsArray, getEffectiveBalance, getEffectivePaidMonthsList, getCurrentSamityMonthKey } from '../types';
-import { processUserSamitySavingsAutoDeduction, getUnpaidSamityMonths, isUserMonthPaid, calculateSamityFine, calculateOverdueDaysAndFine, getMemberSamitySummary, memberPaySamityDueFine, getUserMonthlyInstallmentRate, getUserQuarterlyInstallmentRate, isUserQuarterlyPaid, processQuarterlyInstallmentPayment, processMultipleQuarterlyInstallmentsPayment, getMemberSamityStartYearMonth } from '../lib/samitySavingsEngine';
+import {
+  processUserSamitySavingsAutoDeduction,
+  getUnpaidSamityMonths,
+  isUserMonthPaid,
+  calculateSamityFine,
+  calculateOverdueDaysAndFine,
+  getMemberSamitySummary,
+  memberPaySamityDueFine,
+  getUserMonthlyInstallmentRate,
+  getUserQuarterlyInstallmentRate,
+  isUserQuarterlyPaid,
+  processQuarterlyInstallmentPayment,
+  processMultipleQuarterlyInstallmentsPayment,
+  getMemberSamityStartYearMonth,
+  isYearMonthlyRateLockedByMember,
+  memberSetYearlySavingsRate,
+  getPaidMonthAmountForUser,
+  buildPreservedYearlyTargetsMap
+} from '../lib/samitySavingsEngine';
 import { db } from '../lib/firebase';
 import SamityAdmin from './SamityAdmin';
 import SamityInvestmentsView from './SamityInvestmentsView';
@@ -35,6 +53,7 @@ import {
   ChevronLeft,
   ChevronRight,
   TrendingUp,
+  TrendingDown,
   PiggyBank,
   FileText,
   Users,
@@ -80,7 +99,8 @@ import {
   PlusCircle,
   PhoneCall,
   ShieldAlert,
-  Zap
+  Zap,
+  Pencil
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { normalizePhoneNumber, findUserInFirestoreByPhone, getMembershipCategory } from '../lib/memberUtils';
@@ -178,6 +198,9 @@ export const SamityScreen = React.memo(function SamityScreen({
     if (customAlert) { setCustomAlert(null); return true; }
     if (isReceiptOpen) { setIsReceiptOpen(false); return true; }
     if (showExtraInvestModal) { setShowExtraInvestModal(false); return true; }
+    if (showYearlyRateModal) { setShowYearlyRateModal(false); return true; }
+    if (showYearlyRateInfoModal) { setShowYearlyRateInfoModal(false); return true; }
+    if (showProfitLossModal) { setShowProfitLossModal(false); return true; }
     if (showFineDetailModal) { setShowFineDetailModal(false); return true; }
     if (samityPinPrompt !== 'none') { setSamityPinPrompt('none'); return true; }
     if (activeTopModal !== 'none') { setActiveTopModal('none'); return true; }
@@ -858,6 +881,11 @@ export const SamityScreen = React.memo(function SamityScreen({
   const [trackerSelectedYear, setTrackerSelectedYear] = useState<number>(new Date().getFullYear() > 2050 ? 2050 : Math.max(2026, new Date().getFullYear()));
   const unpaidQuarters = SAMITY_QUARTERLY_MONTHS.filter(q => !isUserQuarterlyPaid(activeTarget, trackerSelectedYear, q.id));
   const [show2050CalendarModal, setShow2050CalendarModal] = useState(false);
+  const [showYearlyRateModal, setShowYearlyRateModal] = useState(false);
+  const [yearlyRateInput, setYearlyRateInput] = useState('1000');
+  const [yearlyRateSaving, setYearlyRateSaving] = useState(false);
+  const [showYearlyRateInfoModal, setShowYearlyRateInfoModal] = useState(false);
+  const [showProfitLossModal, setShowProfitLossModal] = useState(false);
 
   const SAMITY_YEARS = Array.from({ length: 2050 - 2026 + 1 }, (_, i) => 2026 + i);
 
@@ -923,7 +951,7 @@ export const SamityScreen = React.memo(function SamityScreen({
     const curMonthObj = SAMITY_MONTHS[nowDate.getMonth()];
     const payYear = isAdminActor ? (selectedPayMonth.year || trackerSelectedYear) : curYear;
     const payMonthObj = isAdminActor ? selectedPayMonth : { ...curMonthObj, year: curYear };
-    const targetAmt = targetMonthlyRate;
+    const targetAmt = getUserMonthlyInstallmentRate(effectiveUser, payYear);
     const yearMonthKey = `${payYear}-${payMonthObj.id}`;
     if (!isAdminActor && (selectedPayMonth.year !== curYear || selectedPayMonth.id !== curMonthObj.id)) {
       setCustomAlert({
@@ -965,7 +993,7 @@ export const SamityScreen = React.memo(function SamityScreen({
         }
         const freshData = uSnap.data() as User;
         const liveBal = getEffectiveBalance(freshData);
-        const liveTargetRate = getUserMonthlyInstallmentRate(freshData) || targetAmt;
+        const liveTargetRate = getUserMonthlyInstallmentRate(freshData, payYear) || targetAmt;
         const existingFines = Array.isArray(freshData.samityPaidFines) ? [...freshData.samityPaidFines] : [];
         const existingFrozen = Array.isArray(freshData.samityFrozenFines) ? [...freshData.samityFrozenFines] : [];
         const hasFineAlreadyPaid = existingFines.some((f) => String(f.monthKey || '').toLowerCase() === yearMonthKey.toLowerCase());
@@ -989,7 +1017,11 @@ export const SamityScreen = React.memo(function SamityScreen({
         const existingPaid = Array.isArray(freshData.samityPaidMonths) ? freshData.samityPaidMonths : [];
         const currentSavings = Number(freshData.savings) || 0;
 
-        const updatedPaid = normalizePaidMonthsArray([...existingPaid, yearMonthKey], currentSavings + liveTargetRate, liveTargetRate);
+        const updatedPaid = normalizePaidMonthsArray([...existingPaid, yearMonthKey]);
+        const updatedPaidAmounts: Record<string, number> = {
+          ...(freshData.samityPaidMonthAmounts || {}),
+          [yearMonthKey]: liveTargetRate
+        };
         const newSavings = currentSavings + liveTargetRate;
         const newMainBal = Math.max(0, liveBal - totalToDeduct);
         const nowIso = new Date().toISOString();
@@ -1000,6 +1032,7 @@ export const SamityScreen = React.memo(function SamityScreen({
           savings: newSavings,
           dpsBalance: newSavings,
           samityPaidMonths: updatedPaid,
+          samityPaidMonthAmounts: updatedPaidAmounts,
           updatedAt: nowIso
         };
 
@@ -1563,11 +1596,15 @@ export const SamityScreen = React.memo(function SamityScreen({
     setOwnerUpgrading(true);
     try {
       const nowIso = new Date().toISOString();
+      const curYr = new Date().getFullYear();
+      const preservedTargets = buildPreservedYearlyTargetsMap(effectiveUser, curYr);
+      preservedTargets[String(curYr)] = 5000;
       const userRef = doc(db, 'users', user.uid);
 
       await updateDoc(userRef, {
         memberCategory: 'owner',
         monthlySavingsTarget: 5000,
+        yearlySavingsTargets: preservedTargets,
         categoryUpgradeDate: nowIso,
         updatedAt: serverTimestamp()
       });
@@ -1833,11 +1870,15 @@ export const SamityScreen = React.memo(function SamityScreen({
     setShareholderUpgrading(true);
     try {
       const nowIso = new Date().toISOString();
+      const curYr = new Date().getFullYear();
+      const preservedTargets = buildPreservedYearlyTargetsMap(effectiveUser, curYr);
+      preservedTargets[String(curYr)] = 3000;
       const userRef = doc(db, 'users', user.uid);
 
       await updateDoc(userRef, {
         memberCategory: 'shareholder',
         monthlySavingsTarget: 3000,
+        yearlySavingsTargets: preservedTargets,
         categoryUpgradeDate: nowIso,
         updatedAt: serverTimestamp()
       });
@@ -1911,10 +1952,13 @@ export const SamityScreen = React.memo(function SamityScreen({
     setInvestorUpgrading(true);
     try {
       const nowIso = new Date().toISOString();
+      const curYr = new Date().getFullYear();
+      const preservedTargets = buildPreservedYearlyTargetsMap(effectiveUser, curYr);
       const userRef = doc(db, 'users', user.uid);
 
       await updateDoc(userRef, {
         memberCategory: 'investor',
+        yearlySavingsTargets: preservedTargets,
         categoryUpgradeDate: nowIso,
         updatedAt: serverTimestamp()
       });
@@ -2706,34 +2750,17 @@ export const SamityScreen = React.memo(function SamityScreen({
   const userProfits = effectiveUser.profitsBalance !== undefined ? effectiveUser.profitsBalance : 0;
   const userSavings = Number(effectiveUser.savings !== undefined ? effectiveUser.savings : effectiveUser.dpsBalance) || 0;
   
-  const targetMonthlyRate = getUserMonthlyInstallmentRate(effectiveUser);
+  const targetMonthlyRate = getUserMonthlyInstallmentRate(effectiveUser, trackerSelectedYear);
   const targetQuarterlyRate = getUserQuarterlyInstallmentRate(effectiveUser);
 
-  // Reconciled effective paid months strictly verified against actual savings deposits
+  // Explicit paid months without savings/rate division truncation
   const effectivePaidMonths = useMemo(() => {
-    return getEffectivePaidMonthsList(
-      effectiveUser?.samityPaidMonths || [],
-      userSavings,
-      targetMonthlyRate
-    );
-  }, [effectiveUser?.samityPaidMonths, userSavings, targetMonthlyRate]);
+    return getEffectivePaidMonthsList(effectiveUser?.samityPaidMonths || []);
+  }, [effectiveUser?.samityPaidMonths]);
 
-  // Custom Helper to verify if a month is marked paid based on mathematical reconciliation
+  // Custom Helper to verify if a month is marked paid on target member (supports activeTarget / effectiveUser)
   const checkIsMonthPaid = (mId: string, yr: number, _idx?: number): boolean => {
-    const cleanId = (mId || '').toLowerCase().trim();
-    const yearKey = `${yr}-${cleanId}`;
-    const yearKeyAlt = `${yr}_${cleanId}`;
-    if (effectivePaidMonths.includes(yearKey) || effectivePaidMonths.includes(yearKeyAlt)) return true;
-    if (yr === 2026 && (effectivePaidMonths.includes(cleanId) || effectivePaidMonths.includes(`2026-${cleanId}`))) return true;
-
-    const mIdx = _idx !== undefined ? _idx : SAMITY_MONTHS.findIndex(m => m.id === cleanId);
-    if (mIdx >= 0) {
-      const mNum = mIdx + 1;
-      const mNumPad = mNum < 10 ? `0${mNum}` : `${mNum}`;
-      if (effectivePaidMonths.includes(`${yr}-${mNum}`) || effectivePaidMonths.includes(`${yr}-${mNumPad}`)) return true;
-      if (yr === 2026 && (effectivePaidMonths.includes(`${mNum}`) || effectivePaidMonths.includes(`${mNumPad}`))) return true;
-    }
-    return false;
+    return isUserMonthPaid(activeTarget || effectiveUser, yr, mId, _idx);
   };
 
   // Strict Integrity Policy: NEVER auto-mutate or auto-write samityPaidMonths in the background!
@@ -2741,7 +2768,14 @@ export const SamityScreen = React.memo(function SamityScreen({
 
   const uniquePaidCount = effectivePaidMonths.length;
 
-  const calcSavingsFromMonths = userSavings > 0 ? userSavings : (uniquePaidCount * targetMonthlyRate);
+  const topSamitySummary = useMemo(
+    () => getMemberSamitySummary(effectiveUser, appConfig, trackerSelectedYear),
+    [effectiveUser, appConfig, trackerSelectedYear]
+  );
+
+  const calcSavingsFromMonths = topSamitySummary.lifetimeRegularSavings > 0
+    ? topSamitySummary.lifetimeRegularSavings
+    : (userSavings > 0 ? userSavings : (uniquePaidCount * targetMonthlyRate));
 
   // Compute dynamic stats from user transaction histories to prevent hardcoded leaks
   const currentMonthDeposits = userTxHistory
@@ -3241,22 +3275,27 @@ export const SamityScreen = React.memo(function SamityScreen({
   const handleUpdateMonthlyInvestment = async () => {
     setFormError('');
     setFormSuccess('');
-    
+
     if (selectedInvestmentAmount < 500) {
       setFormError('⚠️ BNB কোম্পানি ইনভেস্টর সেকশনে সর্বনিম্ন ইনভেস্টমেন্ট ৳৫০০ টাকা হতে হবে।');
       return;
     }
-    
+
     setActionLoading(true);
     try {
-      const userRef = doc(db, 'users', user.uid);
-      await updateDoc(userRef, {
-        monthlySavingsTarget: selectedInvestmentAmount
+      const res = await memberSetYearlySavingsRate({
+        user: effectiveUser,
+        year: trackerSelectedYear,
+        monthlyRate: selectedInvestmentAmount
       });
-      setFormSuccess(`সফল! আপনার মাসিক সঞ্চয় লক্ষ্য ৳${selectedInvestmentAmount.toLocaleString('bn-BD')} BDT নির্ধারণ করা হয়েছে।`);
-      syncLiveProfile();
+      if (!res.success) {
+        setFormError(res.message);
+        return;
+      }
+      setFormSuccess(res.message);
+      await syncLiveProfile();
     } catch (e: any) {
-      setFormError('লক্ষ্য আপডেট করতে সমস্যা হয়েছে: ' + e.message);
+      setFormError('লক্ষ্য আপডেট করতে সমস্যা হয়েছে: ' + (e?.message || 'অজানা ত্রুটি'));
     } finally {
       setActionLoading(false);
     }
@@ -3907,6 +3946,9 @@ export const SamityScreen = React.memo(function SamityScreen({
           <div className="flex items-center gap-2">
             <UnifiedBackButton
               onClick={() => {
+                if (showYearlyRateModal) { setShowYearlyRateModal(false); return; }
+                if (showYearlyRateInfoModal) { setShowYearlyRateInfoModal(false); return; }
+                if (showProfitLossModal) { setShowProfitLossModal(false); return; }
                 if (show2050CalendarModal) { setShow2050CalendarModal(false); return; }
                 if (showDeactivateModal) { setShowDeactivateModal(false); return; }
                 if (showHelplineModal) { setShowHelplineModal(false); return; }
@@ -3988,19 +4030,35 @@ export const SamityScreen = React.memo(function SamityScreen({
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1">
+            {/* Lifetime Cumulative Samity Balance Pill (Monthly Installments + All Extra Project Investments) */}
+            <button
+              type="button"
+              onClick={() => setShow2050CalendarModal(true)}
+              className="flex items-center gap-1 px-1.5 py-0.5 bg-black/25 hover:bg-black/35 border border-amber-300/40 rounded-full transition cursor-pointer select-none text-left shrink-0"
+              title="যোগদানের পর থেকে সকল বছরের মোট কিস্তি + এক্সট্রা প্রজেক্ট ইনভেস্ট"
+            >
+              <span className="w-3.5 h-3.5 rounded-full bg-amber-500 text-slate-950 flex items-center justify-center text-[8px] font-black shrink-0">🏦</span>
+              <div className="flex flex-col leading-none">
+                <span className="text-[6px] uppercase tracking-wider text-amber-200 font-extrabold">মোট সঞ্চয়</span>
+                <span className="text-[9.5px] font-bold font-mono text-white">
+                  ৳{topSamitySummary.lifetimeTotalWithInvest.toLocaleString('bn-BD')}
+                </span>
+              </div>
+            </button>
+
             <div 
               onClick={() => {
                 syncLiveProfile();
                 fetchUserTransactions();
               }}
-              className="flex items-center gap-1 px-2 py-0.5 bg-black/20 hover:bg-black/30 border border-white/20 rounded-full transition cursor-pointer select-none text-left shrink-0"
+              className="flex items-center gap-1 px-1.5 py-0.5 bg-black/20 hover:bg-black/30 border border-white/20 rounded-full transition cursor-pointer select-none text-left shrink-0"
               title="মেইন ব্যালেন্স রিফ্রেশ করতে ট্যাপ করুন"
             >
               <span className="w-3.5 h-3.5 rounded-full bg-emerald-600 text-white flex items-center justify-center text-[9px] font-sans font-black shrink-0">৳</span>
               <div className="flex flex-col leading-none">
-                <span className="text-[6.5px] uppercase tracking-wider text-emerald-200 font-extrabold">মেইন ব্যালেন্স</span>
-                <span className="text-[10px] font-bold font-mono text-white">
+                <span className="text-[6px] uppercase tracking-wider text-emerald-200 font-extrabold">মেইন ব্যালেন্স</span>
+                <span className="text-[9.5px] font-bold font-mono text-white">
                   ৳{(user.balance || 0).toLocaleString('bn-BD')}
                 </span>
               </div>
@@ -4712,13 +4770,46 @@ export const SamityScreen = React.memo(function SamityScreen({
                   </select>
                 </div>
 
-                {/* Selected Year Title Banner */}
-                <div className="flex items-center justify-between text-[9px] font-bold text-slate-700 px-0.5">
-                  <span>📅 <strong>{trackerSelectedYear} সালের</strong> সঞ্চয় কিস্তি তালিকা ({trackerSelectedYear === new Date().getFullYear() ? 'চলতি বছর' : '2050 লক্ষ্য'})</span>
-                  <span className="text-[8.5px] text-emerald-800 font-mono font-black bg-emerald-100/80 px-1 py-0.2 rounded border border-emerald-200">
-                    মাসিক: ৳{targetMonthlyRate.toLocaleString('bn-BD')}
-                  </span>
-                </div>
+                {/* Selected Year Title Banner + Member 1-Time Yearly Rate Setting */}
+                {(() => {
+                  const selectedYearRate = getUserMonthlyInstallmentRate(activeTarget, trackerSelectedYear);
+                  const isOwnAccount = !activeTarget || activeTarget.uid === effectiveUser.uid;
+                  const isYearLocked = isYearMonthlyRateLockedByMember(effectiveUser, trackerSelectedYear);
+                  return (
+                    <div className="flex items-center justify-between gap-1 text-[9px] font-bold text-slate-700 px-0.5 flex-wrap">
+                      <span>📅 <strong>{trackerSelectedYear} সালের</strong> সঞ্চয় কিস্তি ({trackerSelectedYear === new Date().getFullYear() ? 'চলতি বছর' : `${trackerSelectedYear} পরিকল্পনা`})</span>
+                      <div className="flex items-center gap-1">
+                        <span className="text-[8.5px] text-emerald-800 font-mono font-black bg-emerald-100/80 px-1.5 py-0.5 rounded border border-emerald-200">
+                          মাসিক: ৳{selectedYearRate.toLocaleString('bn-BD')}
+                        </span>
+                        {isOwnAccount && (
+                          isYearLocked ? (
+                            <button
+                              type="button"
+                              onClick={() => setShowYearlyRateInfoModal(true)}
+                              className="inline-flex items-center gap-0.5 text-[8px] font-black bg-slate-200/80 hover:bg-slate-200 text-slate-700 px-1.5 py-0.5 rounded border border-slate-300 cursor-pointer transition"
+                              title="সদস্য হিসেবে এই বছরের কিস্তি একবার সেট করা হয়েছে"
+                            >
+                              <Lock className="w-2.5 h-2.5" /> {trackerSelectedYear} নির্ধারিত
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setYearlyRateInput(String(selectedYearRate));
+                                setShowYearlyRateModal(true);
+                              }}
+                              className="inline-flex items-center gap-0.5 text-[8px] font-black bg-amber-500 hover:bg-amber-600 text-slate-950 px-1.5 py-0.5 rounded border border-amber-600/40 cursor-pointer transition shadow-3xs"
+                              title={`${trackerSelectedYear} সালের জানুয়ারি–ডিসেম্বর মাসের কিস্তি ১ বার সেট করুন`}
+                            >
+                              <Pencil className="w-2.5 h-2.5" /> {trackerSelectedYear} কিস্তি সেট (১ বার)
+                            </button>
+                          )
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* 12-Month Payment Matrix Grid - Tight Height & Crisp */}
                 <div className="grid grid-cols-4 sm:grid-cols-6 gap-1">
@@ -4726,12 +4817,14 @@ export const SamityScreen = React.memo(function SamityScreen({
                     const nowCal = new Date();
                     const calYear = nowCal.getFullYear();
                     const calMonthIdx = nowCal.getMonth();
-                    const startYM = getMemberSamityStartYearMonth(effectiveUser);
+                    const startYM = getMemberSamityStartYearMonth(activeTarget || effectiveUser);
                     const startOrd = startYM ? (startYM.year * 12 + startYM.monthIdx) : 0;
 
                     return SAMITY_MONTHS.map((m, idx) => {
-                      const targetMonthly = targetMonthlyRate;
                       const isPaid = checkIsMonthPaid(m.id, trackerSelectedYear, idx);
+                      const monthPaidAmt = isPaid
+                        ? getPaidMonthAmountForUser(activeTarget || effectiveUser, trackerSelectedYear, m.id, idx)
+                        : getUserMonthlyInstallmentRate(activeTarget || effectiveUser, trackerSelectedYear);
                       const monthOrd = trackerSelectedYear * 12 + idx;
                       const isBeforeJoin = Boolean(startYM && monthOrd < startOrd);
                       const isCurrentMonth = trackerSelectedYear === calYear && idx === calMonthIdx;
@@ -4745,7 +4838,7 @@ export const SamityScreen = React.memo(function SamityScreen({
                             if (isPaid) {
                               setCustomAlert({
                                 title: `✅ ${m.name} ${trackerSelectedYear} সঞ্চয় পরিশোধিত`,
-                                message: `আপনি ইতিমধ্যে ${m.name} ${trackerSelectedYear} সালের সমবায় সঞ্চয় কিস্তি ৳${targetMonthly.toLocaleString('bn-BD')} টাকা সফলভাবে জমা দিয়েছেন।`
+                                message: `আপনি ইতিমধ্যে ${m.name} ${trackerSelectedYear} সালের সমবায় সঞ্চয় কিস্তি ৳${monthPaidAmt.toLocaleString('bn-BD')} টাকা সফলভাবে জমা দিয়েছেন।`
                               });
                               return;
                             }
@@ -4803,7 +4896,7 @@ export const SamityScreen = React.memo(function SamityScreen({
                         🚀 <strong>{trackerSelectedYear} সালের</strong> ঐচ্ছিক প্রজেক্ট ইনভেস্টমেন্ট (বছরে ৪ বার যত ইচ্ছা)
                       </span>
                       <span className="text-[7.5px] bg-amber-600 text-white px-1.5 py-0.2 rounded-full font-bold">
-                        ঐচ্ছিক / যত ইচ্ছা পরিমাণ
+                        {trackerSelectedYear === new Date().getFullYear() ? 'চলতি বছর • ঐচ্ছিক' : 'ঐচ্ছিক / যত ইচ্ছা পরিমাণ'}
                       </span>
                       {quarterTargetMember && (
                         <span className="text-[7.5px] bg-emerald-700 text-white px-1.5 py-0.2 rounded font-black shadow-3xs">
@@ -4940,40 +5033,61 @@ export const SamityScreen = React.memo(function SamityScreen({
                   </div>
                 </div>
 
-            {/* 💚 বাম পাশে: সমিতির সর্বমোট জমা (ইনভেস্ট সহ) | 🔴 ডান পাশে: বকেয়া ও বিলম্ব জরিমানা (১৫ তারিখের পর হাজারে ১ টাকা/দিন) */}
+            {/* 💚 বাম পাশে: নির্বাচিত বছরের সমিতি সঞ্চয় + লাভ/লস | 🔴 ডান পাশে: বকেয়া ও বিলম্ব জরিমানা */}
             {(() => {
-              const samitySum = getMemberSamitySummary(activeTarget || effectiveUser, appConfig);
+              const samitySum = getMemberSamitySummary(activeTarget || effectiveUser, appConfig, trackerSelectedYear);
+              const yrSum = samitySum.selectedYearSummary;
+              const plSum = samitySum.profitLossSummary;
               return (
                 <div className="grid grid-cols-2 gap-2 text-left">
-                  {/* Left Green Card: Total Samity Deposit including Extra Investments */}
+                  {/* Left Green Card: Selected Year Samity Balance + Profit / Loss Trigger */}
                   <div className="bg-gradient-to-br from-emerald-50 via-green-50 to-teal-50 border-2 border-emerald-500 rounded-2xl p-2.5 shadow-xs flex flex-col justify-between space-y-1.5">
                     <div className="flex items-center justify-between gap-1">
                       <span className="text-[9px] sm:text-[10px] font-black text-emerald-900 leading-tight">
-                        💚 সমিতির মোট জমা (ইনভেস্ট সহ)
+                        💚 {trackerSelectedYear} সালের সঞ্চয় জমা
                       </span>
                       <span className="text-[7.5px] font-black bg-emerald-600 text-white px-1.5 py-0.5 rounded-full shrink-0">
-                        মোট পুঁজি
+                        {trackerSelectedYear} সাল
                       </span>
                     </div>
 
                     <div>
                       <div className="text-base sm:text-lg font-black font-mono tabular-nums text-emerald-950 leading-none">
-                        ৳{samitySum.totalDepositWithInvest.toLocaleString('bn-BD')}
+                        ৳{yrSum.yearTotalDeposit.toLocaleString('bn-BD')}
                       </div>
                       <p className="text-[8px] font-bold text-emerald-700 mt-1">
-                        মাসিক কিস্তি: ৳{samitySum.monthlyRate.toLocaleString('bn-BD')}/মাস
+                        {trackerSelectedYear} মাসিক কিস্তি: ৳{yrSum.yearMonthlyRate.toLocaleString('bn-BD')}/মাস
                       </p>
                     </div>
 
                     <div className="bg-white/85 border border-emerald-200 rounded-lg px-1.5 py-1 space-y-0.5 text-[8px] sm:text-[8.5px] font-bold">
                       <div className="flex items-center justify-between text-slate-700">
-                        <span>সঞ্চয় জমা:</span>
-                        <span className="font-mono font-black text-emerald-800">৳{samitySum.regularSavingsOnly.toLocaleString('bn-BD')}</span>
+                        <span>সঞ্চয় জমা ({trackerSelectedYear}):</span>
+                        <span className="font-mono font-black text-emerald-800">৳{yrSum.yearRegularSavings.toLocaleString('bn-BD')}</span>
                       </div>
                       <div className="flex items-center justify-between text-slate-700">
-                        <span>এক্সট্রা ইনভেস্ট:</span>
-                        <span className="font-mono font-black text-amber-700">৳{samitySum.totalExtraInvest.toLocaleString('bn-BD')}</span>
+                        <span>এক্সট্রা ইনভেস্ট ({trackerSelectedYear}):</span>
+                        <span className="font-mono font-black text-amber-700">৳{yrSum.yearExtraInvest.toLocaleString('bn-BD')}</span>
                       </div>
+                      <button
+                        type="button"
+                        onClick={() => setShowProfitLossModal(true)}
+                        className="w-full flex items-center justify-between pt-0.5 mt-0.5 border-t border-emerald-100 hover:bg-emerald-50/80 rounded px-0.5 cursor-pointer transition text-left"
+                        title="প্রজেক্টভিত্তিক লাভ ও লসের বিস্তারিত হিসাব দেখুন"
+                      >
+                        <span className="text-slate-700 flex items-center gap-0.5">
+                          লাভ / লস <span className="text-[7px] text-emerald-700 underline">দেখুন→</span>
+                        </span>
+                        <span className={`font-mono font-black ${
+                          plSum.netProfitLoss > 0
+                            ? 'text-emerald-700'
+                            : plSum.netProfitLoss < 0
+                              ? 'text-rose-700'
+                              : 'text-slate-600'
+                        }`}>
+                          {plSum.netProfitLoss > 0 ? '+' : plSum.netProfitLoss < 0 ? '-' : ''}৳{Math.abs(plSum.netProfitLoss).toLocaleString('bn-BD')}
+                        </span>
+                      </button>
                     </div>
                   </div>
 
@@ -5273,19 +5387,32 @@ export const SamityScreen = React.memo(function SamityScreen({
               )}
             </div>
 
-            {/* 1. Fixed Investment amount card */}
+            {/* 1. Fixed Investment amount card (Per-Year Rate + 1-Time Member Lock) */}
             <div className="bg-white border border-slate-150 p-4.5 rounded-3xl space-y-3.5 shadow-3xs text-left">
-              <div className="flex justify-between items-center">
+              <div className="flex justify-between items-center gap-2">
                 <span className="text-[10px] font-extrabold text-teal-600 uppercase tracking-widest block">
-                  {appConfig?.samityPolicyConfig?.fixedAmountTitle || '1. নির্ধারিত মাসিক বিনিয়োগের পরিমাণ'}
+                  {appConfig?.samityPolicyConfig?.fixedAmountTitle || `1. ${trackerSelectedYear} সালের নির্ধারিত মাসিক বিনিয়োগ`}
                 </span>
-                <span className="text-[9.5px] bg-slate-100 border border-slate-200 text-slate-500 font-bold px-2 py-0.5 rounded-md flex items-center gap-1 uppercase">
-                  🔒 Locked
-                </span>
+                {isYearMonthlyRateLockedByMember(effectiveUser, trackerSelectedYear) ? (
+                  <span className="text-[9.5px] bg-slate-100 border border-slate-200 text-slate-600 font-bold px-2 py-0.5 rounded-md flex items-center gap-1 uppercase shrink-0">
+                    🔒 {trackerSelectedYear} নির্ধারিত
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setYearlyRateInput(String(targetMonthlyRate));
+                      setShowYearlyRateModal(true);
+                    }}
+                    className="text-[9.5px] bg-amber-500 hover:bg-amber-600 text-slate-950 font-black px-2 py-0.5 rounded-md flex items-center gap-1 cursor-pointer shrink-0"
+                  >
+                    ✏️ {trackerSelectedYear} কিস্তি সেট (১ বার)
+                  </button>
+                )}
               </div>
               <div className="p-3 bg-slate-50 border border-slate-100 rounded-2xl flex items-center justify-between">
                 <div>
-                  <span className="text-[10px] text-slate-400 block font-bold uppercase">নির্ধারিত মাসিক কিস্তি</span>
+                  <span className="text-[10px] text-slate-400 block font-bold uppercase">{trackerSelectedYear} সালের মাসিক কিস্তি (জানু–ডিসে)</span>
                   <span className="font-sans text-lg font-black text-slate-800">৳ {targetMonthlyRate.toLocaleString('bn-BD')} <span className="text-xs text-slate-500 font-normal">BDT</span></span>
                 </div>
                 <div className="w-9 h-9 rounded-xl bg-teal-50 text-teal-600 flex items-center justify-center">
@@ -5293,7 +5420,7 @@ export const SamityScreen = React.memo(function SamityScreen({
                 </div>
               </div>
               <p className="text-[10.5px] text-slate-500 leading-normal font-sans">
-                {appConfig?.samityPolicyConfig?.fixedAmountNote || '💡 অ্যাকাউন্ট খোলার সময় আপনার নির্বাচিত এই কিস্তির পরিমাণ স্থায়ী। এটি সাধারণ ব্যবহারকারী নিজে পরিবর্তন করতে পারবেন না। প্রয়োজনে পরিবর্তন করার জন্য এডমিন প্যানেলের মাধ্যমে প্রধান কার্যালয়ের সাথে যোগাযোগ করুন।'}
+                💡 প্রতি বছরের (জানুয়ারি থেকে ডিসেম্বর) জন্য সদস্য নিজে একবারই মাসিক কিস্তির হার নির্ধারণ করতে পারবেন। নতুন বছরের কিস্তি পরিবর্তন করলে আগের বছরের পরিশোধিত হিসাব ও জমার কোনো পরিবর্তন হয় না। জরুরি প্রয়োজনে এডমিন প্যানেল থেকে কিস্তির হার পরিবর্তন করা যায়।
               </p>
             </div>
 
@@ -7032,14 +7159,15 @@ export const SamityScreen = React.memo(function SamityScreen({
 
                 {(() => {
                   const payYearModal = selectedPayMonth.year || trackerSelectedYear;
+                  const modalYearRate = getUserMonthlyInstallmentRate(effectiveUser, payYearModal);
                   const yearMonthKeyModal = `${payYearModal}-${selectedPayMonth.id}`;
                   const fineAlreadyPaid = Array.isArray(effectiveUser?.samityPaidFines) &&
                     effectiveUser.samityPaidFines.some((f) => String(f.monthKey || '').toLowerCase() === yearMonthKeyModal.toLowerCase());
                   const overdueModal = fineAlreadyPaid
-                    ? { daysLate: 0, fineAmount: 0, dailyRate: Math.max(1, Math.round(targetMonthlyRate / 1000)) }
+                    ? { daysLate: 0, fineAmount: 0, dailyRate: Math.max(1, Math.round(modalYearRate / 1000)) }
                     : calculateOverdueDaysAndFine(payYearModal, selectedPayMonth.monthNum - 1, appConfig, effectiveUser);
                   const modalFineAmt = overdueModal.fineAmount;
-                  const totalDeductModal = targetMonthlyRate + modalFineAmt;
+                  const totalDeductModal = modalYearRate + modalFineAmt;
                   return (
                     <>
                       <div className="bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/50 p-3 rounded-2xl space-y-2 text-xs">
@@ -7048,8 +7176,8 @@ export const SamityScreen = React.memo(function SamityScreen({
                           <span className="font-black text-emerald-800 dark:text-emerald-300">{selectedPayMonth.name} {payYearModal}</span>
                         </div>
                         <div className="flex justify-between items-center text-slate-700 dark:text-slate-300 font-bold">
-                          <span>সঞ্চয় কিস্তি পরিমাণ:</span>
-                          <span className="font-black text-emerald-700 font-mono">৳{targetMonthlyRate.toLocaleString('bn-BD')}</span>
+                          <span>সঞ্চয় কিস্তি পরিমাণ ({payYearModal}):</span>
+                          <span className="font-black text-emerald-700 font-mono">৳{modalYearRate.toLocaleString('bn-BD')}</span>
                         </div>
                         {modalFineAmt > 0 && (
                           <div className="flex justify-between items-center text-rose-700 font-bold bg-rose-50 px-2 py-1 rounded-lg border border-rose-200">
@@ -7071,8 +7199,8 @@ export const SamityScreen = React.memo(function SamityScreen({
 
                       <p className="text-[10.5px] text-slate-500 dark:text-slate-400 font-semibold leading-relaxed">
                         {modalFineAmt > 0
-                          ? `💡 আজ কিস্তি পরিশোধ করলে এই মাসের জরিমানা বাড়ানো বন্ধ হয়ে যাবে। আপনি চাইলে কিস্তি + জরিমানা একসাথে (৳${totalDeductModal.toLocaleString('bn-BD')}) অথবা শুধু কিস্তি (৳${targetMonthlyRate.toLocaleString('bn-BD')}) জমা দিতে পারবেন — সেক্ষেত্রে জরিমানা ৳${modalFineAmt.toLocaleString('bn-BD')}-এ স্থির থাকবে।`
-                          : `💡 আপনি মেইন ব্যালেন্স থেকে ${selectedPayMonth.name} মাসের কিস্তি ৳${targetMonthlyRate.toLocaleString('bn-BD')} টাকা জমা দিতে নিশ্চিত করুন। নির্ধারিত সময়ের মধ্যে পরিশোধ করায় কোনো জরিমানা নেই।`}
+                          ? `💡 আজ কিস্তি পরিশোধ করলে এই মাসের জরিমানা বাড়ানো বন্ধ হয়ে যাবে। আপনি চাইলে কিস্তি + জরিমানা একসাথে (৳${totalDeductModal.toLocaleString('bn-BD')}) অথবা শুধু কিস্তি (৳${modalYearRate.toLocaleString('bn-BD')}) জমা দিতে পারবেন — সেক্ষেত্রে জরিমানা ৳${modalFineAmt.toLocaleString('bn-BD')}-এ স্থির থাকবে।`
+                          : `💡 আপনি মেইন ব্যালেন্স থেকে ${selectedPayMonth.name} ${payYearModal} সালের কিস্তি ৳${modalYearRate.toLocaleString('bn-BD')} টাকা জমা দিতে নিশ্চিত করুন। নির্ধারিত সময়ের মধ্যে পরিশোধ করায় কোনো জরিমানা নেই।`}
                       </p>
 
                       {modalFineAmt > 0 ? (
@@ -7103,7 +7231,7 @@ export const SamityScreen = React.memo(function SamityScreen({
                               onClick={() => handleConfirmMonthPayment(false)}
                               className="w-2/3 py-2 bg-amber-500 hover:bg-amber-600 text-slate-950 font-black rounded-xl text-[10.5px] transition shadow-xs cursor-pointer"
                             >
-                              শুধু কিস্তি (৳{targetMonthlyRate.toLocaleString('bn-BD')}) • জরিমানা স্থির রাখুন 🔒
+                              শুধু কিস্তি (৳{modalYearRate.toLocaleString('bn-BD')}) • জরিমানা স্থির রাখুন 🔒
                             </button>
                           </div>
                         </div>
@@ -7344,38 +7472,51 @@ export const SamityScreen = React.memo(function SamityScreen({
                 </div>
 
                 {/* Target Progress Overview Box */}
-                <div className="bg-gradient-to-r from-emerald-900 via-teal-900 to-slate-900 text-white p-3.5 rounded-2xl shadow-sm space-y-2 shrink-0">
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-700/60 pb-2">
-                    <div>
-                      <span className="text-[9px] font-extrabold text-emerald-300 uppercase tracking-wider block">50 সালের দীর্ঘমেয়াদী সঞ্চয় লক্ষ্যমাত্রা</span>
-                      <h4 className="text-base font-black font-mono text-amber-300">
-                        ৳{(300 * targetMonthlyRate).toLocaleString('bn-BD')} টাকা
-                      </h4>
-                    </div>
-                    <div className="text-right">
-                      <span className="text-[9px] font-extrabold text-emerald-200 block">মোট সঞ্চিত জমা (আমানত)</span>
-                      <h4 className="text-sm font-black font-mono text-emerald-400">
-                        ৳{userSavings.toLocaleString('bn-BD')}
-                      </h4>
-                    </div>
-                  </div>
+                {(() => {
+                  const total2050Plan = SAMITY_YEARS.reduce(
+                    (acc, yr) => acc + 12 * getUserMonthlyInstallmentRate(effectiveUser, yr),
+                    0
+                  );
+                  const totalMonthsPaid2050 = SAMITY_YEARS.reduce(
+                    (acc, yr) => acc + SAMITY_MONTHS.filter((m, idx) => checkIsMonthPaid(m.id, yr, idx)).length,
+                    0
+                  );
+                  const pct2050 = Math.min(100, (totalMonthsPaid2050 / (SAMITY_YEARS.length * 12)) * 100);
+                  return (
+                    <div className="bg-gradient-to-r from-emerald-900 via-teal-900 to-slate-900 text-white p-3.5 rounded-2xl shadow-sm space-y-2 shrink-0">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-700/60 pb-2">
+                        <div>
+                          <span className="text-[9px] font-extrabold text-emerald-300 uppercase tracking-wider block">50 সালের দীর্ঘমেয়াদী সঞ্চয় লক্ষ্যমাত্রা</span>
+                          <h4 className="text-base font-black font-mono text-amber-300">
+                            ৳{total2050Plan.toLocaleString('bn-BD')} টাকা
+                          </h4>
+                        </div>
+                        <div className="text-right">
+                          <span className="text-[9px] font-extrabold text-emerald-200 block">যোগদানের পর সর্বমোট সঞ্চয় (ইনভেস্ট সহ)</span>
+                          <h4 className="text-sm font-black font-mono text-emerald-400">
+                            ৳{topSamitySummary.lifetimeTotalWithInvest.toLocaleString('bn-BD')}
+                          </h4>
+                        </div>
+                      </div>
 
-                  {/* Overall 2050 Progress Bar */}
-                  <div className="space-y-1">
-                    <div className="flex justify-between text-[10px] font-bold">
-                      <span className="text-emerald-200">মোট কিস্তি পরিশোধ (2026-2050):</span>
-                      <span className="text-amber-300 font-mono">
-                        {Math.floor(userSavings / targetMonthlyRate)} / 300 মাস ({((Math.floor(userSavings / targetMonthlyRate) / 300) * 100).toFixed(1)}%)
-                      </span>
+                      {/* Overall 2050 Progress Bar */}
+                      <div className="space-y-1">
+                        <div className="flex justify-between text-[10px] font-bold">
+                          <span className="text-emerald-200">মোট কিস্তি পরিশোধ (2026-2050):</span>
+                          <span className="text-amber-300 font-mono">
+                            {totalMonthsPaid2050} / {SAMITY_YEARS.length * 12} মাস ({pct2050.toFixed(1)}%)
+                          </span>
+                        </div>
+                        <div className="w-full h-2.5 bg-emerald-950/80 rounded-full overflow-hidden border border-emerald-700/50 p-0.5">
+                          <div
+                            className="h-full bg-gradient-to-r from-amber-400 via-emerald-400 to-teal-300 rounded-full transition-all duration-500"
+                            style={{ width: `${pct2050}%` }}
+                          />
+                        </div>
+                      </div>
                     </div>
-                    <div className="w-full h-2.5 bg-emerald-950/80 rounded-full overflow-hidden border border-emerald-700/50 p-0.5">
-                      <div 
-                        className="h-full bg-gradient-to-r from-amber-400 via-emerald-400 to-teal-300 rounded-full transition-all duration-500" 
-                        style={{ width: `${Math.min(100, (Math.floor(userSavings / targetMonthlyRate) / 300) * 100)}%` }} 
-                      />
-                    </div>
-                  </div>
-                </div>
+                  );
+                })()}
 
                 {/* 2026 to 2050 Yearly Matrix Scroll Area */}
                 <div className="overflow-y-auto space-y-3 pr-1 grow max-h-[50vh]">
@@ -7388,6 +7529,7 @@ export const SamityScreen = React.memo(function SamityScreen({
                       const isCurrent = yr === new Date().getFullYear();
                       const yrPaidCount = SAMITY_MONTHS.filter((m, idx) => checkIsMonthPaid(m.id, yr, idx)).length;
                       const isSelected = yr === trackerSelectedYear;
+                      const yrRate = getUserMonthlyInstallmentRate(effectiveUser, yr);
 
                       return (
                         <div
@@ -7404,11 +7546,14 @@ export const SamityScreen = React.memo(function SamityScreen({
                               : 'bg-slate-50 dark:bg-slate-800/40 border-slate-200 dark:border-slate-800 hover:border-emerald-300'
                           }`}
                         >
-                          <div className="flex items-center justify-between border-b border-slate-200/60 dark:border-slate-700/60 pb-1.5">
-                            <span className="text-xs font-black font-mono text-slate-900 dark:text-white flex items-center gap-1.5">
-                              📅 {yr} সালের কিস্তি {isCurrent ? <span className="text-[9px] bg-emerald-600 text-white px-1.5 py-0.2 rounded font-sans">চলতি</span> : null}
+                          <div className="flex items-center justify-between border-b border-slate-200/60 dark:border-slate-700/60 pb-1.5 gap-1">
+                            <span className="text-xs font-black font-mono text-slate-900 dark:text-white flex items-center gap-1 flex-wrap">
+                              📅 {yr} {isCurrent ? <span className="text-[9px] bg-emerald-600 text-white px-1.5 py-0.2 rounded font-sans">চলতি</span> : null}
+                              <span className="text-[9px] bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-200 px-1.5 py-0.2 rounded">
+                                ৳{yrRate.toLocaleString('bn-BD')}/মাস
+                              </span>
                             </span>
-                            <span className={`text-[9.5px] font-black px-2 py-0.5 rounded-full font-mono ${
+                            <span className={`text-[9.5px] font-black px-2 py-0.5 rounded-full font-mono shrink-0 ${
                               yrPaidCount === 12
                                 ? 'bg-emerald-600 text-white'
                                 : yrPaidCount > 0
@@ -8996,6 +9141,317 @@ export const SamityScreen = React.memo(function SamityScreen({
         data={receiptModalData}
         appLogo={appConfig?.logoUrl || "/bnb_logo.png"}
       />
+
+      {/* Member 1-Time Yearly Monthly Installment Rate Modal */}
+      <AnimatePresence>
+        {showYearlyRateModal && (
+          <div className="fixed inset-0 z-[9995] flex items-center justify-center p-4">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => setShowYearlyRateModal(false)}
+              className="fixed inset-0 bg-slate-950/70 backdrop-blur-xs"
+            />
+            <motion.div
+              initial={{ opacity: 0, scale: 0.94, y: 12 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.94, y: 12 }}
+              className="relative z-10 w-full max-w-sm bg-white rounded-3xl border-2 border-emerald-500 shadow-2xl p-5 space-y-3.5 text-left"
+            >
+              <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
+                <div>
+                  <h3 className="text-sm font-black text-slate-900">
+                    📅 {trackerSelectedYear} সালের মাসিক কিস্তি নির্ধারণ
+                  </h3>
+                  <p className="text-[10px] font-bold text-slate-500">
+                    জানুয়ারি – ডিসেম্বর ({trackerSelectedYear}) • ১ বার সেট করার সুযোগ
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowYearlyRateModal(false)}
+                  className="p-1.5 rounded-full text-slate-400 hover:bg-slate-100 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="bg-amber-50 border border-amber-300 rounded-2xl p-3 text-[10.5px] font-bold text-amber-950 leading-relaxed">
+                ⚠️ <strong>সতর্কতা:</strong> আপনি {trackerSelectedYear} সালের জন্য প্রতি মাসের কিস্তির পরিমাণ একবারই নির্ধারণ করতে পারবেন। একবার নিশ্চিত করলে সাধারণ সদস্য হিসেবে এটি আর বদলানো যাবে না (জরুরি প্রয়োজনে শুধু এডমিন পরিবর্তন করতে পারবেন)। এই পরিবর্তন আগের কোনো বছরের কিস্তি বা পরিশোধিত হিসাব বদলাবে না।
+              </div>
+
+              <div className="space-y-2">
+                <label className="text-[10px] font-black text-slate-600 uppercase block">
+                  কিস্তির পরিমাণ (৳ / মাস):
+                </label>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {[1000, 2000, 3000, 5000].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setYearlyRateInput(String(preset))}
+                      className={`py-1.5 rounded-xl text-[11px] font-black font-mono border cursor-pointer transition ${
+                        Number(yearlyRateInput) === preset
+                          ? 'bg-emerald-700 text-white border-emerald-700 shadow-xs'
+                          : 'bg-slate-50 text-slate-800 border-slate-200 hover:border-emerald-400'
+                      }`}
+                    >
+                      ৳{preset.toLocaleString('bn-BD')}
+                    </button>
+                  ))}
+                </div>
+                <input
+                  type="number"
+                  min={500}
+                  step={100}
+                  value={yearlyRateInput}
+                  onChange={(e) => setYearlyRateInput(e.target.value)}
+                  className="w-full px-3 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm font-black font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  placeholder="যেমন: 2000"
+                />
+                <p className="text-[10px] text-slate-500 font-bold">
+                  সর্বনিম্ন মাসিক কিস্তি ৳৫০০ হতে হবে।
+                </p>
+              </div>
+
+              <div className="flex gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowYearlyRateModal(false)}
+                  className="w-1/3 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-black rounded-xl text-xs cursor-pointer"
+                >
+                  বাতিল
+                </button>
+                <button
+                  type="button"
+                  disabled={yearlyRateSaving}
+                  onClick={async () => {
+                    const cleanAmt = Math.round(Number(yearlyRateInput) || 0);
+                    if (cleanAmt < 500) {
+                      setCustomAlert({
+                        title: '⚠️ সঠিক পরিমাণ দিন',
+                        message: 'মাসিক কিস্তির হার কমপক্ষে ৳৫০০ টাকা হতে হবে।'
+                      });
+                      return;
+                    }
+                    setYearlyRateSaving(true);
+                    try {
+                      const res = await memberSetYearlySavingsRate({
+                        user: effectiveUser,
+                        year: trackerSelectedYear,
+                        monthlyRate: cleanAmt
+                      });
+                      if (res.success) {
+                        setShowYearlyRateModal(false);
+                        await syncLiveProfile();
+                        setCustomAlert({
+                          title: `✅ ${trackerSelectedYear} সালের কিস্তি নির্ধারিত`,
+                          message: res.message
+                        });
+                      } else {
+                        setCustomAlert({
+                          title: '⚠️ সেট করা যায়নি',
+                          message: res.message
+                        });
+                      }
+                    } finally {
+                      setYearlyRateSaving(false);
+                    }
+                  }}
+                  className="w-2/3 py-2.5 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-black rounded-xl text-xs shadow-md cursor-pointer"
+                >
+                  {yearlyRateSaving ? 'সংরক্ষণ হচ্ছে...' : `🔒 ${trackerSelectedYear} কিস্তি নিশ্চিত করুন`}
+                </button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Locked Yearly Rate Info Modal */}
+      <AnimatePresence>
+        {showYearlyRateInfoModal && (
+          <div className="fixed inset-0 z-[9995] flex items-center justify-center p-4">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => setShowYearlyRateInfoModal(false)}
+              className="fixed inset-0 bg-slate-950/65 backdrop-blur-xs"
+            />
+            <motion.div
+              initial={{ opacity: 0, scale: 0.94, y: 12 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.94, y: 12 }}
+              className="relative z-10 w-full max-w-sm bg-white rounded-3xl border border-slate-200 shadow-2xl p-5 space-y-3 text-left"
+            >
+              <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+                <h3 className="text-sm font-black text-slate-900 flex items-center gap-1.5">
+                  <Lock className="w-4 h-4 text-emerald-700" /> {trackerSelectedYear} সালের কিস্তি লক করা
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setShowYearlyRateInfoModal(false)}
+                  className="p-1 rounded-full text-slate-400 hover:bg-slate-100 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <p className="text-xs font-bold text-slate-700 leading-relaxed">
+                {trackerSelectedYear} সালের জানুয়ারি–ডিসেম্বর মাসের কিস্তি (৳{getUserMonthlyInstallmentRate(effectiveUser, trackerSelectedYear).toLocaleString('bn-BD')}/মাস) আপনার অ্যাকাউন্টে একবার নির্ধারিত হয়ে গেছে। সদস্য নিয়ম অনুযায়ী এক বছরে একবারই কিস্তি সেট করা যায়।
+              </p>
+              <p className="text-[11px] font-semibold text-slate-500 leading-relaxed">
+                আপনি চাইলে পরবর্তী নতুন বছরের ({Math.min(2050, trackerSelectedYear + 1)}) জন্য ভিন্ন কিস্তি পরিকল্পনা করতে পারেন অথবা জরুরি পরিবর্তনের জন্য এডমিনের সাথে যোগাযোগ করতে পারেন।
+              </p>
+              <button
+                type="button"
+                onClick={() => setShowYearlyRateInfoModal(false)}
+                className="w-full py-2.5 bg-emerald-700 hover:bg-emerald-800 text-white font-black rounded-xl text-xs cursor-pointer"
+              >
+                বুঝেছি
+              </button>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Project-Wise Profit & Loss Breakdown Modal */}
+      <AnimatePresence>
+        {showProfitLossModal && (() => {
+          const plTarget = activeTarget || effectiveUser;
+          const plSummary = getMemberSamitySummary(plTarget, appConfig, trackerSelectedYear).profitLossSummary;
+          return (
+            <div className="fixed inset-0 z-[9996] flex items-center justify-center p-3 sm:p-4">
+              <motion.div
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                onClick={() => setShowProfitLossModal(false)}
+                className="fixed inset-0 bg-slate-950/75 backdrop-blur-xs"
+              />
+              <motion.div
+                initial={{ opacity: 0, scale: 0.94, y: 12 }}
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                exit={{ opacity: 0, scale: 0.94, y: 12 }}
+                className="relative z-10 w-full max-w-md bg-white rounded-3xl border-2 border-emerald-600 shadow-2xl overflow-hidden text-left max-h-[88vh] flex flex-col"
+              >
+                <div className="bg-gradient-to-r from-emerald-800 to-teal-800 text-white p-4 flex items-center justify-between shrink-0">
+                  <div>
+                    <h3 className="text-sm font-black flex items-center gap-1.5">
+                      <LineChart className="w-4 h-4 text-amber-300" /> প্রজেক্টভিত্তিক লাভ ও লস হিসাব
+                    </h3>
+                    <p className="text-[10px] text-emerald-100 font-bold">
+                      {plTarget?.name || 'সদস্য'} • সকল প্রজেক্টের বিস্তারিত বিবরণ
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowProfitLossModal(false)}
+                    className="p-1.5 rounded-full bg-white/15 hover:bg-white/25 text-white cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="p-4 space-y-3 overflow-y-auto grow">
+                  {/* Top Summary Tiles */}
+                  <div className="grid grid-cols-3 gap-2">
+                    <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-2.5 text-center">
+                      <span className="text-[9px] font-black text-emerald-700 block">মোট লাভ (+)</span>
+                      <span className="text-xs sm:text-sm font-black font-mono text-emerald-900">
+                        +৳{plSummary.totalProfit.toLocaleString('bn-BD')}
+                      </span>
+                    </div>
+                    <div className="bg-rose-50 border border-rose-200 rounded-2xl p-2.5 text-center">
+                      <span className="text-[9px] font-black text-rose-700 block">মোট লস (-)</span>
+                      <span className="text-xs sm:text-sm font-black font-mono text-rose-900">
+                        -৳{plSummary.totalLoss.toLocaleString('bn-BD')}
+                      </span>
+                    </div>
+                    <div className={`border rounded-2xl p-2.5 text-center ${
+                      plSummary.netProfitLoss >= 0
+                        ? 'bg-teal-50 border-teal-300'
+                        : 'bg-rose-100/70 border-rose-300'
+                    }`}>
+                      <span className="text-[9px] font-black text-slate-700 block">নিট লাভ / লস</span>
+                      <span className={`text-xs sm:text-sm font-black font-mono ${
+                        plSummary.netProfitLoss >= 0 ? 'text-teal-900' : 'text-rose-900'
+                      }`}>
+                        {plSummary.netProfitLoss > 0 ? '+' : plSummary.netProfitLoss < 0 ? '-' : ''}৳{Math.abs(plSummary.netProfitLoss).toLocaleString('bn-BD')}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Project Entries List */}
+                  {plSummary.entries.length === 0 ? (
+                    <div className="bg-slate-50 border border-slate-200 rounded-2xl p-6 text-center space-y-1">
+                      <p className="text-xs font-black text-slate-700">এখনো কোনো প্রজেক্টের লাভ বা লস হিসাব যুক্ত হয়নি</p>
+                      <p className="text-[10.5px] font-semibold text-slate-500">
+                        এডমিন প্যানেল থেকে প্রজেক্টভিত্তিক লাভ (+) বা লস (-) যুক্ত করলে এখানে বিস্তারিত দেখা যাবে।
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {plSummary.entries.map((entry) => {
+                        const isProfit = entry.type === 'profit';
+                        return (
+                          <div
+                            key={entry.id}
+                            className={`p-3 rounded-2xl border flex items-start justify-between gap-2 ${
+                              isProfit
+                                ? 'bg-emerald-50/70 border-emerald-200'
+                                : 'bg-rose-50/70 border-rose-200'
+                            }`}
+                          >
+                            <div className="space-y-0.5 min-w-0">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className={`inline-flex items-center gap-0.5 text-[9px] font-black px-1.5 py-0.5 rounded-full ${
+                                  isProfit ? 'bg-emerald-600 text-white' : 'bg-rose-600 text-white'
+                                }`}>
+                                  {isProfit ? <TrendingUp className="w-2.5 h-2.5" /> : <TrendingDown className="w-2.5 h-2.5" />}
+                                  {isProfit ? 'লাভ (+)' : 'লস (-)'}
+                                </span>
+                                <span className="text-xs font-black text-slate-900 truncate">
+                                  {entry.projectName}
+                                </span>
+                              </div>
+                              <div className="text-[10px] font-bold text-slate-500 flex items-center gap-2 flex-wrap">
+                                {entry.year && <span>📅 {entry.year} সাল</span>}
+                                {entry.date && <span>🗓️ {entry.date}</span>}
+                              </div>
+                              {entry.note && (
+                                <p className="text-[10.5px] font-semibold text-slate-700 leading-snug pt-0.5">
+                                  📝 {entry.note}
+                                </p>
+                              )}
+                            </div>
+                            <div className={`text-sm font-black font-mono shrink-0 ${
+                              isProfit ? 'text-emerald-800' : 'text-rose-800'
+                            }`}>
+                              {isProfit ? '+' : '-'}৳{(Number(entry.amount) || 0).toLocaleString('bn-BD')}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                <div className="p-3 border-t border-slate-100 bg-slate-50 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setShowProfitLossModal(false)}
+                    className="w-full py-2.5 bg-emerald-700 hover:bg-emerald-800 text-white font-black rounded-xl text-xs cursor-pointer"
+                  >
+                    বন্ধ করুন
+                  </button>
+                </div>
+              </motion.div>
+            </div>
+          );
+        })()}
+      </AnimatePresence>
 
       </div>
 

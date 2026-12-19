@@ -1,16 +1,28 @@
 import { doc, getDoc, updateDoc, setDoc, runTransaction, collection, addDoc, getDocs, query, where } from 'firebase/firestore';
 import { db } from './firebase';
-import { User, Transaction, SamityFrozenFineRecord, SAMITY_MONTHS, SAMITY_QUARTERLY_MONTHS, getEffectiveBalance, normalizePaidMonthsArray, getUniquePaidMonthsCount, getEffectivePaidMonthsList } from '../types';
+import {
+  User,
+  Transaction,
+  SamityFrozenFineRecord,
+  SamityProjectProfitLossEntry,
+  SamityYearlyLockMeta,
+  SAMITY_MONTHS,
+  SAMITY_YEARS,
+  SAMITY_QUARTERLY_MONTHS,
+  getEffectiveBalance,
+  normalizePaidMonthsArray,
+  getUniquePaidMonthsCount,
+  getEffectivePaidMonthsList
+} from '../types';
 import { isOfficialAdminEmail } from './adminAccessControl';
 
 /**
  * Check if a specific month is marked as paid for a user.
+ * Strictly relies on explicit recorded paid keys so future year rate changes never retroactively unpay prior months.
  */
 export function isUserMonthPaid(user: User, year: number, monthId: string, monthIdx?: number): boolean {
   if (!user) return false;
-  const targetRate = Math.max(1, Number(user.monthlySavingsTarget) || 1000);
-  const userSavings = Math.max(Number(user.savings) || 0, Number(user.dpsBalance) || 0);
-  const effectivePaidList = getEffectivePaidMonthsList(user.samityPaidMonths || [], userSavings, targetRate);
+  const effectivePaidList = getEffectivePaidMonthsList(user.samityPaidMonths || []);
 
   const cleanMonthId = monthId.toLowerCase().trim();
   const yearKey = `${year}-${cleanMonthId}`;
@@ -210,7 +222,7 @@ export function calculateOverdueDaysAndFine(
   appConfigObj?: any,
   userObj?: User
 ): { daysLate: number; fineAmount: number; statusText: string; dailyRate: number } {
-  const monthlyRate = userObj ? getUserMonthlyInstallmentRate(userObj) : 1000;
+  const monthlyRate = userObj ? getUserMonthlyInstallmentRate(userObj, targetYear) : 1000;
   const ratePerThousand = Math.max(1, Number(appConfigObj?.lateFineAmount) || 1);
   const dailyRate = Math.max(1, Math.round((monthlyRate / 1000) * ratePerThousand));
 
@@ -252,14 +264,20 @@ export function calculateOverdueDaysAndFine(
 }
 
 /**
- * Returns member category monthly rate:
- * 🔴 ওনার: ৳৫,০০০
- * 🔵 শেয়ার হোল্ডার: ৳৩,০০০
- * 🟢 ইনভেস্টার: ৳২,০০০
- * 🟡 সাপোর্টার: ৳১,০০০
+ * Returns member's monthly installment rate for a specific calendar year (or current year by default).
+ * Priority:
+ * 1) Explicit year rate in user.yearlySavingsTargets[String(targetYear)]
+ * 2) Member category defaults (owner=5000, shareholder=3000, investor=2000, supporter=1000)
+ * 3) user.monthlySavingsTarget fallback
  */
-export function getUserMonthlyInstallmentRate(user: User): number {
+export function getUserMonthlyInstallmentRate(user: User, year?: number): number {
   if (!user) return 1000;
+  const targetYear = year || new Date().getFullYear();
+  const yrKey = String(targetYear);
+  const yearlyTarget = user.yearlySavingsTargets && Number(user.yearlySavingsTargets[yrKey]);
+  if (yearlyTarget && yearlyTarget > 0) {
+    return yearlyTarget;
+  }
   if (user.memberCategory === 'owner') return 5000;
   if (user.memberCategory === 'shareholder') return 3000;
   if (user.memberCategory === 'investor') return 2000;
@@ -268,6 +286,53 @@ export function getUserMonthlyInstallmentRate(user: User): number {
     return Number(user.monthlySavingsTarget);
   }
   return 1000;
+}
+
+export function isYearMonthlyRateLockedByMember(user?: User | null, year: number = new Date().getFullYear()): boolean {
+  if (!user) return false;
+  return Boolean(user.yearlySavingsLocked?.[String(year)]);
+}
+
+/**
+ * Returns exact Taka paid for a specific paid month key (or falls back to that year's installment rate).
+ */
+export function getPaidMonthAmountForUser(user: User, year: number, monthId: string, monthIdx?: number): number {
+  if (!user) return 1000;
+  const cleanId = (monthId || '').toLowerCase().trim();
+  const mIndex = monthIdx !== undefined ? monthIdx : SAMITY_MONTHS.findIndex(m => m.id === cleanId);
+  const mNum = mIndex >= 0 ? mIndex + 1 : 0;
+  const mNumPad = mNum < 10 ? `0${mNum}` : `${mNum}`;
+  const map = user.samityPaidMonthAmounts || {};
+  const candidateKeys = [
+    `${year}-${cleanId}`,
+    `${year}_${cleanId}`,
+    ...(mNum > 0 ? [`${year}-${mNum}`, `${year}-${mNumPad}`] : []),
+    ...(year === 2026 ? [cleanId, ...(mNum > 0 ? [String(mNum), mNumPad] : [])] : [])
+  ];
+  for (const k of candidateKeys) {
+    const v = Number(map[k]);
+    if (v > 0) return v;
+  }
+  return getUserMonthlyInstallmentRate(user, year);
+}
+
+/**
+ * Returns snapshot map of yearlySavingsTargets preserving existing/active years before setting a new year rate.
+ */
+export function buildPreservedYearlyTargetsMap(user: Partial<User> | null | undefined, baseYear: number = new Date().getFullYear()): Record<string, number> {
+  const existing: Record<string, number> = {};
+  if (user?.yearlySavingsTargets && typeof user.yearlySavingsTargets === 'object') {
+    Object.entries(user.yearlySavingsTargets).forEach(([k, v]) => {
+      const n = Number(v);
+      if (n > 0) existing[String(k)] = n;
+    });
+  }
+  const safeBase = Math.min(2050, Math.max(2026, baseYear));
+  if (!existing[String(safeBase)] && user) {
+    const fallbackBase = getUserMonthlyInstallmentRate(user as User, safeBase);
+    if (fallbackBase > 0) existing[String(safeBase)] = fallbackBase;
+  }
+  return existing;
 }
 
 /**
@@ -541,7 +606,23 @@ export async function processUserSamitySavingsAutoDeduction(
         };
       }
 
-      const totalToDeduct = monthsToProcess.length * userMonthlyTarget;
+      const totalToDeduct = monthsToProcess.reduce(
+        (sum, m) => sum + getUserMonthlyInstallmentRate(freshData, m.year),
+        0
+      );
+      if (liveBal < totalToDeduct) {
+        return {
+          success: false,
+          userId: user.uid,
+          userName: freshData.name || user.name || 'সদস্য',
+          deductedAmount: 0,
+          monthsPaid: [],
+          newMainBalance: liveBal,
+          newSavingsBalance: Number(freshData.savings) || 0,
+          reason: 'insufficient_balance' as const,
+          message: `মেইন ব্যালেন্স ৳${liveBal.toLocaleString('bn-BD')} টাকা। কিস্তি পরিশোধের জন্য ৳${totalToDeduct.toLocaleString('bn-BD')} টাকা প্রয়োজন।`
+        };
+      }
       const currentSavings = Number(freshData.savings) || 0;
       const newSavings = currentSavings + totalToDeduct;
       const newMainBal = Math.max(0, liveBal - totalToDeduct);
@@ -549,11 +630,11 @@ export async function processUserSamitySavingsAutoDeduction(
 
       const existingPaidList: string[] = Array.isArray(freshData.samityPaidMonths) ? freshData.samityPaidMonths : [];
       const newKeysToAdd = monthsToProcess.map(m => `${m.year}-${m.id}`);
-      const updatedPaidMonths = normalizePaidMonthsArray(
-        [...existingPaidList, ...newKeysToAdd],
-        newSavings,
-        userMonthlyTarget
-      );
+      const updatedPaidMonths = normalizePaidMonthsArray([...existingPaidList, ...newKeysToAdd]);
+      const updatedPaidAmounts: Record<string, number> = { ...(freshData.samityPaidMonthAmounts || {}) };
+      monthsToProcess.forEach(m => {
+        updatedPaidAmounts[`${m.year}-${m.id}`] = getUserMonthlyInstallmentRate(freshData, m.year);
+      });
 
       // Update user document
       transaction.update(userRef, {
@@ -563,6 +644,7 @@ export async function processUserSamitySavingsAutoDeduction(
         dpsBalance: newSavings,
         shares: newShares,
         samityPaidMonths: updatedPaidMonths,
+        samityPaidMonthAmounts: updatedPaidAmounts,
         lastPaidMonth: `${monthsToProcess[monthsToProcess.length - 1].year}-${monthsToProcess[monthsToProcess.length - 1].id}`,
         lastAutoSavingsDeductionAt: new Date().toISOString()
       });
@@ -863,10 +945,11 @@ export async function adminProcessSamityMonthSettlement({
       }
 
       const freshUser = uSnap.data() as User;
-      const targetRate = Math.max(1, Number(freshUser.monthlySavingsTarget) || 1000);
+      const targetRate = getUserMonthlyInstallmentRate(freshUser, year);
       const currentSavings = Number(freshUser.savings) || 0;
       const liveBal = getEffectiveBalance(freshUser);
       const existingPaidList: string[] = Array.isArray(freshUser.samityPaidMonths) ? freshUser.samityPaidMonths : [];
+      const existingPaidAmounts: Record<string, number> = { ...(freshUser.samityPaidMonthAmounts || {}) };
 
       const monthNamesList = monthIds.map(mId => {
         const found = SAMITY_MONTHS.find(m => m.id === mId);
@@ -875,16 +958,24 @@ export async function adminProcessSamityMonthSettlement({
       const monthNamesStr = monthNamesList.join(', ');
 
       if (action === 'unmark') {
-        // Remove the selected months from paid array and refund amount to main balance
+        // Remove the selected months from paid array and refund exact paid amount to main balance
         const keysToRemove = monthIds.map(mId => `${year}-${mId}`);
         const keysToRemoveAlt = monthIds.map(mId => `${year}_${mId}`);
         const keysToRemoveBare = year === 2026 ? monthIds : [];
 
+        const totalRefund = monthIds.reduce(
+          (sum, mId) => sum + getPaidMonthAmountForUser(freshUser, year, mId),
+          0
+        );
+
         const updatedPaidMonths = existingPaidList.filter(k => 
           !keysToRemove.includes(k) && !keysToRemoveAlt.includes(k) && !keysToRemoveBare.includes(k)
         );
+        const updatedPaidAmounts = { ...existingPaidAmounts };
+        keysToRemove.forEach(k => delete updatedPaidAmounts[k]);
+        keysToRemoveAlt.forEach(k => delete updatedPaidAmounts[k]);
+        keysToRemoveBare.forEach(k => delete updatedPaidAmounts[k]);
 
-        const totalRefund = monthIds.length * targetRate;
         const newMainBal = liveBal + totalRefund;
         const newSavings = Math.max(0, currentSavings - totalRefund);
         const newShares = Math.floor(newSavings / 1000);
@@ -896,6 +987,7 @@ export async function adminProcessSamityMonthSettlement({
           dpsBalance: newSavings,
           shares: newShares,
           samityPaidMonths: updatedPaidMonths,
+          samityPaidMonthAmounts: updatedPaidAmounts,
           updatedAt: new Date().toISOString()
         });
 
@@ -954,11 +1046,11 @@ export async function adminProcessSamityMonthSettlement({
       const newShares = Math.floor(newSavings / 1000);
 
       const newKeysToAdd = monthIds.map(mId => `${year}-${mId}`);
-      const updatedPaidMonths = normalizePaidMonthsArray(
-        [...existingPaidList, ...newKeysToAdd],
-        newSavings,
-        targetRate
-      );
+      const updatedPaidMonths = normalizePaidMonthsArray([...existingPaidList, ...newKeysToAdd]);
+      const updatedPaidAmounts = { ...existingPaidAmounts };
+      monthIds.forEach(mId => {
+        updatedPaidAmounts[`${year}-${mId}`] = targetRate;
+      });
 
       transaction.update(userRef, {
         balance: newMainBal,
@@ -967,6 +1059,7 @@ export async function adminProcessSamityMonthSettlement({
         dpsBalance: newSavings,
         shares: newShares,
         samityPaidMonths: updatedPaidMonths,
+        samityPaidMonthAmounts: updatedPaidAmounts,
         lastPaidMonth: `${year}-${monthIds[monthIds.length - 1]}`,
         updatedAt: new Date().toISOString()
       });
@@ -1608,6 +1701,171 @@ export function getMemberTotalExtraInvestments(user?: User | null): number {
   return total;
 }
 
+export function getYearExtraInvestmentsTotal(user?: User | null, yr?: number): number {
+  if (!user || !yr) return 0;
+  const prefix = `${yr}-`;
+  const seen = new Set<string>();
+  const unpaidKeys = new Set<string>();
+  let total = 0;
+
+  if (Array.isArray(user.samityExtraInvestments)) {
+    user.samityExtraInvestments.forEach((item) => {
+      if (!item || Number(item.year) !== yr) return;
+      const key = item.quarterKey || `${yr}-${item.quarterId}`;
+      if (item.status === 'unpaid') {
+        unpaidKeys.add(key);
+        return;
+      }
+      if (Number(item.amount) > 0 && !seen.has(key)) {
+        seen.add(key);
+        total += Number(item.amount) || 0;
+      }
+    });
+  }
+
+  const qMonths = Array.isArray(user.samityQuarterlyPaidMonths) ? user.samityQuarterlyPaidMonths : [];
+  const qAmounts = user.samityQuarterlyPaidAmounts || {};
+  qMonths.forEach((qKey) => {
+    if (qKey.startsWith(prefix) && !seen.has(qKey) && !unpaidKeys.has(qKey)) {
+      seen.add(qKey);
+      const amt = qAmounts[qKey];
+      total += (typeof amt === 'number' && amt > 0) ? amt : 10000;
+    }
+  });
+
+  return total;
+}
+
+export interface YearSamitySummary {
+  year: number;
+  yearMonthlyRate: number;
+  isYearLockedByMember: boolean;
+  yearLockMeta?: SamityYearlyLockMeta;
+  paidMonthsCount: number;
+  yearRegularSavings: number;
+  yearExtraInvest: number;
+  yearTotalDeposit: number;
+}
+
+export interface SamityProfitLossSummary {
+  entries: SamityProjectProfitLossEntry[];
+  totalProfit: number;
+  totalLoss: number;
+  netProfitLoss: number;
+}
+
+export function getSamityProfitLossSummary(user?: User | null): SamityProfitLossSummary {
+  if (!user) return { entries: [], totalProfit: 0, totalLoss: 0, netProfitLoss: 0 };
+  const rawEntries = Array.isArray(user.samityProjectProfitLoss) ? [...user.samityProjectProfitLoss] : [];
+  const sortedEntries = rawEntries
+    .filter((e) => e && (Number(e.amount) || 0) >= 0)
+    .sort((a, b) => new Date(b.createdAt || b.date || 0).getTime() - new Date(a.createdAt || a.date || 0).getTime());
+
+  if (sortedEntries.length > 0) {
+    let totalProfit = 0;
+    let totalLoss = 0;
+    sortedEntries.forEach((e) => {
+      const amt = Math.max(0, Number(e.amount) || 0);
+      if (e.type === 'loss') totalLoss += amt;
+      else totalProfit += amt;
+    });
+    return {
+      entries: sortedEntries,
+      totalProfit,
+      totalLoss,
+      netProfitLoss: totalProfit - totalLoss
+    };
+  }
+
+  const legacyBal = Number(user.profitsBalance) || 0;
+  return {
+    entries: [],
+    totalProfit: legacyBal > 0 ? legacyBal : 0,
+    totalLoss: legacyBal < 0 ? Math.abs(legacyBal) : 0,
+    netProfitLoss: legacyBal
+  };
+}
+
+/**
+ * Computes exact per-year and lifetime cumulative Samity balances (regular installments + extra investments).
+ * Legacy unallocated savings (if any) are attributed ONLY to the member's join/running year so future years never bleed.
+ */
+export function getMemberYearAndLifetimeBalances(user?: User | null, selectedYear?: number): {
+  yearSummary: YearSamitySummary;
+  lifetimeRegularSavings: number;
+  lifetimeExtraInvest: number;
+  lifetimeTotalWithInvest: number;
+} {
+  const curCalYear = Math.min(2050, Math.max(2026, new Date().getFullYear()));
+  const targetYr = selectedYear ? Math.min(2050, Math.max(2026, selectedYear)) : curCalYear;
+
+  if (!user) {
+    return {
+      yearSummary: {
+        year: targetYr,
+        yearMonthlyRate: 1000,
+        isYearLockedByMember: false,
+        paidMonthsCount: 0,
+        yearRegularSavings: 0,
+        yearExtraInvest: 0,
+        yearTotalDeposit: 0
+      },
+      lifetimeRegularSavings: 0,
+      lifetimeExtraInvest: 0,
+      lifetimeTotalWithInvest: 0
+    };
+  }
+
+  const startYM = getMemberSamityStartYearMonth(user);
+  const legacyOwnerYear = startYM
+    ? Math.min(2050, Math.max(2026, startYM.year))
+    : curCalYear;
+
+  let attributedRegularAllYears = 0;
+  const regularByYear: Record<number, number> = {};
+  const paidCountByYear: Record<number, number> = {};
+
+  SAMITY_YEARS.forEach((yr) => {
+    let yrReg = 0;
+    let yrCnt = 0;
+    SAMITY_MONTHS.forEach((m, idx) => {
+      if (isUserMonthPaid(user, yr, m.id, idx)) {
+        yrCnt += 1;
+        yrReg += getPaidMonthAmountForUser(user, yr, m.id, idx);
+      }
+    });
+    regularByYear[yr] = yrReg;
+    paidCountByYear[yr] = yrCnt;
+    attributedRegularAllYears += yrReg;
+  });
+
+  const lifetimeExtraInvest = getMemberTotalExtraInvestments(user);
+  const rawSavings = Math.max(0, Number(user.savings !== undefined ? user.savings : user.dpsBalance) || 0);
+  const legacyDelta = Math.max(0, rawSavings - (attributedRegularAllYears + lifetimeExtraInvest));
+
+  const lifetimeRegularSavings = attributedRegularAllYears + legacyDelta;
+  const lifetimeTotalWithInvest = lifetimeRegularSavings + lifetimeExtraInvest;
+
+  const targetYrRegular = (regularByYear[targetYr] || 0) + (targetYr === legacyOwnerYear ? legacyDelta : 0);
+  const targetYrExtra = getYearExtraInvestmentsTotal(user, targetYr);
+
+  return {
+    yearSummary: {
+      year: targetYr,
+      yearMonthlyRate: getUserMonthlyInstallmentRate(user, targetYr),
+      isYearLockedByMember: isYearMonthlyRateLockedByMember(user, targetYr),
+      yearLockMeta: user.yearlySavingsLockMeta?.[String(targetYr)],
+      paidMonthsCount: paidCountByYear[targetYr] || 0,
+      yearRegularSavings: targetYrRegular,
+      yearExtraInvest: targetYrExtra,
+      yearTotalDeposit: targetYrRegular + targetYrExtra
+    },
+    lifetimeRegularSavings,
+    lifetimeExtraInvest,
+    lifetimeTotalWithInvest
+  };
+}
+
 export interface MemberSamityOverdueMonth {
   year: number;
   id: string;
@@ -1625,11 +1883,16 @@ export interface MemberSamitySummary {
   totalDepositWithInvest: number;
   regularSavingsOnly: number;
   totalExtraInvest: number;
+  lifetimeTotalWithInvest: number;
+  lifetimeRegularSavings: number;
+  lifetimeExtraInvest: number;
+  selectedYearSummary: YearSamitySummary;
+  profitLossSummary: SamityProfitLossSummary;
   monthlyRate: number;
   ratePerThousand: number;
-  dailyFineRate: number; // Per single overdue installment (e.g. ৳2/day for ৳2,000)
+  dailyFineRate: number; // Per single overdue installment in current year (e.g. ৳2/day for ৳2,000)
   activeOverdueInstallmentTotal: number; // Sum of overdue installments currently past the 15th
-  activeDailyFineRate: number; // Combined daily accrual across ALL overdue months (e.g. 2 months of ৳2,000 = ৳4/day)
+  activeDailyFineRate: number; // Combined daily accrual across ALL overdue months
   unpaidMonthsCount: number;
   unpaidInstallmentTotal: number;
   unpaidMonthNames: string[];
@@ -1648,24 +1911,30 @@ export interface MemberSamitySummary {
 }
 
 /**
- * Single source of truth for a member's Samity total deposits (including extra investments)
- * and overdue installments + late fine (৳1 per ৳1,000 per day after the 15th of each month).
- *
- * Rules enforced:
- * 1. Every month's installment must be paid by the 15th of that month.
- * 2. Paid months accrue ZERO further daily fine.
- * 3. Unpaid months past the 15th accrue ৳1 per ৳1,000 per day (e.g. ৳2,000 -> ৳2/day;
- *    if 2 months are overdue = ৳4,000 -> ৳4/day combined) until cleared.
- * 4. If an overdue month is cleared later without paying the fine simultaneously,
- *    its accrued fine is frozen in `samityFrozenFines` (never increases again) until paid or waived.
+ * Single source of truth for a member's Samity total deposits (including extra investments),
+ * year-scoped deposits, project profit/loss summary, and overdue installments + late fine.
  */
-export function getMemberSamitySummary(user?: User | null, appConfigObj?: any): MemberSamitySummary {
+export function getMemberSamitySummary(user?: User | null, appConfigObj?: any, selectedYear?: number): MemberSamitySummary {
+  const defaultYr = selectedYear ? Math.min(2050, Math.max(2026, selectedYear)) : Math.min(2050, Math.max(2026, new Date().getFullYear()));
   const empty: MemberSamitySummary = {
     isSamityMember: false,
     isSwitchOff: false,
     totalDepositWithInvest: 0,
     regularSavingsOnly: 0,
     totalExtraInvest: 0,
+    lifetimeTotalWithInvest: 0,
+    lifetimeRegularSavings: 0,
+    lifetimeExtraInvest: 0,
+    selectedYearSummary: {
+      year: defaultYr,
+      yearMonthlyRate: 1000,
+      isYearLockedByMember: false,
+      paidMonthsCount: 0,
+      yearRegularSavings: 0,
+      yearExtraInvest: 0,
+      yearTotalDeposit: 0
+    },
+    profitLossSummary: { entries: [], totalProfit: 0, totalLoss: 0, netProfitLoss: 0 },
     monthlyRate: 1000,
     ratePerThousand: 1,
     dailyFineRate: 1,
@@ -1715,33 +1984,27 @@ export function getMemberSamitySummary(user?: User | null, appConfigObj?: any): 
     user.samityDeactivateStatus === 'self_opted_out'
   );
 
-  const totalExtraInvest = getMemberTotalExtraInvestments(user);
-  const rawSavings = Math.max(0, Number(user.savings !== undefined ? user.savings : user.dpsBalance) || 0);
-  const totalDepositWithInvest = Math.max(rawSavings, totalExtraInvest);
-  const regularSavingsOnly = Math.max(0, totalDepositWithInvest - totalExtraInvest);
+  const balances = getMemberYearAndLifetimeBalances(user, defaultYr);
+  const profitLossSummary = getSamityProfitLossSummary(user);
 
-  const monthlyRate = getUserMonthlyInstallmentRate(user);
-  const ratePerThousand = Math.max(1, Number(appConfigObj?.lateFineAmount) || 1);
-  const dailyFineRate = Math.max(1, Math.round((monthlyRate / 1000) * ratePerThousand));
-
-  const globalFineEnabled = appConfigObj?.autoFineEnabled !== false && appConfigObj?.lateFineEnabled !== false;
-  const fineEnabledForMember = user.fineEnabled !== false;
+  const totalExtraInvest = balances.lifetimeExtraInvest;
+  const totalDepositWithInvest = balances.lifetimeTotalWithInvest;
+  const regularSavingsOnly = balances.lifetimeRegularSavings;
 
   const now = new Date();
   const currentYear = now.getFullYear();
   const currentMonthIdx = now.getMonth();
   const currentDay = now.getDate();
 
-  // ALWAYS determine start month from Samity join date so members are NEVER billed or fined for months before joining!
-  let startMonthIdx = 0;
+  const monthlyRate = getUserMonthlyInstallmentRate(user, defaultYr);
+  const ratePerThousand = Math.max(1, Number(appConfigObj?.lateFineAmount) || 1);
+  const dailyFineRate = Math.max(1, Math.round((monthlyRate / 1000) * ratePerThousand));
+
+  const globalFineEnabled = appConfigObj?.autoFineEnabled !== false && appConfigObj?.lateFineEnabled !== false;
+  const fineEnabledForMember = user.fineEnabled !== false;
+
   const startYM = getMemberSamityStartYearMonth(user);
-  if (startYM) {
-    if (startYM.year > currentYear) {
-      startMonthIdx = currentMonthIdx + 1;
-    } else if (startYM.year === currentYear) {
-      startMonthIdx = Math.max(0, Math.min(currentMonthIdx, startYM.monthIdx));
-    }
-  }
+  const firstCheckYear = Math.max(2026, startYM ? startYM.year : currentYear);
 
   const paidFineMonthKeys = new Set<string>();
   let totalPaidFineFromRecords = 0;
@@ -1762,58 +2025,65 @@ export function getMemberSamitySummary(user?: User | null, appConfigObj?: any): 
   const policy = appConfigObj?.samityPolicyConfig;
 
   if (isSamityMember && !isSwitchOff) {
-    for (let idx = startMonthIdx; idx <= currentMonthIdx; idx++) {
-      const m = SAMITY_MONTHS[idx];
-      if (!m) continue;
-      const isPaid = isUserMonthPaid(user, currentYear, m.id, idx);
-      if (isPaid) continue;
+    for (let yr = firstCheckYear; yr <= currentYear; yr++) {
+      const mStart = (startYM && yr === startYM.year) ? Math.max(0, startYM.monthIdx) : 0;
+      const mEnd = yr === currentYear ? currentMonthIdx : 11;
+      const yrRate = getUserMonthlyInstallmentRate(user, yr);
+      const yrDailyRate = Math.max(1, Math.round((yrRate / 1000) * ratePerThousand));
 
-      unpaidMonthsCount += 1;
-      unpaidInstallmentTotal += monthlyRate;
-      unpaidMonthNames.push(m.name);
+      for (let idx = mStart; idx <= mEnd; idx++) {
+        const m = SAMITY_MONTHS[idx];
+        if (!m) continue;
+        const isPaid = isUserMonthPaid(user, yr, m.id, idx);
+        if (isPaid) continue;
 
-      if (idx === currentMonthIdx && currentDay <= 15) {
-        currentMonthUnpaidBeforeDeadline = true;
-      }
+        unpaidMonthsCount += 1;
+        unpaidInstallmentTotal += yrRate;
+        unpaidMonthNames.push(yr === currentYear ? m.name : `${m.name} ${yr}`);
 
-      const monthKey = `${currentYear}-${m.id}`.toLowerCase();
-      const mNumKey = `${currentYear}-${String(idx + 1).padStart(2, '0')}`;
-      const monthCfg = policy?.exemptedMonthsConfig?.[mNumKey];
-      const isExemptedMonth = monthCfg !== undefined
-        ? Boolean(monthCfg.isExempted)
-        : Boolean(policy?.exemptedMonths?.[mNumKey]);
-      const exemptUntilDay = monthCfg?.exemptUntilDay || policy?.penaltyExemptionUntilDay || 31;
-      const isExemptToday = idx === currentMonthIdx
-        ? (isExemptedMonth && currentDay <= exemptUntilDay)
-        : isExemptedMonth;
+        if (yr === currentYear && idx === currentMonthIdx && currentDay <= 15) {
+          currentMonthUnpaidBeforeDeadline = true;
+        }
 
-      let daysLate = 0;
-      if (idx < currentMonthIdx) {
-        const dueDate = new Date(currentYear, idx, 15, 23, 59, 59);
-        const todayEnd = new Date(currentYear, currentMonthIdx, currentDay, 23, 59, 59);
-        daysLate = Math.max(1, Math.floor((todayEnd.getTime() - dueDate.getTime()) / (1000 * 60 * 60 * 24)));
-      } else if (currentDay >= 16) {
-        daysLate = currentDay - 15;
-      }
+        const monthKey = `${yr}-${m.id}`.toLowerCase();
+        const mNumKey = `${yr}-${String(idx + 1).padStart(2, '0')}`;
+        const monthCfg = policy?.exemptedMonthsConfig?.[mNumKey];
+        const isExemptedMonth = monthCfg !== undefined
+          ? Boolean(monthCfg.isExempted)
+          : Boolean(policy?.exemptedMonths?.[mNumKey]);
+        const exemptUntilDay = monthCfg?.exemptUntilDay || policy?.penaltyExemptionUntilDay || 31;
+        const isExemptToday = (yr === currentYear && idx === currentMonthIdx)
+          ? (isExemptedMonth && currentDay <= exemptUntilDay)
+          : isExemptedMonth;
 
-      if (
-        globalFineEnabled &&
-        fineEnabledForMember &&
-        !isExemptToday &&
-        !paidFineMonthKeys.has(monthKey) &&
-        daysLate > 0
-      ) {
-        const fineAmount = daysLate * dailyFineRate;
-        overdueMonthsForFine.push({
-          year: currentYear,
-          id: m.id,
-          name: m.name,
-          monthNum: m.monthNum,
-          monthKey,
-          daysLate,
-          fineAmount,
-          installmentAmount: monthlyRate
-        });
+        let daysLate = 0;
+        if (yr < currentYear || idx < currentMonthIdx) {
+          const dueDate = new Date(yr, idx, 15, 23, 59, 59);
+          const todayEnd = new Date(currentYear, currentMonthIdx, currentDay, 23, 59, 59);
+          daysLate = Math.max(1, Math.floor((todayEnd.getTime() - dueDate.getTime()) / (1000 * 60 * 60 * 24)));
+        } else if (currentDay >= 16) {
+          daysLate = currentDay - 15;
+        }
+
+        if (
+          globalFineEnabled &&
+          fineEnabledForMember &&
+          !isExemptToday &&
+          !paidFineMonthKeys.has(monthKey) &&
+          daysLate > 0
+        ) {
+          const fineAmount = daysLate * yrDailyRate;
+          overdueMonthsForFine.push({
+            year: yr,
+            id: m.id,
+            name: m.name,
+            monthNum: m.monthNum,
+            monthKey,
+            daysLate,
+            fineAmount,
+            installmentAmount: yrRate
+          });
+        }
       }
     }
   }
@@ -1838,9 +2108,10 @@ export function getMemberSamitySummary(user?: User | null, appConfigObj?: any): 
     frozenFinesDue.reduce((s, item) => s + (Number(item.daysLate) || 0), 0);
   const autoFineAmount = overdueMonthsForFine.reduce((s, item) => s + item.fineAmount, 0);
   const activeOverdueInstallmentTotal = overdueMonthsForFine.reduce((s, item) => s + item.installmentAmount, 0);
-  const activeDailyFineRate = overdueMonthsForFine.length > 0
-    ? overdueMonthsForFine.length * dailyFineRate
-    : 0;
+  const activeDailyFineRate = overdueMonthsForFine.reduce(
+    (s, item) => s + Math.max(1, Math.round((item.installmentAmount / 1000) * ratePerThousand)),
+    0
+  );
   const manualDueFine = Math.max(0, Number(user.samityDueFine) || 0);
   const totalDueFine = autoFineAmount + frozenFineAmount + manualDueFine;
 
@@ -1850,6 +2121,11 @@ export function getMemberSamitySummary(user?: User | null, appConfigObj?: any): 
     totalDepositWithInvest,
     regularSavingsOnly,
     totalExtraInvest,
+    lifetimeTotalWithInvest: balances.lifetimeTotalWithInvest,
+    lifetimeRegularSavings: balances.lifetimeRegularSavings,
+    lifetimeExtraInvest: balances.lifetimeExtraInvest,
+    selectedYearSummary: balances.yearSummary,
+    profitLossSummary,
     monthlyRate,
     ratePerThousand,
     dailyFineRate,
@@ -2366,6 +2642,442 @@ export async function memberPaySamityDueFine({
   } catch (err: any) {
     console.error('Error in memberPaySamityDueFine:', err);
     return { success: false, message: err?.message || 'জরিমানা পরিশোধ করতে সমস্যা হয়েছে।' };
+  }
+}
+
+/**
+ * Member sets & locks their monthly installment rate for a specific year (January–December) ONCE per year.
+ * Preserves current/past years cleanly so setting a future year NEVER causes false dues or alters prior year history.
+ */
+export async function memberSetYearlySavingsRate({
+  user,
+  year,
+  monthlyRate
+}: {
+  user: User;
+  year: number;
+  monthlyRate: number;
+}): Promise<{
+  success: boolean;
+  message: string;
+  yearlySavingsTargets?: Record<string, number>;
+  yearlySavingsLocked?: Record<string, boolean>;
+}> {
+  const uid = user?.uid || (user as any)?.id;
+  const safeYear = Math.min(2050, Math.max(2026, Math.round(Number(year) || new Date().getFullYear())));
+  const cleanRate = Math.round(Number(monthlyRate) || 0);
+
+  if (!uid) {
+    return { success: false, message: 'সদস্যের পরিচয় পাওয়া যায়নি।' };
+  }
+  if (cleanRate < 500 || cleanRate > 5000000) {
+    return { success: false, message: 'মাসিক কিস্তির হার কমপক্ষে ৳৫০০ টাকা হতে হবে।' };
+  }
+
+  try {
+    const userRef = doc(db, 'users', uid);
+    const nowIso = new Date().toISOString();
+    const curYear = Math.min(2050, Math.max(2026, new Date().getFullYear()));
+    let savedTargets: Record<string, number> = {};
+    let savedLocks: Record<string, boolean> = {};
+
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(userRef);
+      if (!snap.exists()) throw new Error('ব্যবহারকারীর প্রোফাইল পাওয়া যায়নি।');
+      const fresh = { uid: snap.id, ...snap.data() } as User;
+
+      if (fresh.yearlySavingsLocked?.[String(safeYear)]) {
+        throw new Error(`${safeYear} সালের মাসিক কিস্তির হার ইতিমধ্যে ১ বার নির্ধারণ করা হয়ে গেছে। পরিবর্তনের প্রয়োজন হলে এডমিনের সাথে যোগাযোগ করুন।`);
+      }
+
+      const targets = buildPreservedYearlyTargetsMap(fresh, curYear);
+      // Also preserve any prior year that has paid months
+      SAMITY_YEARS.forEach((yr) => {
+        if (yr < safeYear && !targets[String(yr)]) {
+          const hasPaid = SAMITY_MONTHS.some((m, idx) => isUserMonthPaid(fresh, yr, m.id, idx));
+          if (hasPaid) {
+            targets[String(yr)] = getUserMonthlyInstallmentRate(fresh, yr);
+          }
+        }
+      });
+      targets[String(safeYear)] = cleanRate;
+
+      const locks: Record<string, boolean> = { ...(fresh.yearlySavingsLocked || {}), [String(safeYear)]: true };
+      const lockMeta: Record<string, SamityYearlyLockMeta> = {
+        ...(fresh.yearlySavingsLockMeta || {}),
+        [String(safeYear)]: {
+          amount: cleanRate,
+          lockedAt: nowIso,
+          lockedBy: 'member'
+        }
+      };
+
+      const updatePayload: Record<string, any> = {
+        yearlySavingsTargets: targets,
+        yearlySavingsLocked: locks,
+        yearlySavingsLockMeta: lockMeta,
+        updatedAt: nowIso
+      };
+      if (safeYear === curYear) {
+        updatePayload.monthlySavingsTarget = cleanRate;
+      }
+
+      tx.update(userRef, updatePayload);
+
+      const notifRef = doc(collection(db, 'user_notifications'));
+      tx.set(notifRef, {
+        id: notifRef.id,
+        userId: uid,
+        memberId: fresh.memberId || '',
+        title: `🔒 ${safeYear} সালের মাসিক কিস্তি নির্ধারিত (৳${cleanRate.toLocaleString('bn-BD')})`,
+        body: `আপনার ${safeYear} সালের (জানুয়ারি–ডিসেম্বর) মাসিক সঞ্চয় কিস্তির হার ৳${cleanRate.toLocaleString('bn-BD')}/মাস হিসেবে নির্ধারণ করা হয়েছে। পূর্ববর্তী বা অন্য বছরের কিস্তির হিসাব সম্পূর্ণ অপরিবর্তিত রয়েছে।`,
+        message: `${safeYear} সালের মাসিক কিস্তি ৳${cleanRate.toLocaleString('bn-BD')} নির্ধারিত হয়েছে।`,
+        read: false,
+        isPersonal: true,
+        isTransactionHistory: true,
+        category: 'transaction',
+        type: 'samity_yearly_rate',
+        createdAt: nowIso
+      });
+
+      const adminNotifRef = doc(collection(db, 'admin_notifications'));
+      tx.set(adminNotifRef, {
+        id: adminNotifRef.id,
+        title: `📅 ${safeYear} সালের মাসিক কিস্তি সেট (${fresh.name || 'সদস্য'})`,
+        message: `${fresh.name || 'সদস্য'} (${fresh.memberId || 'N/A'}) ${safeYear} সালের জন্য মাসিক কিস্তি ৳${cleanRate.toLocaleString('bn-BD')} নির্ধারণ করেছেন।`,
+        userId: uid,
+        memberId: fresh.memberId || '',
+        userName: fresh.name || '',
+        type: 'samity_yearly_rate',
+        read: false,
+        createdAt: nowIso
+      });
+
+      savedTargets = targets;
+      savedLocks = locks;
+    });
+
+    return {
+      success: true,
+      yearlySavingsTargets: savedTargets,
+      yearlySavingsLocked: savedLocks,
+      message: `✅ ${safeYear} সালের (জানুয়ারি–ডিসেম্বর) মাসিক কিস্তি ৳${cleanRate.toLocaleString('bn-BD')} সফলভাবে নির্ধারিত হয়েছে!`
+    };
+  } catch (err: any) {
+    return { success: false, message: err?.message || 'বছরভিত্তিক কিস্তি সেট করতে সমস্যা হয়েছে।' };
+  }
+}
+
+/**
+ * Admin overrides or updates a member's monthly installment rate for a SPECIFIC year at any time
+ * without touching or corrupting any other year's paid status or dues.
+ */
+export async function adminSetMemberYearlySavingsRate({
+  member,
+  year,
+  monthlyRate,
+  lockForMember = true,
+  reason = '',
+  adminName = 'এডমিন'
+}: {
+  member: User;
+  year: number;
+  monthlyRate: number;
+  lockForMember?: boolean;
+  reason?: string;
+  adminName?: string;
+}): Promise<{
+  success: boolean;
+  message: string;
+  yearlySavingsTargets?: Record<string, number>;
+  yearlySavingsLocked?: Record<string, boolean>;
+  yearlySavingsLockMeta?: Record<string, SamityYearlyLockMeta>;
+}> {
+  const uid = member?.uid || (member as any)?.id;
+  const safeYear = Math.min(2050, Math.max(2026, Math.round(Number(year) || new Date().getFullYear())));
+  const cleanRate = Math.round(Number(monthlyRate) || 0);
+
+  if (!uid) {
+    return { success: false, message: 'সদস্যের প্রোফাইল পাওয়া যায়নি।' };
+  }
+  if (cleanRate < 500 || cleanRate > 5000000) {
+    return { success: false, message: 'সঠিক মাসিক কিস্তির হার লিখুন (কমপক্ষে ৳৫০০)।' };
+  }
+
+  try {
+    const userRef = doc(db, 'users', uid);
+    const nowIso = new Date().toISOString();
+    const curYear = Math.min(2050, Math.max(2026, new Date().getFullYear()));
+    let savedTargets: Record<string, number> = {};
+    let savedLocks: Record<string, boolean> = {};
+    let savedMeta: Record<string, SamityYearlyLockMeta> = {};
+
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(userRef);
+      if (!snap.exists()) throw new Error('সদস্যের প্রোফাইল পাওয়া যায়নি।');
+      const fresh = { uid: snap.id, ...snap.data() } as User;
+
+      const targets = buildPreservedYearlyTargetsMap(fresh, curYear);
+      SAMITY_YEARS.forEach((yr) => {
+        if (yr !== safeYear && !targets[String(yr)]) {
+          const hasPaid = SAMITY_MONTHS.some((m, idx) => isUserMonthPaid(fresh, yr, m.id, idx));
+          if (hasPaid) {
+            targets[String(yr)] = getUserMonthlyInstallmentRate(fresh, yr);
+          }
+        }
+      });
+      targets[String(safeYear)] = cleanRate;
+
+      const locks: Record<string, boolean> = {
+        ...(fresh.yearlySavingsLocked || {}),
+        [String(safeYear)]: Boolean(lockForMember)
+      };
+      const meta: Record<string, SamityYearlyLockMeta> = {
+        ...(fresh.yearlySavingsLockMeta || {}),
+        [String(safeYear)]: {
+          amount: cleanRate,
+          lockedAt: nowIso,
+          lockedBy: 'admin',
+          adminName,
+          note: reason.trim()
+        }
+      };
+
+      const updatePayload: Record<string, any> = {
+        yearlySavingsTargets: targets,
+        yearlySavingsLocked: locks,
+        yearlySavingsLockMeta: meta,
+        updatedAt: nowIso
+      };
+      if (safeYear === curYear) {
+        updatePayload.monthlySavingsTarget = cleanRate;
+      }
+
+      tx.update(userRef, updatePayload);
+
+      const cleanNote = reason.trim();
+      const txRef = doc(collection(db, 'transactions'));
+      tx.set(txRef, {
+        id: txRef.id,
+        userId: uid,
+        userName: fresh.name || member.name || '',
+        userPhone: fresh.phone || member.phone || '',
+        memberId: fresh.memberId || member.memberId || '',
+        type: 'samity_yearly_rate_update',
+        category: 'samity_admin',
+        typeLabel: `${safeYear} সালের মাসিক কিস্তির হার পরিবর্তন`,
+        amount: cleanRate,
+        status: 'approved',
+        isApproved: true,
+        paymentMethod: adminName,
+        description: `${adminName} কর্তৃক ${safeYear} সালের মাসিক কিস্তির হার ৳${cleanRate.toLocaleString('bn-BD')}/মাস নির্ধারণ করা হয়েছে।${cleanNote ? ` কারণ: ${cleanNote}` : ''}`,
+        createdAt: nowIso,
+        receiptNo: `RATE-${safeYear}-${Date.now()}`
+      });
+
+      const notifRef = doc(collection(db, 'user_notifications'));
+      tx.set(notifRef, {
+        id: notifRef.id,
+        userId: uid,
+        memberId: fresh.memberId || member.memberId || '',
+        phone: fresh.phone || member.phone || '',
+        userPhone: fresh.phone || member.phone || '',
+        title: `📢 ${safeYear} সালের মাসিক কিস্তি আপডেট (৳${cleanRate.toLocaleString('bn-BD')})`,
+        body: `এডমিন প্যানেল থেকে আপনার ${safeYear} সালের (জানুয়ারি–ডিসেম্বর) মাসিক কিস্তির হার ৳${cleanRate.toLocaleString('bn-BD')}/মাস নির্ধারণ করা হয়েছে।${cleanNote ? ` মন্তব্য: ${cleanNote}` : ''} অন্য বছরের পূর্বের হিসাব অপরিবর্তিত থাকবে।`,
+        message: `${safeYear} সালের মাসিক কিস্তি ৳${cleanRate.toLocaleString('bn-BD')}/মাস করা হয়েছে।`,
+        read: false,
+        isPersonal: true,
+        isTransactionHistory: true,
+        type: 'samity_yearly_rate_update',
+        category: 'samity',
+        createdAt: nowIso
+      });
+
+      savedTargets = targets;
+      savedLocks = locks;
+      savedMeta = meta;
+    });
+
+    return {
+      success: true,
+      yearlySavingsTargets: savedTargets,
+      yearlySavingsLocked: savedLocks,
+      yearlySavingsLockMeta: savedMeta,
+      message: `✅ ${safeYear} সালের মাসিক কিস্তি ৳${cleanRate.toLocaleString('bn-BD')}/মাস সেট করে মেম্বারকে নোটিফিকেশন পাঠানো হয়েছে!`
+    };
+  } catch (err: any) {
+    return { success: false, message: err?.message || 'বছরভিত্তিক কিস্তি আপডেট করতে সমস্যা হয়েছে।' };
+  }
+}
+
+/**
+ * Atomic Admin CRUD for Project-Wise Profit (+) and Loss (-) entries per member.
+ * Auto-calculates Net Profit/Loss, updates profitsBalance, logs transaction, and sends user notification.
+ */
+export async function adminSaveMemberProjectProfitLoss({
+  member,
+  action,
+  entry,
+  entryId,
+  adminName = 'এডমিন'
+}: {
+  member: User;
+  action: 'add' | 'update' | 'delete';
+  entry?: Partial<SamityProjectProfitLossEntry>;
+  entryId?: string;
+  adminName?: string;
+}): Promise<{
+  success: boolean;
+  message: string;
+  entries?: SamityProjectProfitLossEntry[];
+  netProfitLoss?: number;
+}> {
+  const uid = member?.uid || (member as any)?.id;
+  if (!uid) {
+    return { success: false, message: 'সদস্যের প্রোফাইল পাওয়া যায়নি।' };
+  }
+
+  if (action !== 'delete') {
+    const pName = String(entry?.projectName || '').trim();
+    const amt = Math.round(Number(entry?.amount) || 0);
+    if (!pName) {
+      return { success: false, message: 'অনুগ্রহ করে প্রজেক্টের নাম লিখুন।' };
+    }
+    if (amt <= 0) {
+      return { success: false, message: 'লাভ বা লসের সঠিক টাকার পরিমাণ লিখুন।' };
+    }
+  }
+
+  try {
+    const userRef = doc(db, 'users', uid);
+    const nowIso = new Date().toISOString();
+    let finalList: SamityProjectProfitLossEntry[] = [];
+    let finalNet = 0;
+
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(userRef);
+      if (!snap.exists()) throw new Error('সদস্যের প্রোফাইল পাওয়া যায়নি।');
+      const fresh = snap.data() as User;
+      const existingList: SamityProjectProfitLossEntry[] = Array.isArray(fresh.samityProjectProfitLoss)
+        ? [...fresh.samityProjectProfitLoss]
+        : [];
+
+      let targetEntry: SamityProjectProfitLossEntry | undefined;
+      if (action === 'add' && entry) {
+        targetEntry = {
+          id: entry.id || `pl_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          projectName: String(entry.projectName || '').trim(),
+          type: entry.type === 'loss' ? 'loss' : 'profit',
+          amount: Math.round(Number(entry.amount) || 0),
+          year: Number(entry.year) || new Date().getFullYear(),
+          date: entry.date || nowIso.split('T')[0],
+          note: String(entry.note || '').trim(),
+          createdAt: nowIso,
+          createdBy: adminName
+        };
+        finalList = [targetEntry, ...existingList];
+      } else if (action === 'update' && entryId && entry) {
+        finalList = existingList.map((item) => {
+          if (item.id !== entryId) return item;
+          targetEntry = {
+            ...item,
+            projectName: String(entry.projectName || item.projectName).trim(),
+            type: entry.type === 'loss' ? 'loss' : 'profit',
+            amount: Math.round(Number(entry.amount) || 0),
+            year: Number(entry.year) || item.year || new Date().getFullYear(),
+            date: entry.date || item.date || nowIso.split('T')[0],
+            note: String(entry.note ?? item.note ?? '').trim(),
+            updatedAt: nowIso
+          };
+          return targetEntry;
+        });
+      } else if (action === 'delete' && entryId) {
+        targetEntry = existingList.find((item) => item.id === entryId);
+        finalList = existingList.filter((item) => item.id !== entryId);
+      } else {
+        finalList = existingList;
+      }
+
+      let totalProfit = 0;
+      let totalLoss = 0;
+      finalList.forEach((item) => {
+        const amt = Math.max(0, Number(item.amount) || 0);
+        if (item.type === 'loss') totalLoss += amt;
+        else totalProfit += amt;
+      });
+      finalNet = totalProfit - totalLoss;
+
+      tx.update(userRef, {
+        samityProjectProfitLoss: finalList,
+        profitsBalance: finalNet,
+        updatedAt: nowIso
+      });
+
+      const isLoss = targetEntry?.type === 'loss';
+      const entryAmt = Math.max(0, Number(targetEntry?.amount) || 0);
+      const pName = targetEntry?.projectName || 'প্রজেক্ট';
+      const signedNetLabel = finalNet >= 0 ? `+৳${finalNet.toLocaleString('bn-BD')}` : `-৳${Math.abs(finalNet).toLocaleString('bn-BD')}`;
+
+      const txRef = doc(collection(db, 'transactions'));
+      tx.set(txRef, {
+        id: txRef.id,
+        userId: uid,
+        userName: fresh.name || member.name || '',
+        userPhone: fresh.phone || member.phone || '',
+        memberId: fresh.memberId || member.memberId || '',
+        type: action === 'delete' ? 'samity_profit_loss_delete' : (isLoss ? 'samity_project_loss' : 'samity_project_profit'),
+        category: 'profit_loss',
+        typeLabel: action === 'delete'
+          ? `প্রজেক্ট লাভ-লস মুছে ফেলা (${pName})`
+          : `${isLoss ? 'প্রজেক্ট লস (-)' : 'প্রজেক্ট লাভ (+)'} — ${pName}`,
+        amount: entryAmt,
+        status: 'approved',
+        isApproved: true,
+        paymentMethod: adminName,
+        description: action === 'delete'
+          ? `এডমিন ${adminName} কর্তৃক "${pName}" প্রজেক্টের লাভ-লস এন্ট্রি মুছে ফেলা হয়েছে। বর্তমান নিট লাভ/লস: ${signedNetLabel}।`
+          : `"${pName}" প্রজেক্টে ${isLoss ? `লস -৳${entryAmt.toLocaleString('bn-BD')}` : `লাভ +৳${entryAmt.toLocaleString('bn-BD')}`} যুক্ত হয়েছে।${targetEntry?.note ? ` (${targetEntry.note})` : ''} নিট লাভ/লস: ${signedNetLabel}।`,
+        createdAt: nowIso,
+        receiptNo: `PL-${Date.now()}`
+      });
+
+      const notifRef = doc(collection(db, 'user_notifications'));
+      tx.set(notifRef, {
+        id: notifRef.id,
+        userId: uid,
+        memberId: fresh.memberId || member.memberId || '',
+        phone: fresh.phone || member.phone || '',
+        userPhone: fresh.phone || member.phone || '',
+        title: action === 'delete'
+          ? `✏️ প্রজেক্ট লাভ-লস হিসাব আপডেট (${signedNetLabel})`
+          : isLoss
+            ? `📉 প্রজেক্ট লস হিসাব: -৳${entryAmt.toLocaleString('bn-BD')} (${pName})`
+            : `📈 প্রজেক্ট লাভ যুক্ত হয়েছে: +৳${entryAmt.toLocaleString('bn-BD')} (${pName})`,
+        body: action === 'delete'
+          ? `"${pName}" প্রজেক্টের লাভ-লস রেকর্ড সংশোধন করা হয়েছে। আপনার বর্তমান নিট লাভ/লস: ${signedNetLabel}।`
+          : `"${pName}" প্রজেক্ট থেকে আপনার একাউন্টে ${isLoss ? `লস (-৳${entryAmt.toLocaleString('bn-BD')})` : `লাভ (+৳${entryAmt.toLocaleString('bn-BD')})`} যুক্ত হয়েছে।${targetEntry?.note ? ` মন্তব্য: ${targetEntry.note}` : ''} আপনার নিট লাভ/লস: ${signedNetLabel}।`,
+        message: `প্রজেক্ট লাভ/লস আপডেট (${pName}): ${signedNetLabel}`,
+        read: false,
+        isPersonal: true,
+        isTransactionHistory: true,
+        category: 'profit_loss',
+        notifyType: isLoss ? 'debit' : 'credit',
+        amount: entryAmt,
+        createdAt: nowIso
+      });
+    });
+
+    return {
+      success: true,
+      entries: finalList,
+      netProfitLoss: finalNet,
+      message: action === 'delete'
+        ? '✅ প্রজেক্ট লাভ/লস এন্ট্রি মুছে ফেলে সদস্যকে নোটিফিকেশন পাঠানো হয়েছে!'
+        : '✅ প্রজেক্ট লাভ/লস হিসাব সফলভাবে সংরক্ষণ ও সদস্যকে নোটিফিকেশন পাঠানো হয়েছে!'
+    };
+  } catch (err: any) {
+    console.error('Error in adminSaveMemberProjectProfitLoss:', err);
+    return { success: false, message: err?.message || 'প্রজেক্ট লাভ/লস সংরক্ষণ করতে সমস্যা হয়েছে।' };
   }
 }
 

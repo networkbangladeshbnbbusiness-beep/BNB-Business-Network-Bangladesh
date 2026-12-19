@@ -3013,8 +3013,11 @@ function AdminPanelContent(props: AdminPanelProps) {
 
   // Custom 12-Month Samity Savings Allocator & 4-Slot Extra Invest state
   const [editSamityPaidMonths, setEditSamityPaidMonths] = useState<string[]>([]);
+  const [editSamityPaidMonthAmounts, setEditSamityPaidMonthAmounts] = useState<Record<string, number>>({});
+  const [editYearlySavingsTargets, setEditYearlySavingsTargets] = useState<Record<string, number>>({});
+  const [editYearlySavingsLocked, setEditYearlySavingsLocked] = useState<Record<string, boolean>>({});
   const [editSamityExtraInvestments, setEditSamityExtraInvestments] = useState<SamityExtraInvestEntry[]>([]);
-  const [editTrackerSelectedYear, setEditTrackerSelectedYear] = useState<number>(2026);
+  const [editTrackerSelectedYear, setEditTrackerSelectedYear] = useState<number>(Math.min(2050, Math.max(2026, new Date().getFullYear())));
 
   const openDeleteUserModal = (u: any) => {
     setUserToDelete(u);
@@ -3219,10 +3222,19 @@ function AdminPanelContent(props: AdminPanelProps) {
     setEditAppLockCode(u.appLockCode || '');
     setEditIsAppLocked(Boolean(u.isAppLocked));
     const rawPaid = Array.isArray(u.samityPaidMonths) ? u.samityPaidMonths : [];
-    const normalizedPaid = normalizePaidMonthsArray(rawPaid, u.savings || 0, u.monthlySavingsTarget || 1000);
+    const normalizedPaid = normalizePaidMonthsArray(rawPaid);
     setEditSamityPaidMonths(normalizedPaid);
+    setEditSamityPaidMonthAmounts(
+      u.samityPaidMonthAmounts && typeof u.samityPaidMonthAmounts === 'object' ? { ...u.samityPaidMonthAmounts } : {}
+    );
+    setEditYearlySavingsTargets(
+      u.yearlySavingsTargets && typeof u.yearlySavingsTargets === 'object' ? { ...u.yearlySavingsTargets } : {}
+    );
+    setEditYearlySavingsLocked(
+      u.yearlySavingsLocked && typeof u.yearlySavingsLocked === 'object' ? { ...u.yearlySavingsLocked } : {}
+    );
     setEditSamityExtraInvestments(Array.isArray(u.samityExtraInvestments) ? [...u.samityExtraInvestments] : []);
-    setEditTrackerSelectedYear(2026);
+    setEditTrackerSelectedYear(Math.min(2050, Math.max(2026, new Date().getFullYear())));
     const resolvedCategory = (u.memberCategory && ['owner', 'shareholder', 'investor', 'supporter', 'regular'].includes(u.memberCategory))
       ? (u.memberCategory as 'owner' | 'shareholder' | 'investor' | 'supporter' | 'regular')
       : getSamityMemberTier(u);
@@ -3253,6 +3265,15 @@ function AdminPanelContent(props: AdminPanelProps) {
           if (freshData.superShopBalance !== undefined) setEditSuperShopBalance(Number(freshData.superShopBalance) || 0);
           if (freshData.dueLoan !== undefined) setEditDueLoan(Number(freshData.dueLoan) || 0);
           if (Array.isArray(freshData.samityExtraInvestments)) setEditSamityExtraInvestments(freshData.samityExtraInvestments);
+          if (freshData.samityPaidMonthAmounts && typeof freshData.samityPaidMonthAmounts === 'object') {
+            setEditSamityPaidMonthAmounts({ ...freshData.samityPaidMonthAmounts });
+          }
+          if (freshData.yearlySavingsTargets && typeof freshData.yearlySavingsTargets === 'object') {
+            setEditYearlySavingsTargets({ ...freshData.yearlySavingsTargets });
+          }
+          if (freshData.yearlySavingsLocked && typeof freshData.yearlySavingsLocked === 'object') {
+            setEditYearlySavingsLocked({ ...freshData.yearlySavingsLocked });
+          }
         }
       }).catch(() => {});
       getDoc(doc(db, 'ration_cards', targetUid)).then(rSnap => {
@@ -10196,8 +10217,13 @@ function AdminPanelContent(props: AdminPanelProps) {
         monthlySavingsTarget: editMemberCategory === 'regular'
           ? (Number(editMonthlySavingsTarget) || 0)
           : (Number(editMonthlySavingsTarget) || (editMemberCategory === 'owner' ? 5000 : editMemberCategory === 'shareholder' ? 3000 : editMemberCategory === 'investor' ? 2000 : 1000)),
-        // Strictly preserve Admin's explicit month selections (earlier or later) without synthesizing/slicing!
+        // Strictly preserve Admin's explicit month selections, per-year targets, paid amounts & profit/loss!
         samityPaidMonths: normalizePaidMonthsArray(editSamityPaidMonths),
+        samityPaidMonthAmounts: editSamityPaidMonthAmounts || {},
+        yearlySavingsTargets: editYearlySavingsTargets || {},
+        yearlySavingsLocked: editYearlySavingsLocked || {},
+        samityProjectProfitLoss: Array.isArray(editingUser.samityProjectProfitLoss) ? editingUser.samityProjectProfitLoss : [],
+        profitsBalance: editingUser.profitsBalance !== undefined ? (Number(editingUser.profitsBalance) || 0) : 0,
         ...(() => {
           const cleanExtraList = Array.isArray(editSamityExtraInvestments) ? editSamityExtraInvestments : [];
           const qPaidSet = new Set<string>(Array.isArray(editingUser.samityQuarterlyPaidMonths) ? editingUser.samityQuarterlyPaidMonths : []);
@@ -12473,6 +12499,12 @@ function AdminPanelContent(props: AdminPanelProps) {
     customNoticeText,
     setCustomNoticeText,
     editSamityPaidMonths,
+    editSamityPaidMonthAmounts,
+    setEditSamityPaidMonthAmounts,
+    editYearlySavingsTargets,
+    setEditYearlySavingsTargets,
+    editYearlySavingsLocked,
+    setEditYearlySavingsLocked,
     editSamityExtraInvestments,
     setEditSamityExtraInvestments,
     editTrackerSelectedYear,

@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { db } from '../../lib/firebase';
 import { SAMITY_MONTHS, SAMITY_YEARS, getUniquePaidMonthsCount, normalizePaidMonthsArray, getEffectiveBalance } from '../../types';
-import { processUserSamitySavingsAutoDeduction, processBulkSamitySavingsAutoDeduction, calculateSamityFine, getMemberSamitySummary, adminDeductSamityFineWithNotice, adminSetMemberDueFineWithNotice, adminSendSamityFineNotice, MemberSamityOverdueMonth, MemberSamitySummary } from '../../lib/samitySavingsEngine';
+import { processUserSamitySavingsAutoDeduction, processBulkSamitySavingsAutoDeduction, calculateSamityFine, getMemberSamitySummary, adminDeductSamityFineWithNotice, adminSetMemberDueFineWithNotice, adminSendSamityFineNotice, MemberSamityOverdueMonth, MemberSamitySummary, isUserMonthPaid, getSamityProfitLossSummary } from '../../lib/samitySavingsEngine';
 console.log("AdminPanel: DB initialized:", !!db);
 import { 
   collection, 
@@ -1976,27 +1976,20 @@ export function AdminSamitySection(props: any) {
 
                 const isSamityMemberUser = (u: any) => isRegisteredSamityInvestor(u);
                 const isSwitchOffUser = (u: any) => isSamitySwitchOff(u);
-                const currentMonthNumber = new Date().getMonth() + 1;
-
-                const getPaidMonthsCountForUser = (u: any) => {
-                  if (Array.isArray(u.samityPaidMonths) && u.samityPaidMonths.length > 0) {
-                    return getUniquePaidMonthsCount(u.samityPaidMonths, u.savings, u.monthlySavingsTarget);
-                  }
-                  const monthlyRate = Number(u.monthlySavingsTarget) || (isOwnerUser(u) ? 5000 : isShareholderUser(u) ? 3000 : isInvestorUser(u) ? 2000 : isSupporterUser(u) ? 1000 : 1000);
-                  const savings = Number(u.savings) || Number(u.dpsBalance) || 0;
-                  return Math.floor(savings / monthlyRate);
-                };
+                const currentYearNow = new Date().getFullYear();
+                const currentMonthIdxNow = new Date().getMonth();
+                const currentMonthIdNow = SAMITY_MONTHS[currentMonthIdxNow]?.id || 'jan';
 
                 const isPaidCurrentMonthUser = (u: any) => {
                   if (!isSamityMemberUser(u)) return false;
                   if (isSwitchOffUser(u)) return false;
-                  return getPaidMonthsCountForUser(u) >= currentMonthNumber;
+                  return isUserMonthPaid(u, currentYearNow, currentMonthIdNow, currentMonthIdxNow);
                 };
 
                 const isDueCurrentMonthUser = (u: any) => {
                   if (!isSamityMemberUser(u)) return false;
                   if (isSwitchOffUser(u)) return false;
-                  return getPaidMonthsCountForUser(u) < currentMonthNumber;
+                  return !isUserMonthPaid(u, currentYearNow, currentMonthIdNow, currentMonthIdxNow);
                 };
 
                 const isResetRequestedUser = (u: any) => Boolean(
@@ -3171,6 +3164,15 @@ export function AdminSamitySection(props: any) {
                                         ইনভেস্ট: ৳{fineMapByUid[u.uid].totalExtraInvest.toLocaleString('bn-BD')}
                                       </span>
                                     )}
+                                    {(() => {
+                                      const plNet = getSamityProfitLossSummary(u).netProfitLoss;
+                                      if (plNet === 0) return null;
+                                      return (
+                                        <span className={`text-[8px] font-black block ${plNet > 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
+                                          {plNet > 0 ? 'লাভ' : 'লস'}: {plNet > 0 ? '+' : '-'}৳{Math.abs(plNet).toLocaleString('bn-BD')}
+                                        </span>
+                                      );
+                                    })()}
                                   </div>
                                   <div>
                                     <span className="text-[8.5px] font-bold text-rose-700 block uppercase leading-none">বকেয়া জরিমানা</span>

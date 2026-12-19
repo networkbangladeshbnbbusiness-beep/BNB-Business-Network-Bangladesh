@@ -33,11 +33,25 @@ export interface BiometricVerifyResult {
 interface NativeBiometricPluginInterface {
   isAvailable(): Promise<{
     available: boolean;
+    deviceBiometricAvailable?: boolean;
     status?: number;
     biometryType?: string;
     noneEnrolled?: boolean;
     reason?: string;
     error?: string;
+  }>;
+  verifyDeviceBiometric(options: {
+    title?: string;
+    subtitle?: string;
+    negativeText?: string;
+  }): Promise<{
+    verified: boolean;
+    usePin?: boolean;
+    cancelled?: boolean;
+    unsupported?: boolean;
+    noneEnrolled?: boolean;
+    errorCode?: number;
+    message?: string;
   }>;
   hasCredential(options: { uid: string }): Promise<{
     exists: boolean;
@@ -945,6 +959,234 @@ export async function disableRealBiometric(
     return {
       success: false,
       message: isBn ? 'সার্ভারের সাথে সংযোগ পাওয়া যায়নি।' : 'Unable to reach server.'
+    };
+  }
+}
+
+const LOCAL_ONLY_LOCK_WEBAUTHN_KEY = 'bnb_local_lock_webauthn_id';
+
+/**
+ * Checks device fingerprint availability for "নিরাপত্তা লক" strictly on-device.
+ * Never sends biometric data to any server.
+ */
+export async function checkLockScreenBiometricSupport(
+  lang: Language = getStoredLanguage()
+): Promise<BiometricSupportInfo> {
+  const isBn = lang === 'bn';
+
+  if (isNativeAndroidBiometricRuntime()) {
+    try {
+      const res = await NativeBiometric.isAvailable();
+      const canUse = Boolean(res?.deviceBiometricAvailable ?? res?.available);
+      if (canUse) {
+        return {
+          supported: true,
+          platformAvailable: true,
+          isEmbeddedIframeBlocked: false
+        };
+      }
+      return {
+        supported: false,
+        platformAvailable: false,
+        isEmbeddedIframeBlocked: false,
+        reason: res?.noneEnrolled
+          ? (isBn ? 'এই ফোনে কোনো ফিঙ্গারপ্রিন্ট সেট করা নেই। PIN ব্যবহার করুন।' : 'No fingerprint is enrolled on this phone. Use PIN.')
+          : (isBn ? 'এই ফোনে ফিঙ্গারপ্রিন্ট সুবিধা পাওয়া যায়নি। PIN ব্যবহার করুন।' : 'Fingerprint sensor is unavailable on this phone. Use PIN.')
+      };
+    } catch {
+      return {
+        supported: false,
+        platformAvailable: false,
+        isEmbeddedIframeBlocked: false,
+        reason: isBn ? 'এই ফোনে ফিঙ্গারপ্রিন্ট সুবিধা পাওয়া যায়নি। PIN ব্যবহার করুন।' : 'Fingerprint sensor unavailable. Use PIN.'
+      };
+    }
+  }
+
+  const webSupport = await checkBiometricHardwareSupport(lang);
+  if (!webSupport.supported || webSupport.isEmbeddedIframeBlocked) {
+    return {
+      supported: false,
+      platformAvailable: false,
+      isEmbeddedIframeBlocked: webSupport.isEmbeddedIframeBlocked,
+      reason: isBn ? 'এই ফোনে ফিঙ্গারপ্রিন্ট সুবিধা পাওয়া যায়নি। PIN ব্যবহার করুন।' : 'Fingerprint authentication is unavailable here. Use PIN.'
+    };
+  }
+  return webSupport;
+}
+
+/**
+ * Pure on-device sensor verification for "নিরাপত্তা লক":
+ * - Play Store / Android APK: Native Android BiometricPrompt (BIOMETRIC_STRONG | BIOMETRIC_WEAK)
+ * - Web Browser: Local on-device OS WebAuthn platform authenticator challenge (no server upload)
+ * ZERO fingerprint data, public keys, or biometric signals leave the device.
+ */
+export async function verifyLockScreenDeviceBiometric(
+  lang: Language = getStoredLanguage(),
+  userHint?: { uid?: string; label?: string }
+): Promise<{
+  verified: boolean;
+  cancelled?: boolean;
+  usePin?: boolean;
+  unsupported?: boolean;
+  message: string;
+}> {
+  const isBn = lang === 'bn';
+
+  if (isNativeAndroidBiometricRuntime()) {
+    try {
+      const res = await NativeBiometric.verifyDeviceBiometric({
+        title: isBn ? 'আঙুল দিয়ে খুলুন' : 'Unlock with Fingerprint',
+        subtitle: isBn ? 'ফোনের ফিঙ্গারপ্রিন্ট সেন্সরে আঙুল দিন' : 'Touch your phone fingerprint sensor',
+        negativeText: isBn ? 'PIN ব্যবহার করুন' : 'Use PIN'
+      });
+      if (res?.verified) {
+        return {
+          verified: true,
+          message: isBn ? 'সফল হয়েছে।' : 'Verified.'
+        };
+      }
+      return {
+        verified: false,
+        cancelled: Boolean(res?.cancelled),
+        usePin: Boolean(res?.usePin),
+        unsupported: Boolean(res?.unsupported),
+        message:
+          res?.message ||
+          (isBn ? 'ফিঙ্গারপ্রিন্ট মেলেনি। আবার চেষ্টা করুন অথবা PIN ব্যবহার করুন।' : 'Fingerprint failed. Try again or use PIN.')
+      };
+    } catch {
+      return {
+        verified: false,
+        unsupported: true,
+        message: isBn ? 'এই ফোনে ফিঙ্গারপ্রিন্ট সুবিধা পাওয়া যায়নি। PIN ব্যবহার করুন।' : 'Fingerprint unavailable. Use PIN.'
+      };
+    }
+  }
+
+  const support = await checkLockScreenBiometricSupport(lang);
+  if (!support.supported) {
+    return {
+      verified: false,
+      unsupported: true,
+      message: support.reason || (isBn ? 'এই ফোনে ফিঙ্গারপ্রিন্ট সুবিধা পাওয়া যায়নি। PIN ব্যবহার করুন।' : 'Fingerprint unavailable. Use PIN.')
+    };
+  }
+
+  try {
+    const storedKey = `${LOCAL_ONLY_LOCK_WEBAUTHN_KEY}_${userHint?.uid || 'device'}`;
+    let existingCredId = '';
+    try {
+      existingCredId = localStorage.getItem(storedKey) || '';
+    } catch {}
+
+    const randomChallenge = new Uint8Array(32);
+    window.crypto.getRandomValues(randomChallenge);
+
+    if (existingCredId) {
+      try {
+        const assertion = (await navigator.credentials.get({
+          publicKey: {
+            challenge: randomChallenge.buffer,
+            rpId: window.location.hostname,
+            allowCredentials: [
+              {
+                type: 'public-key',
+                id: base64UrlToBuffer(existingCredId),
+                transports: ['internal']
+              }
+            ],
+            userVerification: 'required',
+            timeout: 60000
+          }
+        })) as PublicKeyCredential | null;
+
+        if (assertion) {
+          return {
+            verified: true,
+            message: isBn ? 'সফল হয়েছে।' : 'Verified.'
+          };
+        }
+        return {
+          verified: false,
+          cancelled: true,
+          message: isBn ? 'ফিঙ্গারপ্রিন্ট যাচাই বাতিল হয়েছে। আবার চেষ্টা করুন অথবা PIN ব্যবহার করুন।' : 'Cancelled. Try again or use PIN.'
+        };
+      } catch (getErr: any) {
+        if (getErr?.name === 'InvalidStateError' || getErr?.name === 'UnknownError') {
+          try {
+            localStorage.removeItem(storedKey);
+          } catch {}
+          existingCredId = '';
+        } else {
+          throw getErr;
+        }
+      }
+    }
+
+    const userIdBytes = new Uint8Array(16);
+    window.crypto.getRandomValues(userIdBytes);
+    const created = (await navigator.credentials.create({
+      publicKey: {
+        challenge: randomChallenge.buffer,
+        rp: {
+          name: 'BNB Business Network Bangladesh',
+          id: window.location.hostname
+        },
+        user: {
+          id: userIdBytes.buffer,
+          name: userHint?.uid || 'bnb_member',
+          displayName: userHint?.label || 'BNB Member'
+        },
+        pubKeyCredParams: [
+          { type: 'public-key', alg: -7 },
+          { type: 'public-key', alg: -257 }
+        ],
+        authenticatorSelection: {
+          authenticatorAttachment: 'platform',
+          userVerification: 'required',
+          residentKey: 'preferred'
+        },
+        attestation: 'none',
+        timeout: 60000
+      }
+    })) as PublicKeyCredential | null;
+
+    if (created) {
+      const credId = created.id || bufferToBase64Url(created.rawId);
+      try {
+        localStorage.setItem(storedKey, credId);
+      } catch {}
+      return {
+        verified: true,
+        message: isBn ? 'সফল হয়েছে।' : 'Verified.'
+      };
+    }
+
+    return {
+      verified: false,
+      cancelled: true,
+      message: isBn ? 'ফিঙ্গারপ্রিন্ট যাচাই বাতিল হয়েছে। আবার চেষ্টা করুন অথবা PIN ব্যবহার করুন।' : 'Cancelled. Use PIN.'
+    };
+  } catch (err: any) {
+    const name = String(err?.name || '');
+    if (name === 'NotAllowedError') {
+      return {
+        verified: false,
+        cancelled: true,
+        message: isBn ? 'ফিঙ্গারপ্রিন্ট যাচাই বাতিল হয়েছে। আবার চেষ্টা করুন অথবা PIN ব্যবহার করুন।' : 'Cancelled. Try again or use PIN.'
+      };
+    }
+    if (name === 'SecurityError' || name === 'NotSupportedError') {
+      return {
+        verified: false,
+        unsupported: true,
+        message: isBn ? 'এই ডিভাইসে ফিঙ্গারপ্রিন্ট সুবিধা পাওয়া যায়নি। PIN ব্যবহার করুন।' : 'Fingerprint unavailable. Use PIN.'
+      };
+    }
+    return {
+      verified: false,
+      message: isBn ? 'ফিঙ্গারপ্রিন্ট মেলেনি। আবার চেষ্টা করুন অথবা PIN ব্যবহার করুন।' : 'Fingerprint failed. Use PIN.'
     };
   }
 }

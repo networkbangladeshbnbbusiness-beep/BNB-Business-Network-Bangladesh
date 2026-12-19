@@ -4,20 +4,17 @@ import { maskSecretPhone, convertBengaliToEnglishDigits, verifyUserPin, findUser
 import { sendEmailOtpDirect, verifyEmailOtpUniversal } from '../lib/emailOtpService';
 import { db } from '../lib/firebase';
 import { doc, getDoc, collection, query, where, getDocs, updateDoc, setDoc, onSnapshot } from 'firebase/firestore';
-import { KeyRound, LogOut, ArrowRight, ShieldAlert, Check, X, Search, Lock, ShieldCheck, Eye, EyeOff, LockKeyhole } from 'lucide-react';
+import { KeyRound, Fingerprint, LogOut, ArrowRight, ShieldAlert, Check, X, Search, Lock, ShieldCheck, Eye, EyeOff, LockKeyhole } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { BNBLogo } from './BNBLogo';
 import { getLockoutState, recordFailedAttempt, clearLockoutState, LockoutState } from '../lib/lockoutUtils';
 import LockoutScreen from './LockoutScreen';
 import { apiUrl } from '../config/api';
-import { isOfficialAdminUser, registerServerAdminSession, clearStoredAdminToken, setStoredAdminToken } from '../lib/adminAccessControl';
-import { useBiometricAutoPrompt, BiometricStatusNotice } from './BiometricAutoTrigger';
+import { isOfficialAdminUser, registerServerAdminSession, clearStoredAdminToken, setStoredAdminToken, getStoredAdminToken } from '../lib/adminAccessControl';
 import {
+  checkLockScreenBiometricSupport,
   clearLocalBiometricCache,
-  consumeServerActionToken,
-  markBiometricFirstPinPromptDone,
-  registerRealBiometric,
-  shouldPromptBiometricAfterFirstPin
+  verifyLockScreenDeviceBiometric
 } from '../lib/biometricAuth';
 
 // Comprehensive global country list with flags & dialed codes
@@ -204,56 +201,92 @@ export default function LockScreen({
     };
   }, [user?.uid]);
 
-  const effectiveLockUser = liveLockUser || prefetchedUserDocRef.current || user;
   const isOfficialAdminUnlock = Boolean(isOfficialAdminUser(user) && !isLogoutMode);
-  const lockActionType = isLogoutMode
-    ? 'logout_unlock'
-    : user?.isAppLocked
-    ? 'secret_app_unlock'
-    : isOfficialAdminUnlock
-    ? 'admin_unlock'
-    : 'pin_unlock';
+  const requiresServerAdminPin = Boolean(isOfficialAdminUnlock && !getStoredAdminToken());
+  const isSecretLocked = !!user?.isAppLocked;
 
   const [showForgotPinModal, setShowForgotPinModal] = useState(false);
+  const [showPinPad, setShowPinPad] = useState<boolean>(requiresServerAdminPin);
+  const [bioChecking, setBioChecking] = useState<boolean>(false);
+  const [bioSupported, setBioSupported] = useState<boolean | null>(null);
+  const [bioMessage, setBioMessage] = useState<string>('');
+  const bioRunningRef = useRef(false);
+  const bioAutoAttemptedRef = useRef(false);
 
-  const biometricPrompt = useBiometricAutoPrompt({
-    active: Boolean(user?.uid && !lockoutInfo.isLocked && !showForgotPinModal),
-    user: effectiveLockUser,
-    actionType: lockActionType,
-    actionPayload: { uid: user?.uid || '', mode: lockActionType },
-    isAdminUnlock: isOfficialAdminUnlock,
-    onVerified: async (res) => {
-      if (isOfficialAdminUnlock) {
-        if (res.adminToken) {
-          setStoredAdminToken(res.adminToken);
-          clearLockoutState(userIdentifier);
+  const triggerDeviceFingerprintPrompt = async () => {
+    if (bioRunningRef.current || lockoutInfo.isLocked || showForgotPinModal || requiresServerAdminPin || isSecretLocked) {
+      return;
+    }
+    bioRunningRef.current = true;
+    setBioChecking(true);
+    setBioMessage('');
+    setError('');
+
+    const lang = isBn ? 'bn' : 'en';
+    try {
+      const support = await checkLockScreenBiometricSupport(lang);
+      if (!support.supported) {
+        setBioSupported(false);
+        setBioMessage(
+          support.reason ||
+            (isBn ? 'এই ফোনে ফিঙ্গারপ্রিন্ট সুবিধা পাওয়া যায়নি। PIN ব্যবহার করুন।' : 'Fingerprint unavailable. Use PIN.')
+        );
+        return;
+      }
+
+      setBioSupported(true);
+      const res = await verifyLockScreenDeviceBiometric(lang, {
+        uid: user?.uid,
+        label: user?.name || user?.phone
+      });
+
+      if (res.verified) {
+        clearLockoutState(userIdentifier);
+        if (isLogoutMode) {
+          onLogout();
+        } else {
+          if (user?.isAppLocked && user?.uid) {
+            updateDoc(doc(db, 'users', user.uid), { isAppLocked: false }).catch(() => {});
+          }
           onUnlock();
         }
         return;
       }
 
-      if (res.actionToken && user?.uid) {
-        const consumed = await consumeServerActionToken(user.uid, res.actionToken, lockActionType, {
-          uid: user.uid,
-          mode: lockActionType
-        });
-        if (!consumed.ok) {
-          setError(consumed.error || (isBn ? 'বায়োমেট্রিক টোকেন যাচাই ব্যর্থ হয়েছে। ৪ সংখ্যার পিন দিন।' : 'Biometric token check failed. Use PIN.'));
-          return;
-        }
+      if (res.unsupported) {
+        setBioSupported(false);
       }
-
-      clearLockoutState(userIdentifier);
-      if (isLogoutMode) {
-        onLogout();
-      } else {
-        if (user?.isAppLocked && user?.uid) {
-          updateDoc(doc(db, 'users', user.uid), { isAppLocked: false }).catch(() => {});
-        }
-        onUnlock();
+      if (res.usePin) {
+        setShowPinPad(true);
+        setBioMessage('');
+        return;
       }
+      setBioMessage(
+        res.message ||
+          (isBn ? 'ফিঙ্গারপ্রিন্ট মেলেনি। আবার চেষ্টা করুন অথবা PIN ব্যবহার করুন।' : 'Fingerprint failed. Try again or use PIN.')
+      );
+    } catch {
+      setBioMessage(isBn ? 'ফিঙ্গারপ্রিন্ট যাচাই করা যায়নি। PIN ব্যবহার করুন।' : 'Could not verify fingerprint. Use PIN.');
+    } finally {
+      bioRunningRef.current = false;
+      setBioChecking(false);
     }
-  });
+  };
+
+  useEffect(() => {
+    if (requiresServerAdminPin) {
+      setShowPinPad(true);
+      return;
+    }
+    if (isSecretLocked || lockoutInfo.isLocked || showForgotPinModal || bioAutoAttemptedRef.current) {
+      return;
+    }
+    bioAutoAttemptedRef.current = true;
+    const timer = setTimeout(() => {
+      triggerDeviceFingerprintPrompt();
+    }, 150);
+    return () => clearTimeout(timer);
+  }, [requiresServerAdminPin, isSecretLocked, lockoutInfo.isLocked, showForgotPinModal]);
 
   // Secret App Lock (2nd step lock) states
   const [secretCodeInput, setSecretCodeInput] = useState('');
@@ -583,10 +616,10 @@ export default function LockScreen({
     }
   };
 
-  // Allow keyboard input
+  // Allow keyboard input when PIN pad is visible
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (loading) return;
+      if (loading || showForgotPinModal || (!showPinPad && !isSecretLocked)) return;
       if (e.key >= '0' && e.key <= '9') {
         if (pinRef.current.length < 4) {
           const nextPin = pinRef.current + e.key;
@@ -608,7 +641,7 @@ export default function LockScreen({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [loading]);
+  }, [loading, showPinPad, isSecretLocked, showForgotPinModal]);
 
   const handleKeyPress = (num: string) => {
     if (loading) return;
@@ -658,10 +691,6 @@ export default function LockScreen({
           clearLockoutState(userIdentifier);
           pinRef.current = '';
           setPin('');
-          if (await shouldPromptBiometricAfterFirstPin(effectiveLockUser, isBn ? 'bn' : 'en')) {
-            markBiometricFirstPinPromptDone(user.uid);
-            await registerRealBiometric(user, isBn ? 'bn' : 'en').catch(() => null);
-          }
           onUnlock(targetPin);
           return;
         }
@@ -689,10 +718,6 @@ export default function LockScreen({
         if (isLogoutMode) {
           onLogout();
         } else {
-          if (user?.uid && (await shouldPromptBiometricAfterFirstPin(effectiveLockUser, isBn ? 'bn' : 'en'))) {
-            markBiometricFirstPinPromptDone(user.uid);
-            await registerRealBiometric(user, isBn ? 'bn' : 'en').catch(() => null);
-          }
           onUnlock(targetPin);
         }
       } else if (data.forcePinReset) {
@@ -779,10 +804,6 @@ export default function LockScreen({
           onLogout();
         } else {
           if (user?.uid) {
-            if (await shouldPromptBiometricAfterFirstPin(effectiveLockUser, isBn ? 'bn' : 'en')) {
-              markBiometricFirstPinPromptDone(user.uid);
-              await registerRealBiometric(user, isBn ? 'bn' : 'en').catch(() => null);
-            }
             const userRef = doc(db, 'users', user.uid);
             updateDoc(userRef, {
               isAppLocked: false
@@ -832,8 +853,6 @@ export default function LockScreen({
       setLoading(false);
     }
   };
-
-  const isSecretLocked = !!user?.isAppLocked;
 
   if (lockoutInfo.isLocked) {
     return (
@@ -933,13 +952,6 @@ export default function LockScreen({
               </div>
             )}
 
-            <BiometricStatusNotice
-              enrolled={biometricPrompt.enrolled}
-              checking={biometricPrompt.checking}
-              errorMsg={biometricPrompt.errorMsg}
-              onRetry={biometricPrompt.retryBiometric}
-            />
-
             {/* Secret Code Form */}
             <form onSubmit={handleVerifySecretLock} className="space-y-3.5 pt-1">
               <div>
@@ -1028,18 +1040,23 @@ export default function LockScreen({
           </div>
         ) : (
           /* ========================================================= */
-          /* STANDARD 4-DIGIT PIN LOCK UI */
+          /* STANDARD SECURITY LOCK UI (FINGERPRINT FIRST, PIN FALLBACK) */
           /* ========================================================= */
           <>
             {/* User Card */}
             <div className="flex flex-col items-center gap-1 mb-1 text-center shrink-0 w-full max-w-[300px]">
-              <div className="w-13 h-13 bg-emerald-100/70 border border-emerald-200 rounded-full flex items-center justify-center text-emerald-700 shadow-xs mb-1">
-                <KeyRound className="w-6 h-6 text-emerald-700" />
+              <div className="w-14 h-14 bg-emerald-100/70 border border-emerald-200 rounded-full flex items-center justify-center text-emerald-700 shadow-xs mb-1">
+                <Fingerprint className="w-7 h-7 text-emerald-700" />
               </div>
-              <span className="text-[10.5px] font-extrabold text-emerald-800 uppercase tracking-widest bg-emerald-50 px-3 py-0.5 rounded-full border border-emerald-200 shadow-2xs">
+              <span className="text-[10.5px] font-extrabold text-emerald-800 tracking-wider bg-emerald-50 px-3 py-0.5 rounded-full border border-emerald-200 shadow-2xs">
                 {isBn ? 'নিরাপত্তা লক' : 'Security Lock'}
               </span>
-              <h2 className="text-lg font-black text-slate-900 tracking-tight mt-1">{user.name || (isBn ? 'সদস্য' : 'Member')}</h2>
+              {!showPinPad && (
+                <p className="text-sm font-black text-emerald-800 mt-1">
+                  {isBn ? 'আঙুল দিয়ে খুলুন' : 'Unlock with Fingerprint'}
+                </p>
+              )}
+              <h2 className="text-lg font-black text-slate-900 tracking-tight mt-0.5">{user.name || (isBn ? 'সদস্য' : 'Member')}</h2>
               <div className="flex items-center gap-2 justify-center">
                 <p className="text-[11px] font-mono font-bold text-slate-800 bg-white px-3 py-0.5 rounded-full border border-slate-200 shadow-2xs">
                   {user.memberId || localStorage.getItem('amb_user_member_id') || 'BNB00000000'}
@@ -1052,137 +1069,200 @@ export default function LockScreen({
               </div>
             </div>
 
-            {/* PIN Input Circles */}
-            <div className="flex flex-col items-center gap-1 mb-1 shrink-0 w-full">
-              <div className="flex justify-center gap-4 py-1">
-                {[0, 1, 2, 3].map((index) => (
-                  <motion.div
-                    key={index}
-                    animate={error ? { x: [0, -4, 4, -4, 4, 0] } : {}}
-                    transition={{ duration: 0.4 }}
-                    className={`w-4.5 h-4.5 rounded-full border-2 transition-all duration-200 ${
-                      index < pin.length
-                        ? 'bg-emerald-600 border-emerald-600 shadow-xs scale-110'
-                        : 'bg-white border-slate-300'
-                    }`}
-                  />
-                ))}
-              </div>
-              
-              {/* Error Message Space - RIGID FIXED HEIGHT TO ABSOLUTELY PREVENT ANY KEYPAD LAYOUT SHIFT */}
-              <div className="h-12 w-full max-w-[300px] flex items-center justify-center text-center px-1 shrink-0">
-                {error ? (
-                  <motion.span
-                    initial={{ opacity: 0, scale: 0.95 }}
-                    animate={{ opacity: 1, scale: 1 }}
-                    className="text-[11px] leading-tight font-bold bg-rose-50 text-rose-700 border border-rose-200 px-3 py-1 rounded-xl shadow-2xs max-w-full"
+            {!showPinPad ? (
+              /* Fingerprint Primary Screen */
+              <div className="w-full max-w-[300px] space-y-3 pt-2 shrink-0">
+                <div className={`rounded-2xl border px-4 py-3 text-center text-xs font-bold leading-relaxed ${
+                  bioChecking
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : bioMessage
+                    ? 'bg-amber-50 border-amber-200 text-amber-800'
+                    : 'bg-white border-slate-200 text-slate-600'
+                }`}>
+                  {bioChecking
+                    ? (isBn ? 'ফোনের ফিঙ্গারপ্রিন্ট সেন্সরে আঙুল দিন...' : 'Touch your phone fingerprint sensor...')
+                    : bioMessage || (isBn ? 'ফোনের ফিঙ্গারপ্রিন্ট সেন্সরে আঙুল দিন' : 'Touch your phone fingerprint sensor')}
+                </div>
+
+                {bioSupported !== false && !bioChecking && (
+                  <button
+                    type="button"
+                    onClick={triggerDeviceFingerprintPrompt}
+                    className="w-full py-3 px-4 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-black text-xs rounded-2xl shadow-md transition-all cursor-pointer flex items-center justify-center gap-2"
                   >
-                    ⚠️ {error}
-                  </motion.span>
-                ) : (
-                  <span className="text-[11px] font-medium text-slate-400">
-                    {isBn ? '4 ডিজিট পিন কোড দিন' : 'Enter 4-Digit PIN'}
-                  </span>
+                    <Fingerprint className="w-4 h-4" />
+                    {isBn ? 'আঙুল দিয়ে খুলুন' : 'Unlock with Fingerprint'}
+                  </button>
                 )}
-              </div>
-            </div>
 
-            <div className="w-full max-w-[300px] shrink-0">
-              <BiometricStatusNotice
-                enrolled={biometricPrompt.enrolled}
-                checking={biometricPrompt.checking}
-                errorMsg={biometricPrompt.errorMsg}
-                onRetry={biometricPrompt.retryBiometric}
-              />
-            </div>
-
-            {/* Tactile PIN Pad Grid */}
-            <div className="grid grid-cols-3 gap-y-3 gap-x-5 mb-2 w-full max-w-[300px] shrink-0">
-              {[
-                { bd: '1', en: '1' },
-                { bd: '2', en: '2' },
-                { bd: '3', en: '3' },
-                { bd: '4', en: '4' },
-                { bd: '5', en: '5' },
-                { bd: '6', en: '6' },
-                { bd: '7', en: '7' },
-                { bd: '8', en: '8' },
-                { bd: '9', en: '9' },
-                { bd: 'C', en: 'Clear', isAction: true },
-                { bd: '0', en: '0' },
-                { bd: '⌫', en: 'Backspace', isAction: true }
-              ].map((key) => (
                 <button
-                  key={key.en}
                   type="button"
                   onClick={() => {
-                    if (key.en === 'Clear') {
-                      handleClear();
-                    } else if (key.en === 'Backspace') {
-                      handleBackspace();
-                    } else {
-                      handleKeyPress(key.en);
-                    }
+                    setShowPinPad(true);
+                    setError('');
+                    setBioMessage('');
                   }}
-                  className={`h-13 rounded-2xl flex flex-col items-center justify-center transition-transform duration-75 active:scale-95 select-none touch-manipulation cursor-pointer border shadow-2xs ${
-                    key.isAction
-                      ? 'bg-slate-100 border-slate-250 text-slate-700 hover:bg-slate-200 hover:text-slate-900 font-bold'
-                      : 'bg-white border-slate-250 text-slate-900 hover:bg-emerald-50 hover:border-emerald-300 font-black'
-                  }`}
+                  className="w-full py-3 px-4 bg-white hover:bg-slate-50 active:scale-95 text-slate-800 border border-slate-300 font-black text-xs rounded-2xl shadow-xs transition-all cursor-pointer flex items-center justify-center gap-2"
                 >
-                  <span className={`font-bold pointer-events-none ${key.isAction ? 'text-xs' : 'text-xl font-mono'}`}>{key.bd}</span>
+                  <KeyRound className="w-4 h-4 text-emerald-700" />
+                  {isBn ? 'PIN ব্যবহার করুন' : 'Use PIN'}
                 </button>
-              ))}
-            </div>
 
-            {/* Forgot PIN / Password Helpline Notice */}
-            <button
-              type="button"
-              onClick={() => { setShowForgotPinModal(true); setResetError(''); setResetMessage(''); }}
-              className="block text-amber-900 hover:text-amber-950 mt-0.5 mb-1 text-[10.5px] font-extrabold tracking-wide cursor-pointer mx-auto bg-amber-50 border border-amber-200/80 py-1.5 px-3.5 rounded-full hover:bg-amber-100 active:scale-95 transition-all shrink-0 text-center shadow-2xs"
-            >
-              {isBn ? '🔑 পিন ভুলে গেছেন? রিসেট রিকোয়েস্ট পাঠান' : '🔑 Forgot PIN? Send Reset Request'}
-            </button>
+                <div className="flex justify-center pt-2 border-t border-slate-200">
+                  <button
+                    type="button"
+                    onClick={onLogout}
+                    className="flex items-center gap-1.5 text-rose-600 hover:text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 px-3 py-1.5 rounded-xl transition-all font-bold text-xs cursor-pointer active:scale-95 shadow-2xs"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    {isBn ? 'অন্য অ্যাকাউন্ট' : 'Switch Account'}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              /* Fallback 4-Digit PIN Pad */
+              <>
+                {/* PIN Input Circles */}
+                <div className="flex flex-col items-center gap-1 mb-1 shrink-0 w-full">
+                  <div className="flex justify-center gap-4 py-1">
+                    {[0, 1, 2, 3].map((index) => (
+                      <motion.div
+                        key={index}
+                        animate={error ? { x: [0, -4, 4, -4, 4, 0] } : {}}
+                        transition={{ duration: 0.4 }}
+                        className={`w-4.5 h-4.5 rounded-full border-2 transition-all duration-200 ${
+                          index < pin.length
+                            ? 'bg-emerald-600 border-emerald-600 shadow-xs scale-110'
+                            : 'bg-white border-slate-300'
+                        }`}
+                      />
+                    ))}
+                  </div>
+                  
+                  {/* Error Message Space - RIGID FIXED HEIGHT TO ABSOLUTELY PREVENT ANY KEYPAD LAYOUT SHIFT */}
+                  <div className="h-12 w-full max-w-[300px] flex items-center justify-center text-center px-1 shrink-0">
+                    {error ? (
+                      <motion.span
+                        initial={{ opacity: 0, scale: 0.95 }}
+                        animate={{ opacity: 1, scale: 1 }}
+                        className="text-[11px] leading-tight font-bold bg-rose-50 text-rose-700 border border-rose-200 px-3 py-1 rounded-xl shadow-2xs max-w-full"
+                      >
+                        ⚠️ {error}
+                      </motion.span>
+                    ) : (
+                      <span className="text-[11px] font-medium text-slate-500">
+                        {isBn ? '৪ সংখ্যার PIN দিন' : 'Enter 4-Digit PIN'}
+                      </span>
+                    )}
+                  </div>
+                </div>
 
-            {/* Footer actions */}
-            <div className="flex justify-between items-center w-full max-w-[300px] border-t border-slate-200 pt-3 px-1 text-xs shrink-0">
-              <button
-                type="button"
-                onClick={onLogout}
-                className="flex items-center gap-1.5 text-rose-600 hover:text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 px-3 py-1.5 rounded-xl transition-all font-bold cursor-pointer active:scale-95 shadow-2xs"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                {isBn ? 'অন্য অ্যাকাউন্ট' : 'Switch Account'}
-              </button>
-              
-              <button
-                type="button"
-                onClick={() => handleVerifyPin(pin)}
-                disabled={loading || pin.length !== 4}
-                className="flex items-center gap-1.5 text-emerald-800 hover:text-emerald-900 transition-colors font-black disabled:opacity-50 cursor-pointer"
-              >
-                {loading ? (
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-[11px] font-bold animate-pulse text-emerald-800">
-                      {isBn ? 'অটো যাচাই হচ্ছে...' : 'Verifying...'}
-                    </span>
-                    <div className="w-4 h-4 border-2 border-emerald-800 border-t-transparent rounded-full animate-spin" />
-                  </div>
-                ) : pin.length === 4 ? (
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-[11px] font-bold animate-pulse text-emerald-800">
-                      {isBn ? 'অটো লগইন...' : 'Logging in...'}
-                    </span>
-                    <div className="w-4 h-4 border-2 border-emerald-800 border-t-transparent rounded-full animate-spin" />
-                  </div>
-                ) : (
-                  <>
-                    {isBn ? 'প্রবেশ করুন' : 'Enter App'}
-                    <ArrowRight className="w-4 h-4 animate-pulse" />
-                  </>
+                {!requiresServerAdminPin && bioSupported !== false && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowPinPad(false);
+                      setError('');
+                      pinRef.current = '';
+                      setPin('');
+                      triggerDeviceFingerprintPrompt();
+                    }}
+                    className="w-full max-w-[300px] py-2 px-3 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer shrink-0"
+                  >
+                    <Fingerprint className="w-4 h-4" />
+                    {isBn ? 'আঙুল দিয়ে খুলুন' : 'Unlock with Fingerprint'}
+                  </button>
                 )}
-              </button>
-            </div>
+
+                {/* Tactile PIN Pad Grid */}
+                <div className="grid grid-cols-3 gap-y-3 gap-x-5 mb-2 w-full max-w-[300px] shrink-0">
+                  {[
+                    { bd: '1', en: '1' },
+                    { bd: '2', en: '2' },
+                    { bd: '3', en: '3' },
+                    { bd: '4', en: '4' },
+                    { bd: '5', en: '5' },
+                    { bd: '6', en: '6' },
+                    { bd: '7', en: '7' },
+                    { bd: '8', en: '8' },
+                    { bd: '9', en: '9' },
+                    { bd: 'C', en: 'Clear', isAction: true },
+                    { bd: '0', en: '0' },
+                    { bd: '⌫', en: 'Backspace', isAction: true }
+                  ].map((key) => (
+                    <button
+                      key={key.en}
+                      type="button"
+                      onClick={() => {
+                        if (key.en === 'Clear') {
+                          handleClear();
+                        } else if (key.en === 'Backspace') {
+                          handleBackspace();
+                        } else {
+                          handleKeyPress(key.en);
+                        }
+                      }}
+                      className={`h-13 rounded-2xl flex flex-col items-center justify-center transition-transform duration-75 active:scale-95 select-none touch-manipulation cursor-pointer border shadow-2xs ${
+                        key.isAction
+                          ? 'bg-slate-100 border-slate-250 text-slate-700 hover:bg-slate-200 hover:text-slate-900 font-bold'
+                          : 'bg-white border-slate-250 text-slate-900 hover:bg-emerald-50 hover:border-emerald-300 font-black'
+                      }`}
+                    >
+                      <span className={`font-bold pointer-events-none ${key.isAction ? 'text-xs' : 'text-xl font-mono'}`}>{key.bd}</span>
+                    </button>
+                  ))}
+                </div>
+
+                {/* Forgot PIN / Password Helpline Notice */}
+                <button
+                  type="button"
+                  onClick={() => { setShowForgotPinModal(true); setResetError(''); setResetMessage(''); }}
+                  className="block text-amber-900 hover:text-amber-950 mt-0.5 mb-1 text-[10.5px] font-extrabold tracking-wide cursor-pointer mx-auto bg-amber-50 border border-amber-200/80 py-1.5 px-3.5 rounded-full hover:bg-amber-100 active:scale-95 transition-all shrink-0 text-center shadow-2xs"
+                >
+                  {isBn ? 'PIN ভুলে গেছেন? রিসেট করুন' : 'Forgot PIN? Reset PIN'}
+                </button>
+
+                {/* Footer actions */}
+                <div className="flex justify-between items-center w-full max-w-[300px] border-t border-slate-200 pt-3 px-1 text-xs shrink-0">
+                  <button
+                    type="button"
+                    onClick={onLogout}
+                    className="flex items-center gap-1.5 text-rose-600 hover:text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 px-3 py-1.5 rounded-xl transition-all font-bold cursor-pointer active:scale-95 shadow-2xs"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    {isBn ? 'অন্য অ্যাকাউন্ট' : 'Switch Account'}
+                  </button>
+                  
+                  <button
+                    type="button"
+                    onClick={() => handleVerifyPin(pin)}
+                    disabled={loading || pin.length !== 4}
+                    className="flex items-center gap-1.5 text-emerald-800 hover:text-emerald-900 transition-colors font-black disabled:opacity-50 cursor-pointer"
+                  >
+                    {loading ? (
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[11px] font-bold animate-pulse text-emerald-800">
+                          {isBn ? 'যাচাই হচ্ছে...' : 'Verifying...'}
+                        </span>
+                        <div className="w-4 h-4 border-2 border-emerald-800 border-t-transparent rounded-full animate-spin" />
+                      </div>
+                    ) : pin.length === 4 ? (
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[11px] font-bold animate-pulse text-emerald-800">
+                          {isBn ? 'প্রবেশ করছে...' : 'Unlocking...'}
+                        </span>
+                        <div className="w-4 h-4 border-2 border-emerald-800 border-t-transparent rounded-full animate-spin" />
+                      </div>
+                    ) : (
+                      <>
+                        {isBn ? 'প্রবেশ করুন' : 'Enter App'}
+                        <ArrowRight className="w-4 h-4 animate-pulse" />
+                      </>
+                    )}
+                  </button>
+                </div>
+              </>
+            )}
           </>
         )}
       </div>

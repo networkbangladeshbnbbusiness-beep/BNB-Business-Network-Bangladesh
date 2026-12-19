@@ -1,12 +1,18 @@
 import React, { useState, useEffect } from 'react';
-import { User, Transaction, SamityPolicyConfig, SamityFineTier, SAMITY_MONTHS, SAMITY_YEARS, getEffectiveBalance, normalizePaidMonthsArray, getUniquePaidMonthsCount } from '../types';
+import { User, Transaction, SamityPolicyConfig, SamityFineTier, SamityProjectProfitLossEntry, SAMITY_MONTHS, SAMITY_YEARS, getEffectiveBalance, normalizePaidMonthsArray, getUniquePaidMonthsCount } from '../types';
 import { 
   processBulkSamitySavingsAutoDeduction, 
   adminProcessSamityMonthSettlement, 
   adminRefundAllFutureAdvanceMonths,
   isUserMonthPaid, 
   getUnpaidSamityMonths, 
-  AutoDeductionResult 
+  AutoDeductionResult,
+  getUserMonthlyInstallmentRate,
+  getPaidMonthAmountForUser,
+  getSamityProfitLossSummary,
+  adminSetMemberYearlySavingsRate,
+  adminSaveMemberProjectProfitLoss,
+  isYearMonthlyRateLockedByMember
 } from '../lib/samitySavingsEngine';
 import { sortTransactionsNewestFirst } from '../lib/transactionUtils';
 import { deleteUserCompletelyFromDatabase } from '../lib/memberUtils';
@@ -50,6 +56,8 @@ import {
   Square,
   AlertCircle,
   TrendingUp,
+  TrendingDown,
+  Lock,
   Landmark
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
@@ -148,6 +156,25 @@ export default function SamityAdmin({
   const [memberSaveSuccess, setMemberSaveSuccess] = useState('');
   const [memberSaveError, setMemberSaveError] = useState('');
   const [isSavingMember, setIsSavingMember] = useState(false);
+
+  // Per-Year Rate & Profit/Loss states inside SamityAdmin Edit Modal
+  const [memberEditYear, setMemberEditYear] = useState<number>(Math.min(2050, Math.max(2026, new Date().getFullYear())));
+  const [memberEditYearRateInput, setMemberEditYearRateInput] = useState<string>('');
+  const [memberEditYearKeepLock, setMemberEditYearKeepLock] = useState<boolean>(true);
+  const [memberEditYearSaving, setMemberEditYearSaving] = useState<boolean>(false);
+  const [memberPlProjectName, setMemberPlProjectName] = useState<string>('');
+  const [memberPlType, setMemberPlType] = useState<'profit' | 'loss'>('profit');
+  const [memberPlAmount, setMemberPlAmount] = useState<string>('');
+  const [memberPlYear, setMemberPlYear] = useState<number>(Math.min(2050, Math.max(2026, new Date().getFullYear())));
+  const [memberPlNote, setMemberPlNote] = useState<string>('');
+  const [memberPlEditingId, setMemberPlEditingId] = useState<string | null>(null);
+  const [memberPlSaving, setMemberPlSaving] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (!editingMember) return;
+    setMemberEditYearRateInput(String(getUserMonthlyInstallmentRate(editingMember, memberEditYear)));
+    setMemberEditYearKeepLock(isYearMonthlyRateLockedByMember(editingMember, memberEditYear));
+  }, [editingMember?.uid, memberEditYear]);
 
   // Filter for transactions
   const [txFilterType, setTxFilterType] = useState<'all' | 'deposit' | 'withdraw'>('all');
@@ -320,7 +347,7 @@ export default function SamityAdmin({
       const savingsVal = Number(editingMember.savings || 0);
       const targetRateVal = Math.max(1, Number(editingMember.monthlySavingsTarget) || 1000);
       const rawPaid = Array.isArray(editingMember.samityPaidMonths) ? editingMember.samityPaidMonths : [];
-      const normalizedPaid = normalizePaidMonthsArray(rawPaid, savingsVal, targetRateVal);
+      const normalizedPaid = normalizePaidMonthsArray(rawPaid);
 
       const updateData = {
         name: editingMember.name,
@@ -329,7 +356,11 @@ export default function SamityAdmin({
         savings: savingsVal,
         dpsBalance: savingsVal,
         monthlySavingsTarget: targetRateVal,
+        yearlySavingsTargets: editingMember.yearlySavingsTargets || {},
+        yearlySavingsLocked: editingMember.yearlySavingsLocked || {},
         samityPaidMonths: normalizedPaid,
+        samityPaidMonthAmounts: editingMember.samityPaidMonthAmounts || {},
+        samityProjectProfitLoss: Array.isArray(editingMember.samityProjectProfitLoss) ? editingMember.samityProjectProfitLoss : [],
         profitsBalance: Number(editingMember.profitsBalance || 0),
         dueLoan: Number(editingMember.dueLoan || 0),
         samityStatus: editingMember.samityStatus || 'none',
@@ -416,8 +447,10 @@ export default function SamityAdmin({
       return;
     }
 
-    const targetRate = Math.max(1, Number(member.monthlySavingsTarget) || 1000);
-    const totalAmt = selectedMonths.length * targetRate;
+    const targetRate = getUserMonthlyInstallmentRate(member, selectedCollectionYear);
+    const totalAmt = action === 'unmark'
+      ? selectedMonths.reduce((s, mId) => s + getPaidMonthAmountForUser(member, selectedCollectionYear, mId), 0)
+      : selectedMonths.length * targetRate;
     const memberBal = getEffectiveBalance(member);
 
     if (action === 'mark_paid' && deductFromMainBalance && memberBal < totalAmt) {
@@ -1811,24 +1844,250 @@ export default function SamityAdmin({
                       </div>
                     </div>
 
-                    {/* Monthly Savings Target */}
-                    <div className="bg-teal-50/80 border border-teal-200/90 rounded-2xl p-3 space-y-1.5">
-                      <label className="block text-[11px] font-black text-teal-950">
-                        💰 মাসিক সঞ্চয় কিস্তি লক্ষ্য (Monthly Target BDT)
-                      </label>
+                    {/* Per-Year & Monthly Savings Target */}
+                    <div className="bg-teal-50/80 border border-teal-200/90 rounded-2xl p-3 space-y-2">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <label className="block text-[11px] font-black text-teal-950">
+                          💰 বছরভিত্তিক মাসিক সঞ্চয় কিস্তি ({memberEditYear} জানু–ডিসে)
+                        </label>
+                        <select
+                          value={memberEditYear}
+                          onChange={(e) => setMemberEditYear(Number(e.target.value))}
+                          className="px-2 py-1 bg-white border border-teal-300 rounded-lg text-[10px] font-mono font-black text-teal-950 cursor-pointer"
+                        >
+                          {SAMITY_YEARS.map((yr) => (
+                            <option key={yr} value={yr}>{yr} সাল</option>
+                          ))}
+                        </select>
+                      </div>
                       <div className="flex items-center gap-2">
                         <input
                           type="number"
                           min="100"
                           step="100"
-                          value={editingMember.monthlySavingsTarget || 1000}
-                          onChange={(e) => setEditingMember({ ...editingMember, monthlySavingsTarget: Number(e.target.value) || 1000 })}
+                          value={memberEditYearRateInput}
+                          onChange={(e) => setMemberEditYearRateInput(e.target.value)}
                           className="w-full px-3 py-2 bg-white border border-teal-300 rounded-xl text-xs font-black text-teal-950 font-mono focus:outline-none focus:ring-1 focus:ring-teal-500"
-                          placeholder="উদাঃ 500, 1000, 2000, 3000, 5000"
+                          placeholder="উদাঃ 1000, 2000, 3000, 5000"
                         />
-                        <span className="text-xs font-bold text-teal-800 shrink-0">টাকা/মাস</span>
+                        <button
+                          type="button"
+                          disabled={memberEditYearSaving}
+                          onClick={async () => {
+                            const cleanAmt = Math.round(Number(memberEditYearRateInput) || 0);
+                            if (cleanAmt < 100) {
+                              setMemberSaveError('মাসিক কিস্তি কমপক্ষে ৳১০০ হতে হবে।');
+                              return;
+                            }
+                            setMemberEditYearSaving(true);
+                            setMemberSaveError('');
+                            setMemberSaveSuccess('');
+                            try {
+                              const res = await adminSetMemberYearlySavingsRate({
+                                member: editingMember,
+                                year: memberEditYear,
+                                monthlyRate: cleanAmt,
+                                lockForMember: memberEditYearKeepLock,
+                                adminName: 'এডমিন'
+                              });
+                              if (!res.success) {
+                                setMemberSaveError(res.message);
+                                return;
+                              }
+                              setEditingMember({
+                                ...editingMember,
+                                yearlySavingsTargets: res.yearlySavingsTargets || {
+                                  ...(editingMember.yearlySavingsTargets || {}),
+                                  [String(memberEditYear)]: cleanAmt
+                                },
+                                yearlySavingsLocked: res.yearlySavingsLocked || {
+                                  ...(editingMember.yearlySavingsLocked || {}),
+                                  [String(memberEditYear)]: memberEditYearKeepLock
+                                },
+                                ...(memberEditYear === new Date().getFullYear() ? { monthlySavingsTarget: cleanAmt } : {})
+                              });
+                              setMemberSaveSuccess(res.message);
+                            } finally {
+                              setMemberEditYearSaving(false);
+                            }
+                          }}
+                          className="px-3 py-2 bg-teal-700 hover:bg-teal-800 disabled:opacity-50 text-white text-[10px] font-black rounded-xl shrink-0 cursor-pointer"
+                        >
+                          {memberEditYearSaving ? 'সেভ হচ্ছে...' : `${memberEditYear} সেট করুন`}
+                        </button>
                       </div>
+                      <label className="flex items-center gap-1.5 text-[10px] font-bold text-teal-900 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={memberEditYearKeepLock}
+                          onChange={(e) => setMemberEditYearKeepLock(e.target.checked)}
+                          className="rounded text-teal-700"
+                        />
+                        <Lock className="w-3 h-3" />
+                        <span>মেম্বারের জন্য {memberEditYear} কিস্তি লক রাখুন</span>
+                      </label>
                     </div>
+
+                    {/* Project-Wise Profit / Loss Control */}
+                    {(() => {
+                      const plSum = getSamityProfitLossSummary(editingMember);
+                      const handleSavePl = async () => {
+                        const nameClean = memberPlProjectName.trim();
+                        const amtClean = Math.round(Number(memberPlAmount) || 0);
+                        if (!nameClean || amtClean <= 0) {
+                          setMemberSaveError('প্রজেক্টের নাম ও সঠিক টাকা লিখুন।');
+                          return;
+                        }
+                        setMemberPlSaving(true);
+                        setMemberSaveError('');
+                        setMemberSaveSuccess('');
+                        try {
+                          const res = await adminSaveMemberProjectProfitLoss({
+                            member: editingMember,
+                            action: memberPlEditingId ? 'update' : 'add',
+                            entryId: memberPlEditingId || undefined,
+                            entry: {
+                              projectName: nameClean,
+                              type: memberPlType,
+                              amount: amtClean,
+                              year: memberPlYear,
+                              date: new Date().toISOString().split('T')[0],
+                              note: memberPlNote.trim()
+                            },
+                            adminName: 'এডমিন'
+                          });
+                          if (!res.success) {
+                            setMemberSaveError(res.message);
+                            return;
+                          }
+                          setEditingMember({
+                            ...editingMember,
+                            samityProjectProfitLoss: res.entries || [],
+                            profitsBalance: res.netProfitLoss ?? 0
+                          });
+                          setMemberPlEditingId(null);
+                          setMemberPlProjectName('');
+                          setMemberPlAmount('');
+                          setMemberPlNote('');
+                          setMemberSaveSuccess(res.message);
+                        } finally {
+                          setMemberPlSaving(false);
+                        }
+                      };
+                      return (
+                        <div className="bg-emerald-50/80 border border-emerald-200/90 rounded-2xl p-3 space-y-2">
+                          <div className="flex items-center justify-between flex-wrap gap-1">
+                            <span className="text-[11px] font-black text-emerald-950">📊 প্রজেক্টভিত্তিক লাভ / লস</span>
+                            <span className="text-[10px] font-mono font-black text-emerald-900">
+                              নিট: {plSum.netProfitLoss >= 0 ? '+' : '-'}৳{Math.abs(plSum.netProfitLoss).toLocaleString('bn-BD')}
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-4 gap-1.5">
+                            <input
+                              type="text"
+                              value={memberPlProjectName}
+                              onChange={(e) => setMemberPlProjectName(e.target.value)}
+                              placeholder="প্রজেক্টের নাম"
+                              className="sm:col-span-2 px-2.5 py-1.5 bg-white border border-emerald-200 rounded-lg text-[11px] font-bold"
+                            />
+                            <select
+                              value={memberPlType}
+                              onChange={(e) => setMemberPlType(e.target.value as 'profit' | 'loss')}
+                              className="px-2 py-1.5 bg-white border border-emerald-200 rounded-lg text-[11px] font-black"
+                            >
+                              <option value="profit">লাভ (+)</option>
+                              <option value="loss">লস (-)</option>
+                            </select>
+                            <input
+                              type="number"
+                              min="1"
+                              value={memberPlAmount}
+                              onChange={(e) => setMemberPlAmount(e.target.value)}
+                              placeholder="টাকা (৳)"
+                              className="px-2.5 py-1.5 bg-white border border-emerald-200 rounded-lg text-[11px] font-mono font-black"
+                            />
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <select
+                              value={memberPlYear}
+                              onChange={(e) => setMemberPlYear(Number(e.target.value))}
+                              className="px-2 py-1.5 bg-white border border-emerald-200 rounded-lg text-[10px] font-mono font-bold"
+                            >
+                              {SAMITY_YEARS.map((y) => (
+                                <option key={y} value={y}>{y}</option>
+                              ))}
+                            </select>
+                            <input
+                              type="text"
+                              value={memberPlNote}
+                              onChange={(e) => setMemberPlNote(e.target.value)}
+                              placeholder="মন্তব্য (ঐচ্ছিক)"
+                              className="flex-1 px-2.5 py-1.5 bg-white border border-emerald-200 rounded-lg text-[11px]"
+                            />
+                            <button
+                              type="button"
+                              disabled={memberPlSaving}
+                              onClick={handleSavePl}
+                              className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-[10px] font-black rounded-lg cursor-pointer shrink-0"
+                            >
+                              {memberPlSaving ? '...' : memberPlEditingId ? 'আপডেট' : 'যোগ ও নোটিশ'}
+                            </button>
+                          </div>
+                          {plSum.entries.length > 0 && (
+                            <div className="space-y-1 max-h-32 overflow-y-auto">
+                              {plSum.entries.map((entry) => (
+                                <div key={entry.id} className="flex items-center justify-between gap-2 bg-white px-2.5 py-1.5 rounded-lg border border-emerald-200 text-[10.5px]">
+                                  <div className="truncate font-bold text-slate-800">
+                                    <span className={entry.type === 'profit' ? 'text-emerald-700' : 'text-rose-700'}>
+                                      {entry.type === 'profit' ? '+' : '-'}৳{Number(entry.amount).toLocaleString('bn-BD')}
+                                    </span>{' '}
+                                    • {entry.projectName} ({entry.year || '-'})
+                                  </div>
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setMemberPlEditingId(entry.id);
+                                        setMemberPlProjectName(entry.projectName);
+                                        setMemberPlType(entry.type);
+                                        setMemberPlAmount(String(entry.amount));
+                                        setMemberPlYear(Number(entry.year) || new Date().getFullYear());
+                                        setMemberPlNote(entry.note || '');
+                                      }}
+                                      className="px-1.5 py-0.5 bg-slate-100 rounded text-[9.5px] font-bold cursor-pointer"
+                                    >
+                                      এডিট
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={async () => {
+                                        const res = await adminSaveMemberProjectProfitLoss({
+                                          member: editingMember,
+                                          action: 'delete',
+                                          entryId: entry.id,
+                                          adminName: 'এডমিন'
+                                        });
+                                        if (res.success) {
+                                          setEditingMember({
+                                            ...editingMember,
+                                            samityProjectProfitLoss: res.entries || [],
+                                            profitsBalance: res.netProfitLoss ?? 0
+                                          });
+                                          setMemberSaveSuccess(res.message);
+                                        }
+                                      }}
+                                      className="px-1.5 py-0.5 bg-rose-100 text-rose-700 rounded text-[9.5px] font-bold cursor-pointer"
+                                    >
+                                      ডিলিট
+                                    </button>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     {/* Samity Membership Status Selector */}
                     <div className="bg-emerald-50/80 border border-emerald-200/90 rounded-2xl p-3 space-y-1.5">
@@ -2744,7 +3003,7 @@ export default function SamityAdmin({
                   return true;
                 })
                 .map((member, mIdx) => {
-                  const targetRate = Math.max(1, Number(member.monthlySavingsTarget) || 1000);
+                  const targetRate = getUserMonthlyInstallmentRate(member, selectedCollectionYear);
                   const liveBal = getEffectiveBalance(member);
                   const memberSavings = Number(member.savings) || 0;
                   const paidCountInYear = SAMITY_MONTHS.filter((m, idx) => isUserMonthPaid(member, selectedCollectionYear, m.id, idx)).length;

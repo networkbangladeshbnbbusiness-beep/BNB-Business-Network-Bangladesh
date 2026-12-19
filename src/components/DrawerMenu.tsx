@@ -64,6 +64,7 @@ import { motion, AnimatePresence } from 'motion/react';
 import { doc, updateDoc } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 import { BNBLogo } from './BNBLogo';
+import { AboutIcon } from './SectionIcons';
 
 export interface DrawerMenuProps {
   isOpen: boolean;
@@ -2246,6 +2247,29 @@ export const DrawerMenu = React.memo(function DrawerMenu({
                       </span>
                     </div>
                   </div>
+
+                  {/* BNB লক্ষ্যমাত্রা (Moved from Dashboard into আমাদের সম্পর্কে) */}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSelectAction('about');
+                      onClose();
+                    }}
+                    className="w-full bg-white dark:bg-slate-900 border border-emerald-200/80 dark:border-emerald-800/70 hover:bg-emerald-50/70 dark:hover:bg-emerald-950/30 rounded-2xl p-4 flex items-center gap-3.5 text-left transition cursor-pointer shadow-xs active:scale-[0.99]"
+                  >
+                    <div className="w-12 h-12 rounded-2xl bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-100 dark:border-emerald-900 flex items-center justify-center shrink-0">
+                      <AboutIcon className="w-9 h-9" />
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <span className="block text-sm font-black text-slate-900 dark:text-white">
+                        {appConfig?.globalTexts?.cardAboutTitle || (isBn ? 'BNB লক্ষ্যমাত্রা' : 'BNB Target & Mission')}
+                      </span>
+                      <span className="block text-[11px] font-medium text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
+                        {isBn ? 'কোম্পানি প্রোফাইল, নিয়মকানুন, ভবিষ্যৎ পরিকল্পনা ও মতামত' : 'Corporate guide, rules, future plans & feedback'}
+                      </span>
+                    </div>
+                    <ChevronRight className="w-5 h-5 text-emerald-700 dark:text-emerald-400 shrink-0" />
+                  </button>
                 </div>
               )}
             </div>

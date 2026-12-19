@@ -58,6 +58,8 @@ export interface User {
   samityQuarterlyPaidAmounts?: Record<string, number>; // e.g. {'2026-jan': 10000, '2026-apr': 50000}
   samityQuarterlyPaidSectors?: Record<string, string>; // e.g. {'2026-jan': 'জমি ক্রয়', '2026-apr': 'স্বর্ণ ব্যবসা'}
   samityExtraInvestments?: SamityExtraInvestEntry[];
+  samityPaidMonthAmounts?: Record<string, number>; // Exact Taka deposited per paid month key e.g. {'2026-sep': 1000, '2027-jan': 2000}
+  samityProjectProfitLoss?: SamityProjectProfitLossEntry[]; // Admin-recorded project-wise Profit (+) and Loss (-) entries
   samityPaidFines?: SamityFineRecord[];
   samityFrozenFines?: SamityFrozenFineRecord[];
   totalSamityFinePaid?: number;
@@ -105,9 +107,12 @@ export interface User {
   kycStatus?: 'none' | 'pending' | 'approved' | 'rejected';
   memberGroup?: 'general' | 'admin' | 'need'; // Qard Group
   dpsBalance?: number; // Accumulated DPS balance
-  profitsBalance?: number; // Shared/Accumulated Co-op Profits
+  profitsBalance?: number; // Shared/Accumulated Co-op Net Profits (+ / -)
   email?: string; // Optional email for admin logins
   monthlySavingsTarget?: number; // User's custom or selected monthly savings target (min 500)
+  yearlySavingsTargets?: Record<string, number>; // Per-year monthly installment rate e.g. {'2026': 1000, '2027': 2000}
+  yearlySavingsLocked?: Record<string, boolean>; // Whether member already locked rate once for that year
+  yearlySavingsLockMeta?: Record<string, SamityYearlyLockMeta>; // Audit info for yearly rate lock/override
   biometricsEnabled?: boolean; // Whether real WebAuthn / platform biometric is enabled
   fingerprintType?: 'display' | 'side'; // Preferred fingerprint scanner layout
   biometricCredentialId?: string; // Stored Credential ID for WebAuthn authentication
@@ -1159,6 +1164,27 @@ export interface SamityFrozenFineRecord {
   frozenAt: string; // ISO timestamp when installment was paid
   status: 'due' | 'paid' | 'waived';
   note?: string;
+}
+
+export interface SamityYearlyLockMeta {
+  amount: number;
+  lockedAt: string;
+  lockedBy: 'member' | 'admin';
+  adminName?: string;
+  note?: string;
+}
+
+export interface SamityProjectProfitLossEntry {
+  id: string;
+  projectName: string;
+  type: 'profit' | 'loss';
+  amount: number; // Positive number; 'type' determines + or -
+  year?: number;
+  date?: string;
+  note?: string;
+  createdAt: string;
+  updatedAt?: string;
+  createdBy?: string;
 }
 
 export interface MemberNominee {
