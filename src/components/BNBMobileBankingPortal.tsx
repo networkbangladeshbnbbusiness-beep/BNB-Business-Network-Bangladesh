@@ -6,7 +6,7 @@ import { User, Transaction, AppConfig, SavedBNBCard, normalizePaidMonthsArray, g
 import { db } from '../lib/firebase';
 import { collection, addDoc, query, where, getDocs, getDoc, orderBy, limit, doc, updateDoc, onSnapshot, setDoc, deleteDoc, runTransaction } from 'firebase/firestore';
 import BNBAutoSalaryPay from './BNBAutoSalaryPay';
-import { BNBPaymentReceiptModal, PaymentReceiptData } from './BNBPaymentReceiptModal';
+import { BNBPaymentReceiptModal, PaymentReceiptData, resolveReceiptNumbersFromTx } from './BNBPaymentReceiptModal';
 import { BNBTransferAnimationModal } from './BNBTransferAnimationModal';
 import { OtpVerificationModal } from './OtpVerificationModal';
 import { useBackHandler } from '../lib/navigationManager';
@@ -19,6 +19,7 @@ import { processSendMoneyServer } from '../lib/walletLedger';
 import { DEFAULT_REAL_PAYMENT_BANKS } from '../lib/config';
 import { hasRealBiometricEnrolled, isDeviceBiometricReadyForUser, verifyRealBiometric, consumeServerActionToken } from '../lib/biometricAuth';
 import { BiometricStatusNotice } from './BiometricAutoTrigger';
+import { getCachedTransactionSecurityMeta } from '../lib/deviceSecurity';
 
 interface BNBMobileBankingPortalProps {
   user: User;
@@ -27,6 +28,7 @@ interface BNBMobileBankingPortalProps {
   appConfig?: AppConfig;
   initialTab?: 'dashboard' | 'add_money' | 'auto_add_money' | 'amb_to_amb' | 'send_money' | 'bill_pay' | 'khatiyan' | 'salary';
   initialAmount?: number;
+  embeddedAddMoneyOnly?: boolean;
 }
 
 export const BNBMobileBankingPortal: React.FC<BNBMobileBankingPortalProps> = ({ 
@@ -35,9 +37,12 @@ export const BNBMobileBankingPortal: React.FC<BNBMobileBankingPortalProps> = ({
   syncLiveProfile,
   appConfig,
   initialTab,
-  initialAmount
+  initialAmount,
+  embeddedAddMoneyOnly = false
 }) => {
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'add_money' | 'auto_add_money' | 'amb_to_amb' | 'send_money' | 'bill_pay' | 'khatiyan' | 'salary'>(initialTab || 'dashboard');
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'add_money' | 'auto_add_money' | 'amb_to_amb' | 'send_money' | 'bill_pay' | 'khatiyan' | 'salary'>(
+    embeddedAddMoneyOnly ? 'add_money' : (initialTab || 'dashboard')
+  );
 
   useEffect(() => {
     if (initialTab) {
@@ -178,6 +183,7 @@ export const BNBMobileBankingPortal: React.FC<BNBMobileBankingPortalProps> = ({
     else if (tx.type === 'bill_pay') label = 'বিল পে / ইউটিলিটি';
 
     const isRecv = tx.type === 'received_transfer' || (tx.type === 'deposit' && (tx.description?.includes('হতে') || tx.description?.includes('প্রাপ্তি')));
+    const resolved = resolveReceiptNumbersFromTx(tx, user, appConfig);
 
     setReceiptModalData({
       typeLabel: tx.typeLabel || label,
@@ -192,9 +198,10 @@ export const BNBMobileBankingPortal: React.FC<BNBMobileBankingPortalProps> = ({
       beneficiaryAccount: isRecv
         ? (tx.senderId || tx.memberId || 'N/A')
         : (tx.receiverId || tx.memberId || tx.beneficiaryAccount || 'N/A'),
-      senderPhone: isRecv
-        ? (tx.senderPhone || tx.senderNumber || tx.phone || user.phone)
-        : (tx.phone || tx.senderPhone || user.phone),
+      senderPhone: resolved.senderPhone,
+      receiverPhone: resolved.receiverPhone,
+      senderPhoneLabel: resolved.senderPhoneLabel,
+      receiverPhoneLabel: resolved.receiverPhoneLabel,
       transactionDate: tx.createdAt ? new Date(tx.createdAt).toLocaleString('bn-BD', { day: 'numeric', month: 'numeric', year: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric', hour12: true }) : new Date().toLocaleString('en-US')
     });
     setIsReceiptOpen(true);
@@ -217,6 +224,14 @@ export const BNBMobileBankingPortal: React.FC<BNBMobileBankingPortalProps> = ({
     if (isReceiptOpen) { setIsReceiptOpen(false); return true; }
     if (showSaveCardModal) { setShowSaveCardModal(false); return true; }
     if (isTransferAnimOpen) { setIsTransferAnimOpen(false); return true; }
+    if (embeddedAddMoneyOnly) {
+      if (addMoneyOperator) { setAddMoneyOperator(null); return true; }
+      if (addMoneyChannel === 'bank_deposit' && bankStep === 2) { setBankStep(1); setSelectedBankId(null); return true; }
+      if (addMoneyChannel === 'foreign_bank' && foreignBankStep === 2) { setForeignBankStep(1); setSelectedBankId(null); return true; }
+      if (addMoneyChannel === 'remittance' && remitStep === 2) { setRemitStep(1); setRemitSelectedBankId(null); return true; }
+      if (onClose) { onClose(); return true; }
+      return false;
+    }
     const entryTab = initialTab || 'dashboard';
     if (activeTab !== entryTab && activeTab !== 'dashboard') {
       setActiveTab('dashboard');
@@ -969,6 +984,11 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
 
     const currentTxId = convertBengaliToEnglishDigits(trxId).trim().toUpperCase();
     const currentSender = convertBengaliToEnglishDigits(senderNumber).trim() || user.phone || '';
+    const gatewayReceiverNumber = String(
+      (isForeignBank || isBank)
+        ? (selectedBankObj?.accNum || (selectedBankObj as any)?.accountNumber || (selectedBankObj as any)?.accountNo || '')
+        : getOperatorNumber(addMoneyOperator || '')
+    ).trim();
 
     // Check if this TrxID is already submitted and pending to avoid duplicate requests
     if (user?.uid && currentTxId) {
@@ -997,7 +1017,9 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
               trxId: currentTxId,
               amount: amountNum,
               operator: addMoneyOperator,
-              senderPhone: currentSender
+              senderPhone: currentSender,
+              receiverPhone: gatewayReceiverNumber,
+              gatewayNumber: gatewayReceiverNumber
             })
           });
 
@@ -1016,6 +1038,8 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
                 beneficiaryName: user.name || 'BNB MEMBER',
                 beneficiaryAccount: user.memberId || user.phone,
                 senderPhone: currentSender,
+                receiverPhone: gatewayReceiverNumber || user.phone,
+                receiverPhoneLabel: 'অ্যাড মানি নম্বর (Receiver):',
                 transactionDate: new Date().toLocaleString('bn-BD', { day: 'numeric', month: 'numeric', year: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric', hour12: true }),
                 foreignAmount: foreignAmountVal,
                 foreignCurrency: foreignCurrencyCode,
@@ -1042,6 +1066,8 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
                 beneficiaryName: user.name || 'BNB MEMBER',
                 beneficiaryAccount: user.memberId || user.phone,
                 senderPhone: currentSender,
+                receiverPhone: gatewayReceiverNumber || user.phone,
+                receiverPhoneLabel: 'অ্যাড মানি নম্বর (Receiver):',
                 transactionDate: new Date().toLocaleString('bn-BD', { day: 'numeric', month: 'numeric', year: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric', hour12: true })
               });
               setIsReceiptOpen(true);
@@ -1107,6 +1133,10 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
                 operator: methodLabel,
                 phone: user.phone || '',
                 senderPhone: paymentData.senderPhone || currentSender,
+                senderNumber: paymentData.senderPhone || currentSender,
+                receiverPhone: gatewayReceiverNumber,
+                receiverNumber: gatewayReceiverNumber,
+                gatewayNumber: gatewayReceiverNumber,
                 trxId: currentTxId,
                 transactionId: currentTxId,
                 receiptNo: currentTxId,
@@ -1160,6 +1190,8 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
               beneficiaryName: user.name || 'BNB MEMBER',
               beneficiaryAccount: user.memberId || user.phone,
               senderPhone: currentSender,
+              receiverPhone: gatewayReceiverNumber || user.phone,
+              receiverPhoneLabel: 'অ্যাড মানি নম্বর (Receiver):',
               transactionDate: new Date().toLocaleString('bn-BD', { day: 'numeric', month: 'numeric', year: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric', hour12: true })
             });
             setIsReceiptOpen(true);
@@ -1200,7 +1232,11 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
           paymentMethod: methodLabel,
           phone: currentSender,
           senderPhone: currentSender,
+          senderNumber: currentSender,
           senderInfo: currentSender,
+          receiverPhone: gatewayReceiverNumber,
+          receiverNumber: gatewayReceiverNumber,
+          gatewayNumber: gatewayReceiverNumber,
           accountNumber: currentSender,
           trxId: currentTxId,
           transactionId: currentTxId,
@@ -1210,9 +1246,10 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
           exchangeRate: exchangeRateVal,
           bdtAmount: bdtAmountVal,
           createdAt: new Date().toISOString(),
+          ...getCachedTransactionSecurityMeta(user),
           description: isForeignBank
-            ? `${methodLabel} - ${foreignAmountVal} ${foreignCurrencyCode} (এক্সচেঞ্জ রেট: ৳${exchangeRateVal}) = ৳${amountNum.toLocaleString('en-US')} BDT প্রবাস ব্যাংক ডিপোজিট রিকোয়েস্ট (প্রেরক: ${currentSender}, TrxID: ${currentTxId})`
-            : `${methodLabel} এর মাধ্যমে ৳${amountNum.toLocaleString('en-US')} অ্যাড মানি রিকোয়েস্ট (প্রেরক: ${currentSender}, TrxID: ${currentTxId})`
+            ? `${methodLabel} - ${foreignAmountVal} ${foreignCurrencyCode} (এক্সচেঞ্জ রেট: ৳${exchangeRateVal}) = ৳${amountNum.toLocaleString('en-US')} BDT প্রবাস ব্যাংক ডিপোজিট রিকোয়েস্ট (প্রেরক: ${currentSender}${gatewayReceiverNumber ? `, প্রাপক: ${gatewayReceiverNumber}` : ''}, TrxID: ${currentTxId})`
+            : `${methodLabel} এর মাধ্যমে ৳${amountNum.toLocaleString('en-US')} অ্যাড মানি রিকোয়েস্ট (প্রেরক: ${currentSender}${gatewayReceiverNumber ? `, প্রাপক: ${gatewayReceiverNumber}` : ''}, TrxID: ${currentTxId})`
         }),
         addDoc(collection(db, 'user_notifications'), {
           userId: user.uid,
@@ -1239,6 +1276,8 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
         beneficiaryName: user.name || 'BNB MEMBER',
         beneficiaryAccount: user.memberId || user.phone,
         senderPhone: currentSender,
+        receiverPhone: gatewayReceiverNumber || user.phone,
+        receiverPhoneLabel: 'অ্যাড মানি নম্বর (Receiver):',
         transactionDate: new Date().toLocaleString('bn-BD', { day: 'numeric', month: 'numeric', year: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric', hour12: true }),
         foreignAmount: foreignAmountVal,
         foreignCurrency: foreignCurrencyCode,
@@ -1414,6 +1453,7 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
           remittanceIncentiveRate: 2.5,
           remittanceIncentiveAmount: incentiveAmountVal,
           totalRemittancePayout: totalPayoutVal,
+          ...getCachedTransactionSecurityMeta(user),
           beneficiaryBankName: remitBeneficiaryBankName.trim(),
           beneficiaryAccountNo: remitBeneficiaryAccountNo.trim(),
           beneficiaryName: remitBeneficiaryName.trim(),
@@ -1464,6 +1504,7 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
         bankName: remitBeneficiaryBankName.trim(),
         branchName: remitBeneficiaryBranch.trim(),
         senderPhone: currentSender,
+        receiverPhone: remitBeneficiaryPhone.trim() || remitBeneficiaryAccountNo.trim(),
         transactionDate: formattedDate,
         foreignAmount: grossForeign,
         netForeignAmount: netForeign,
@@ -1587,6 +1628,7 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
           beneficiaryName: rName,
           beneficiaryAccount: isVirtualSomitiAcc ? `${rPhone}0` : (rMemberId || rPhone || trimmedReceiver),
           senderPhone: user.phone,
+          receiverPhone: isVirtualSomitiAcc ? `${rPhone}0` : (rPhone || trimmedReceiver),
           transactionDate: new Date().toLocaleString('bn-BD', { day: 'numeric', month: 'numeric', year: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric', hour12: true })
         });
         setIsReceiptOpen(true);
@@ -1685,7 +1727,8 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
           status: 'success',
           beneficiaryName: user.name || 'BNB MEMBER',
           beneficiaryAccount: user.memberId || user.phone,
-          senderPhone: cardOwnerData.phone || user.phone,
+          senderPhone: cardOwnerData.phone || cardAddNum || user.phone,
+          receiverPhone: user.phone,
           transactionDate: new Date().toLocaleString('bn-BD', { day: 'numeric', month: 'numeric', year: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric', hour12: true })
         });
         setIsReceiptOpen(true);
@@ -1727,6 +1770,7 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
             paymentMethod: 'BNB Card',
             phone: user.phone,
             createdAt: nowIso,
+            ...getCachedTransactionSecurityMeta(user),
             description: `মেম্বার ${user.name} (${user.memberId}) কে কার্ডের মাধ্যমে ৳${amountNum} ফান্ড পেমেন্ট`
           }),
           addDoc(collection(db, 'transactions'), {
@@ -1742,6 +1786,7 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
             paymentMethod: 'BNB Card',
             phone: cardOwnerData.phone || '',
             createdAt: nowIso,
+            ...getCachedTransactionSecurityMeta(user),
             description: `কার্ড ${cardAddNum} (মালিক: ${cardOwnerData.name || 'BNB Card'}) থেকে ওয়ালেটে ৳${amountNum} এডমানি`
           }),
           addDoc(collection(db, 'user_notifications'), {
@@ -1914,7 +1959,8 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
         status: 'success',
         beneficiaryName: user.name || 'BNB MEMBER',
         beneficiaryAccount: user.memberId || user.phone,
-        senderPhone: cardOwnerData.phone || user.phone,
+        senderPhone: cardOwnerData.phone || cardAddNum || user.phone,
+        receiverPhone: user.phone,
         transactionDate: new Date().toLocaleString('bn-BD', { day: 'numeric', month: 'numeric', year: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric', hour12: true })
       });
       setIsReceiptOpen(true);
@@ -1954,6 +2000,7 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
           paymentMethod: 'BNB Card',
           phone: user.phone,
           createdAt: nowIso,
+          ...getCachedTransactionSecurityMeta(user),
           description: `মেম্বার ${user.name} (${user.memberId}) কে কার্ডের মাধ্যমে ৳${amountNum} ফান্ড পেমেন্ট`
         }),
         addDoc(collection(db, 'transactions'), {
@@ -1969,6 +2016,7 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
           paymentMethod: 'BNB Card',
           phone: cardOwnerData.phone || '',
           createdAt: nowIso,
+          ...getCachedTransactionSecurityMeta(user),
           description: `কার্ড ${cardAddNum} (মালিক: ${cardOwnerData.name || 'BNB Card'}) থেকে ওয়ালেটে ৳${amountNum} এডমানি`
         }),
         addDoc(collection(db, 'user_notifications'), {
@@ -2164,6 +2212,7 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
               receiverId: rData.memberId || '',
               phone: rData.phone || sendTargetId,
               createdAt: new Date().toISOString(),
+              ...getCachedTransactionSecurityMeta(user),
               description: `মেম্বার ${rData.name || ''} (${rData.memberId || ''})-এর 12-সংখ্যার অটো অ্যাকাউন্টে ${selMonthObj.name} মাসের সমিতি সঞ্চয় ৳${amountNum.toLocaleString('en-US')} জমা সফল। TrxID: ${generatedTxId}`
             });
 
@@ -2185,6 +2234,7 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
               senderId: user.memberId || '',
               phone: user.phone,
               createdAt: new Date().toISOString(),
+              ...getCachedTransactionSecurityMeta(user),
               description: `মেম্বার ${user.name} (${user.phone}) কর্তৃক 12-সংখ্যার অটো একাউন্টের মাধ্যমে ${selMonthObj.name} মাসের সমিতি সঞ্চয় ৳${amountNum.toLocaleString('en-US')} জমা প্রাপ্তি। TrxID: ${generatedTxId}`
             });
 
@@ -2228,6 +2278,7 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
               receiverId: rData.memberId || '',
               phone: rData.phone || sendTargetId,
               createdAt: new Date().toISOString(),
+              ...getCachedTransactionSecurityMeta(user),
               description: `মেম্বার ${rData.name || ''} (${rData.memberId || ''}) কে ৳${amountNum.toLocaleString('en-US')} সেন্ড মানি সফল। TrxID: ${generatedTxId}`
             });
 
@@ -2249,6 +2300,7 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
               senderId: user.memberId || '',
               phone: user.phone,
               createdAt: new Date().toISOString(),
+              ...getCachedTransactionSecurityMeta(user),
               description: `মেম্বার ${user.name} (${user.memberId}) থেকে ৳${amountNum.toLocaleString('en-US')} সেন্ড মানি প্রাপ্তি। TrxID: ${generatedTxId}`
             });
 
@@ -2276,6 +2328,7 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
           beneficiaryName: receiverData.name || 'BNB MEMBER',
           beneficiaryAccount: receiverData.memberId || receiverData.phone || sendTargetId,
           senderPhone: user.phone,
+          receiverPhone: receiverData.phone || sendTargetId,
           transactionDate: new Date().toLocaleString('bn-BD', { day: 'numeric', month: 'numeric', year: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric', hour12: true })
         });
 
@@ -2351,7 +2404,8 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
         status: 'pending',
         beneficiaryName: sendAccTitle || sendTargetId || sendTargetNumber || 'BENEFICIARY ACCOUNT',
         beneficiaryAccount: sendTargetNumber || sendAccNo || sendTargetId || 'N/A',
-        senderPhone: sendTargetNumber || sendAccNo || user.phone,
+        senderPhone: user.phone,
+        receiverPhone: sendTargetNumber || sendAccNo || sendTargetId,
         transactionDate: new Date().toLocaleString('bn-BD', { day: 'numeric', month: 'numeric', year: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric', hour12: true })
       });
       setIsReceiptOpen(true);
@@ -2420,7 +2474,8 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
         status: 'pending',
         beneficiaryName: sendAccTitle || sendTargetId || sendTargetNumber || 'BENEFICIARY ACCOUNT',
         beneficiaryAccount: sendTargetNumber || sendAccNo || sendTargetId || 'N/A',
-        senderPhone: sendTargetNumber || sendAccNo || user.phone,
+        senderPhone: user.phone,
+        receiverPhone: sendAccNo || sendTargetNumber || sendTargetId,
         transactionDate: new Date().toLocaleString('bn-BD', { day: 'numeric', month: 'numeric', year: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric', hour12: true })
       });
       setIsReceiptOpen(true);
@@ -2481,7 +2536,8 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
         status: 'pending',
         beneficiaryName: sendAccTitle || sendTargetId || sendTargetNumber || 'BENEFICIARY ACCOUNT',
         beneficiaryAccount: sendTargetNumber || sendAccNo || sendTargetId || 'N/A',
-        senderPhone: sendTargetNumber || sendAccNo || user.phone,
+        senderPhone: user.phone,
+        receiverPhone: sendAccNo || sendTargetNumber || sendTargetId,
         transactionDate: new Date().toLocaleString('bn-BD', { day: 'numeric', month: 'numeric', year: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric', hour12: true })
       });
       setIsReceiptOpen(true);
@@ -2650,6 +2706,7 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
           billImage: billImage || '',
           status: 'pending',
           createdAt: nowIso,
+          ...getCachedTransactionSecurityMeta(user),
           description: `${selectedBillProvider.label} (${cleanAcc}) এর ${billMonth} মাসের বিল ৳${amountNum.toLocaleString('en-US')} পরিশোধের আবেদন (পেন্ডিং)`
         });
       });
@@ -4359,7 +4416,11 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
               setRemitStep(1);
               setRemitSelectedBankId(null);
             } else {
-              setActiveTab('dashboard'); 
+              if (embeddedAddMoneyOnly) {
+                onClose();
+              } else {
+                setActiveTab('dashboard'); 
+              }
               setAddMoneyOperator(null); 
               setSelectedBankId(null); 
               setRemitSelectedBankId(null);
@@ -4375,10 +4436,10 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
           <ChevronLeft className="w-4 h-4" /> ফিরে যান
         </button>
 
-        {/* 5 Top Tabs: Auto Add Money | Local Mobile | Bank Deposit | Foreign Bank | Remittance */}
-        <div className="grid grid-cols-5 gap-0.5 sm:gap-1 bg-[#02281e]/90 border border-[#094132] p-1 rounded-xl">
+        {/* Top Tabs: (Auto Add Money in standalone portal) | Local Mobile | Bank Deposit | Foreign Bank | Remittance */}
+        <div className={`grid ${embeddedAddMoneyOnly ? 'grid-cols-4' : 'grid-cols-5'} gap-0.5 sm:gap-1 bg-[#02281e]/90 border border-[#094132] p-1 rounded-xl`}>
           {[
-            { id: 'online_payment', label: 'অটো অ্যাড মানি' },
+            ...(!embeddedAddMoneyOnly ? [{ id: 'online_payment', label: 'অটো অ্যাড মানি' }] : []),
             { id: 'local_mobile', label: 'লোকাল মোবাইল' },
             { id: 'bank_deposit', label: 'ব্যাংক ডিপোজিট' },
             { id: 'foreign_bank', label: 'বিদেশ থেকে এড' },
@@ -6760,6 +6821,76 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
     }
     onClose();
   };
+
+  if (embeddedAddMoneyOnly) {
+    return (
+      <div className="w-full bg-[#001E17] text-white rounded-3xl p-3.5 sm:p-5 shadow-xl border border-emerald-900/60 relative font-sans text-left">
+        {errorMsg && (
+          <div className="bg-rose-500/15 border border-rose-500/30 text-rose-200 p-3.5 rounded-2xl text-xs mb-4 flex items-center justify-between gap-2 leading-relaxed font-sans font-bold animate-fade-in">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="w-1.5 h-1.5 rounded-full bg-rose-400 animate-pulse shrink-0"></span>
+              <span className="break-words">{errorMsg}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setErrorMsg('')}
+              className="text-rose-300 hover:text-white p-1 rounded-lg hover:bg-rose-500/20 cursor-pointer shrink-0 transition"
+              title="বন্ধ করুন"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+        {successMsg && (
+          <div className="bg-emerald-500/15 border border-emerald-500/30 text-emerald-200 p-3.5 rounded-2xl text-xs mb-4 flex items-center justify-between gap-2 leading-relaxed font-sans font-bold animate-fade-in">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0"></span>
+              <span className="break-words">{successMsg}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSuccessMsg('')}
+              className="text-emerald-300 hover:text-white p-1 rounded-lg hover:bg-emerald-500/20 cursor-pointer shrink-0 transition"
+              title="বন্ধ করুন"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
+        {renderAddMoney()}
+
+        {/* Digital Payment Receipt Modal */}
+        <BNBPaymentReceiptModal
+          isOpen={isReceiptOpen}
+          onClose={() => setIsReceiptOpen(false)}
+          data={receiptModalData}
+          appLogo={appConfig?.appLogoUrl || "/amb_logo.png"}
+        />
+
+        {/* End-to-End OTP Verification Modal */}
+        <OtpVerificationModal
+          isOpen={isOtpModalOpen}
+          onClose={() => {
+            setIsOtpModalOpen(false);
+            setPendingActionFn(null);
+          }}
+          sessionId={otpSessionId}
+          userId={user.uid}
+          actionTitle={otpActionTitle}
+          actionDescription={otpActionDesc}
+          targetDestination={user.phone || user.email}
+          onVerified={async () => {
+            if (pendingActionFn) {
+              const fn = pendingActionFn;
+              setPendingActionFn(null);
+              await fn();
+            }
+          }}
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="fixed inset-0 bg-[#001E17] z-50 overflow-y-auto font-sans">

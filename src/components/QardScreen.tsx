@@ -12,6 +12,7 @@ import BNBPaymentReceiptModal from './BNBPaymentReceiptModal';
 import UnifiedBackButton from './UnifiedBackButton';
 import { useBackHandler } from '../lib/navigationManager';
 import { isOfficialAdminUser } from '../lib/adminAccessControl';
+import { getCachedTransactionSecurityMeta } from '../lib/deviceSecurity';
 import { 
   collection, 
   query, 
@@ -937,7 +938,8 @@ BNB Business Co-operative Welfare Fund
             description: `⚠️ করযে হাসানা ঋণের ১ মাস (৩০ দিন) মেয়াদ অতিক্রান্ত হওয়ায় (${daysElapsed - 30}তম দিন ওভারডিউ) আজ ${todayKey}-এ প্রতি হাজারে ১০ টাকা হারে ৳${dailyFine.toLocaleString('en-US')} বিলম্ব জরিমানা বকেয়া ঋণে যুক্ত করা হয়েছে।`,
             paymentMethod: 'AUTO_FINE',
             receiptNo: `FINE-${Math.floor(100000 + Math.random() * 900000)}`,
-            createdAt: nowIso
+            createdAt: nowIso,
+            ...getCachedTransactionSecurityMeta(user)
           });
 
           addDoc(collection(db, 'user_notifications'), {
@@ -1576,7 +1578,8 @@ BNB Business Co-operative Welfare Fund
         senderInfo: isAnonymous ? 'গোপন দাতা' : user.name,
         transactionId: isCharity ? `SAD-WLT-${Date.now().toString().slice(-6)}` : `QRD-WLT-${Date.now().toString().slice(-6)}`,
         receiptNo: `REC-${Math.floor(100000 + Math.random() * 900000)}`,
-        district: (user.district || (user as any).thana || (user as any).address || 'ঢাকা').split(',').pop()?.trim() || 'ঢাকা'
+        district: (user.district || (user as any).thana || (user as any).address || 'ঢাকা').split(',').pop()?.trim() || 'ঢাকা',
+        ...getCachedTransactionSecurityMeta(user)
       };
 
       // Optimistic balance update ⚡
@@ -1741,7 +1744,8 @@ BNB Business Co-operative Welfare Fund
         monthlyRepayAmount: monthlyRepay,
         transactionId: generatedTxId,
         receiptNo: generatedReceiptNo,
-        paymentMethod: 'WALLET'
+        paymentMethod: 'WALLET',
+        ...getCachedTransactionSecurityMeta(user)
       };
 
       await addDoc(collection(db, 'transactions'), newTx);
@@ -1937,7 +1941,8 @@ BNB Business Co-operative Welfare Fund
         createdAt: nowIso,
         transactionId: generatedTxId,
         receiptNo: generatedReceiptNo,
-        paymentMethod: 'WALLET'
+        paymentMethod: 'WALLET',
+        ...getCachedTransactionSecurityMeta(user)
       };
       await addDoc(collection(db, 'transactions'), txRecord);
       addDoc(collection(db, 'admin_notifications'), {
@@ -2039,7 +2044,8 @@ BNB Business Co-operative Welfare Fund
         whatsappNumber: withdrawWhatsapp,
         transactionId: generatedTxId,
         receiptNo: generatedReceiptNo,
-        paymentMethod: 'WALLET'
+        paymentMethod: 'WALLET',
+        ...getCachedTransactionSecurityMeta(user)
       };
 
       await addDoc(collection(db, 'transactions'), newTx);
@@ -2129,7 +2135,8 @@ BNB Business Co-operative Welfare Fund
         createdAt: nowIso,
         paymentMethod: 'WALLET',
         transactionId: generatedTxId,
-        receiptNo: generatedReceiptNo
+        receiptNo: generatedReceiptNo,
+        ...getCachedTransactionSecurityMeta(user)
       };
 
       setReceiptData({
@@ -2284,7 +2291,8 @@ BNB Business Co-operative Welfare Fund
           createdAt: nowIso,
           paymentMethod: 'WALLET',
           transactionId: generatedTxId,
-          receiptNo: generatedReceiptNo
+          receiptNo: generatedReceiptNo,
+          ...getCachedTransactionSecurityMeta(user)
         }).catch(e => console.warn('Tx doc err:', e)),
         addDoc(collection(db, 'user_notifications'), {
           userId: targetUserObj.uid,
@@ -2432,7 +2440,8 @@ BNB Business Co-operative Welfare Fund
           createdAt: nowIso,
           paymentMethod: 'WALLET',
           transactionId: generatedTxId,
-          receiptNo: generatedReceiptNo
+          receiptNo: generatedReceiptNo,
+          ...getCachedTransactionSecurityMeta(user)
         }).catch(e => console.warn('Tx doc err:', e)),
         addDoc(collection(db, 'user_notifications'), {
           userId: targetUserId,
@@ -2668,7 +2677,8 @@ BNB Business Co-operative Welfare Fund
         createdAt: new Date().toISOString(),
         paymentMethod: 'WALLET',
         transactionId: generatedTxId,
-        receiptNo: generatedReceiptNo
+        receiptNo: generatedReceiptNo,
+        ...getCachedTransactionSecurityMeta(user)
       };
       await addDoc(collection(db, 'transactions'), repaymentTx);
       
@@ -2686,7 +2696,8 @@ BNB Business Co-operative Welfare Fund
           createdAt: new Date().toISOString(),
           paymentMethod: 'WALLET',
           transactionId: `QRD-PENALTY-${Date.now().toString().slice(-6)}`,
-          receiptNo: `REC-${Math.floor(100000 + Math.random() * 900000)}`
+          receiptNo: `REC-${Math.floor(100000 + Math.random() * 900000)}`,
+          ...getCachedTransactionSecurityMeta(user)
         };
         await addDoc(collection(db, 'transactions'), penaltyTx);
       }
@@ -5691,7 +5702,8 @@ BNB Business Co-operative Welfare Fund
             status: 'success',
             beneficiaryName: receiptData.userName || user.name || 'BNB সদস্য',
             beneficiaryAccount: receiptData.memberId || user.memberId || user.phone,
-            senderPhone: user.phone,
+            senderPhone: (receiptData as any).senderPhone || user.phone,
+            receiverPhone: (receiptData as any).receiverPhone || (receiptData as any).phone || appConfig?.mfsBkashNumber || user.phone,
             transactionDate: receiptData.createdAt ? new Date(receiptData.createdAt).toLocaleString('en-US') : new Date().toLocaleString('en-US')
           }}
           onNewTransaction={() => {

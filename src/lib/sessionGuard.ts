@@ -1,5 +1,6 @@
 import { apiUrl } from '../config/api';
 import { getClientDeviceId } from './memberUtils';
+import { getStoredAdminToken } from './adminAccessControl';
 
 export const SESSION_INVALIDATED_EVENT = 'bnb:session-invalidated';
 
@@ -15,9 +16,11 @@ export function getStoredSessionToken(): string {
 export function getSessionAuthHeaders(): Record<string, string> {
   const token = getStoredSessionToken();
   const deviceId = getClientDeviceId();
+  const adminToken = getStoredAdminToken();
   const headers: Record<string, string> = {};
   if (token) headers['x-session-token'] = token;
   if (deviceId) headers['x-device-id'] = deviceId;
+  if (adminToken) headers['x-admin-token'] = adminToken;
   return headers;
 }
 

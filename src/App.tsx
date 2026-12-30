@@ -49,7 +49,15 @@ const NotificationBanner = React.lazy(() => import('./components/NotificationBan
 const LocationPermissionModal = React.lazy(() => import('./components/LocationPermissionModal').then((m) => ({ default: m.LocationPermissionModal })));
 const MandatoryNoticeModal = React.lazy(() => import('./components/MandatoryNoticeModal').then((m) => ({ default: m.MandatoryNoticeModal })));
 import { syncUserLocationNow } from './lib/locationUtils';
-import { setupFCM } from './lib/fcm';
+import { setupFCM, setupAdminRealtimePush, unregisterAdminRealtimePush } from './lib/fcm';
+import {
+  AdminBannerNotification,
+  markAdminNotificationRead,
+  playAdminMessengerSound,
+  setAdminNotificationMutedMinutes,
+  storePendingAdminNavigation,
+  triggerNativeAdminNotification
+} from './lib/adminPushNotifications';
 import { navigationManager, useBackHandler } from './lib/navigationManager';
 import { ShieldCheck, ShieldAlert, X, RefreshCw, Lock, LogOut, Eye, EyeOff, AlertCircle, AlertTriangle, Home, Mail, KeyRound, ArrowRight } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
@@ -306,8 +314,12 @@ export default function App() {
       const cached = localStorage.getItem('amb_app_config');
       if (cached) {
         const parsed = JSON.parse(cached);
-        if (parsed.appName && parsed.appName.toUpperCase().includes('MAYADIN')) {
-          parsed.appName = 'BNB BUSINESS network Bangladesh';
+        if (
+          parsed.appName &&
+          (parsed.appName.toUpperCase().includes('MAYADIN') ||
+            parsed.appName.trim().toLowerCase() === 'bnb business network bangladesh')
+        ) {
+          parsed.appName = 'BNB Business Network Bangladesh';
         }
         return { ...DEFAULT_CONFIG, ...parsed };
       }
@@ -1048,8 +1060,12 @@ export default function App() {
     const unsub = onSnapshot(configRef, (snap) => {
       if (snap.exists()) {
         const data = snap.data() as AppConfig;
-        if (data.appName && data.appName.toUpperCase().includes('MAYADIN')) {
-          data.appName = 'BNB BUSINESS network Bangladesh';
+        if (
+          data.appName &&
+          (data.appName.toUpperCase().includes('MAYADIN') ||
+            data.appName.trim().toLowerCase() === 'bnb business network bangladesh')
+        ) {
+          data.appName = 'BNB Business Network Bangladesh';
         }
         setAppConfig(prev => {
           const merged = {
@@ -1322,6 +1338,7 @@ export default function App() {
       sessionStorage.removeItem('bnb_studio_user_preview');
     } catch {}
 
+    void unregisterAdminRealtimePush();
     clearStoredAdminToken();
     revokeServerAdminSession(auth.currentUser?.uid).catch(() => {});
 
@@ -1455,7 +1472,8 @@ export default function App() {
 
   const [selectedAction, setSelectedAction] = useState<string | null>(null);
   const [showDemoAuthPrompt, setShowDemoAuthPrompt] = useState(false);
-  const [foregroundNotification, setForegroundNotification] = useState<{title: string, body: string} | null>(null);
+  const [foregroundNotification, setForegroundNotification] = useState<AdminBannerNotification | null>(null);
+  const bannerTimerRef = useRef<any>(null);
   const [showExitConfirmModal, setShowExitConfirmModal] = useState(false);
   const [showExitToast, setShowExitToast] = useState(false);
   const [showLocationModal, setShowLocationModal] = useState(() => {
@@ -1465,6 +1483,20 @@ export default function App() {
   const [logoutTwoStepCode, setLogoutTwoStepCode] = useState('');
   const [logoutTwoStepError, setLogoutTwoStepError] = useState('');
   const [logoutVerifying, setLogoutVerifying] = useState(false);
+
+  // Primary Device: incoming login approval requests from new devices (max 5 active devices)
+  const [pendingDeviceApprovals, setPendingDeviceApprovals] = useState<Array<{
+    requestId: string;
+    phoneModel: string;
+    deviceName: string;
+    location: string;
+    latitude?: number;
+    longitude?: number;
+    isRealGPS?: boolean;
+    loginTimeFormatted: string;
+    expiresAt: string;
+  }>>([]);
+  const [respondingApprovalId, setRespondingApprovalId] = useState<string | null>(null);
 
   // Connect NavigationManager Home double-back exit toast callback (1-second window)
   useEffect(() => {
@@ -1927,16 +1959,15 @@ export default function App() {
             if (resolvedUserData) {
               const finalUserData = await autoPromoteAndReturnUser(resolvedUserData);
 
-              // Strict Single-Device Session Validation on Startup
+              // Multi-Device Session Validation on Startup (server checks activeSessions array up to 5)
               const localSessionToken = localStorage.getItem('amb_active_session_token') || '';
-              const remoteSessionToken = String(finalUserData.activeSessionToken || '').trim();
+              const isOfficialAdminCandidate = isAuthorizedAdminUser(finalUserData);
               if (
-                finalUserData.isLoggedIn === false ||
-                finalUserData.activeSessionCount === 0 ||
-                (localSessionToken && remoteSessionToken && localSessionToken !== remoteSessionToken)
+                !isOfficialAdminCandidate &&
+                (finalUserData.isLoggedIn === false || finalUserData.activeSessionCount === 0)
               ) {
                 forceInvalidateAndLogout(
-                  'অন্য একটি ডিভাইসে লগইন হওয়ার কারণে বা লগআউট হওয়ায় আপনার সেশন বাতিল করা হয়েছে। পুনরায় লগইন করুন।'
+                  'আপনার সেশনটি লগআউট করা হয়েছে। অনুগ্রহ করে পুনরায় লগইন করুন।'
                 );
                 return;
               }
@@ -2016,12 +2047,70 @@ export default function App() {
   useEffect(() => {
     if (!currentUser?.uid) return;
     
-    // Setup FCM (respecting user notification on/off preference)
-    setupFCM(currentUser.uid, (notification) => {
+    const showBanner = (notification: AdminBannerNotification) => {
       if (localStorage.getItem('amb_notify_enabled') === 'false') return;
+      if (notification.type === 'admin_alert' || notification.type === 'collab_sync') {
+        playAdminMessengerSound();
+        void triggerNativeAdminNotification(notification);
+      }
       setForegroundNotification(notification);
-      setTimeout(() => setForegroundNotification(null), 5000);
-    });
+      if (bannerTimerRef.current) clearTimeout(bannerTimerRef.current);
+      bannerTimerRef.current = setTimeout(() => {
+        setForegroundNotification(null);
+      }, notification.type === 'admin_alert' ? 8500 : 5000);
+    };
+
+    // Setup FCM (respecting user notification on/off preference)
+    setupFCM(currentUser.uid, showBanner);
+
+    const navigateToAdminDeepLink = (payload: { adminTab: string; notifId?: string }) => {
+      if (!payload?.adminTab || !isAuthorizedAdminUser(currentUser)) return;
+      storePendingAdminNavigation(payload);
+      window.dispatchEvent(new CustomEvent('bnb_admin_navigate_tab', { detail: payload }));
+      if (getStoredAdminToken() && !isLocked) {
+        setAdminOpen(true);
+      }
+    };
+
+    // Handle initial ?adminTab=... query link & native deep-link extras
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const qTab = params.get('adminTab');
+      const qNotifId = params.get('notifId') || undefined;
+      if (qTab && isAuthorizedAdminUser(currentUser)) {
+        navigateToAdminDeepLink({ adminTab: qTab, notifId: qNotifId });
+        params.delete('adminTab');
+        params.delete('notifId');
+        const nextSearch = params.toString();
+        window.history.replaceState({}, '', `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}`);
+      }
+      const initNative = (window as any).__bnbInitialAdminDeepLink;
+      if (initNative?.adminTab && isAuthorizedAdminUser(currentUser)) {
+        (window as any).__bnbInitialAdminDeepLink = null;
+        navigateToAdminDeepLink(initNative);
+      }
+    } catch {}
+
+    // Listen to live Admin Messenger Banner events & native Android notification taps
+    const onAdminBannerEvt = (e: any) => {
+      if (!isAuthorizedAdminUser(currentUser)) return;
+      const detail = e?.detail as AdminBannerNotification | undefined;
+      if (detail?.title) {
+        showBanner(detail);
+      }
+    };
+    const onNativeDeepLinkEvt = (e: any) => {
+      if (e?.detail?.adminTab) {
+        navigateToAdminDeepLink(e.detail);
+      }
+    };
+    window.addEventListener('bnb_admin_banner_alert', onAdminBannerEvt);
+    window.addEventListener('bnb_native_admin_deep_link', onNativeDeepLinkEvt);
+
+    // Register Admin device in the 5-Admin Push Registry when Admin token is unlocked
+    if (isAuthorizedAdminUser(currentUser) && getStoredAdminToken()) {
+      void setupAdminRealtimePush(currentUser, navigateToAdminDeepLink);
+    }
 
     const userDocRef = doc(db, 'users', currentUser.uid);
     const unsub = onSnapshot(userDocRef, (snap) => {
@@ -2053,17 +2142,26 @@ export default function App() {
           return;
         }
 
+        const isOfficialAdminSnapshot = isAuthorizedAdminUser({ ...uData, uid: snap.id } as User);
         if (
-          (localToken && remoteToken && remoteToken !== localToken) ||
-          (localToken && (uData.isLoggedIn === false || (uData as any).activeSessionCount === 0)) ||
-          isFreshForceLogout
+          isFreshForceLogout ||
+          (!isOfficialAdminSnapshot && localToken && (uData.isLoggedIn === false || (uData as any).activeSessionCount === 0))
         ) {
           forceInvalidateAndLogout(
-            isFreshForceLogout && (uData.isLoggedIn === false || (uData as any).activeSessionCount === 0)
+            isFreshForceLogout
               ? 'নিরাপত্তা বা এডমিন নির্দেশে এই ফোনের সেশন বাতিল ও লগআউট করা হয়েছে। অনুগ্রহ করে পুনরায় লগইন করুন।'
-              : 'অন্য একটি ডিভাইসে লগইন হওয়ার কারণে আপনার এই ফোনের সেশন স্বয়ংক্রিয়ভাবে লগআউট করা হয়েছে।'
+              : 'এই ডিভাইসের সেশনটি আর সক্রিয় নেই। অনুগ্রহ করে পুনরায় লগইন করুন।'
           );
           return;
+        }
+        // In multi-device mode (up to 5), if users/{uid}.activeSessionToken differs from localToken,
+        // verify authoritatively via server rather than kicking secondary devices!
+        if (localToken && remoteToken && remoteToken !== localToken) {
+          validateActiveServerSession(currentUser.uid).then((chk) => {
+            if (!chk.valid) {
+              forceInvalidateAndLogout(chk.message);
+            }
+          }).catch(() => {});
         }
 
         const effectiveBal = getEffectiveBalance(uData);
@@ -2149,8 +2247,12 @@ export default function App() {
       console.warn("Real-time App user document snapshot warning:", err);
     });
 
-    return () => unsub();
-  }, [currentUser?.uid, adminOpen, forceInvalidateAndLogout]);
+    return () => {
+      unsub();
+      window.removeEventListener('bnb_admin_banner_alert', onAdminBannerEvt);
+      window.removeEventListener('bnb_native_admin_deep_link', onNativeDeepLinkEvt);
+    };
+  }, [currentUser?.uid, adminOpen, isLocked, forceInvalidateAndLogout]);
 
   // Periodically validate active single session against server on app focus / resume
   useEffect(() => {
@@ -2312,7 +2414,7 @@ export default function App() {
       const isDeviceAuth = isSameDevice(currentUser.currentDeviceId, currentUser.deviceFingerprint, deviceId, deviceFingerprint, currentUser.activeDeviceTokens);
       const isFirstBinding = !currentUser.currentDeviceId || currentUser.deviceLockBypassed;
 
-      // Keep single active device record (never grow activeDeviceTokens array unboundedly)
+      // Preserve multi-device list (up to 5 simultaneous devices) — never shrink activeDeviceTokens down to 1!
       if (isFirstBinding || isDeviceAuth) {
         const registerDevice = async () => {
           try {
@@ -2323,8 +2425,11 @@ export default function App() {
             if (!currentUser.deviceFingerprint) {
               updates.deviceFingerprint = deviceFingerprint;
             }
-            if (!Array.isArray(currentUser.activeDeviceTokens) || currentUser.activeDeviceTokens.length !== 1 || currentUser.activeDeviceTokens[0] !== deviceId) {
-              updates.activeDeviceTokens = [deviceId];
+            const existingTokens = Array.isArray(currentUser.activeDeviceTokens)
+              ? currentUser.activeDeviceTokens.filter((t) => typeof t === 'string' && t.trim().length > 0)
+              : [];
+            if (deviceId && !existingTokens.includes(deviceId) && existingTokens.length < 5) {
+              updates.activeDeviceTokens = [...existingTokens, deviceId];
             }
             if (Object.keys(updates).length > 0) {
               await updateDoc(doc(db, 'users', currentUser.uid), updates);
@@ -2377,7 +2482,18 @@ export default function App() {
     checkLocationStatus()
       .then((status) => {
         if (cancelled) return;
-        if (!status.gpsEnabled || !status.permissionGranted) {
+        if (status.isNativeAndroid) {
+          if (!status.gpsEnabled || !status.permissionGranted) {
+            setShowLocationModal(true);
+          } else {
+            setShowLocationModal(false);
+          }
+        } else if (status.permissionGranted) {
+          setShowLocationModal(false);
+        } else if (
+          status.permissionState === 'denied' ||
+          localStorage.getItem('amb_location_permission_granted') !== 'true'
+        ) {
           setShowLocationModal(true);
         }
       })
@@ -2388,16 +2504,20 @@ export default function App() {
     };
   }, [currentUser?.uid, loading, isLocked]);
 
-  // Periodic background location auto-update (only runs silently when GPS + permission are already enabled)
+  // Periodic background location auto-update + auto-refresh when returning from Settings
   useEffect(() => {
     if (!currentUser?.uid || isLocked) return;
 
+    let isRunning = false;
     const runLocationUpdate = async () => {
+      if (isRunning) return;
+      isRunning = true;
       try {
         const status = await checkLocationStatus();
         if (!status.gpsEnabled || !status.permissionGranted) {
           return;
         }
+        setShowLocationModal(false);
         const locRes = await syncUserLocationNow(currentUser.uid);
         localStorage.setItem('amb_location_permission_granted', 'true');
         if (locRes && locRes.address) {
@@ -2410,13 +2530,41 @@ export default function App() {
         }
       } catch (err) {
         console.warn("Location update error:", err);
+      } finally {
+        isRunning = false;
       }
     };
 
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        runLocationUpdate();
+      }
+    };
+
+    let capSub: any = null;
+    try {
+      import('@capacitor/app').then(({ App: CapApp }) => {
+        CapApp.addListener('appStateChange', ({ isActive }) => {
+          if (isActive) runLocationUpdate();
+        }).then((sub) => {
+          capSub = sub;
+        }).catch(() => {});
+      }).catch(() => {});
+    } catch {}
+
     runLocationUpdate();
+    window.addEventListener('focus', runLocationUpdate);
+    document.addEventListener('visibilitychange', onVisibility);
     // Background timer to refresh location every 90 seconds
     const interval = setInterval(runLocationUpdate, 90000);
-    return () => clearInterval(interval);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('focus', runLocationUpdate);
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (capSub && typeof capSub.remove === 'function') {
+        capSub.remove();
+      }
+    };
   }, [currentUser?.uid, isLocked]);
 
   // Handle caching of current user properties reactively to prevent any flicker/white screen on entry
@@ -2555,12 +2703,12 @@ export default function App() {
       return;
     }
     if (currentUser.twoStepEnabled) {
-      const cleanCode = convertBengaliToEnglishDigits(logoutTwoStepCode).replace(/\D/g, '').trim();
-      if (cleanCode.length !== 6 || !/^\d{6}$/.test(cleanCode)) {
+      const cleanCode = String(logoutTwoStepCode || '').trim();
+      if (cleanCode.length < 6 || cleanCode.length > 64) {
         setLogoutTwoStepError(
           appLanguage === 'en'
-            ? 'Please enter your valid 6-digit Two-Step passcode.'
-            : 'অনুগ্রহ করে আপনার সঠিক 6 সংখ্যার টু-স্টেপ পাসকোড দিন।'
+            ? 'Please enter your valid Two-Step password (6+ characters).'
+            : 'অনুগ্রহ করে আপনার সঠিক টু-স্টেপ পাসওয়ার্ড দিন (কমপক্ষে ৬ অক্ষর)।'
         );
         return;
       }
@@ -2583,7 +2731,7 @@ export default function App() {
         if (!resp.ok || !data?.verified) {
           setLogoutTwoStepError(
             data?.error ||
-              (appLanguage === 'en' ? 'Incorrect 6-digit passcode.' : '6 সংখ্যার পাসকোড সঠিক নয়।')
+              (appLanguage === 'en' ? 'Incorrect password.' : 'টু-স্টেপ পাসওয়ার্ড সঠিক নয়।')
           );
           setLogoutVerifying(false);
           return;
@@ -2602,6 +2750,87 @@ export default function App() {
     setLogoutConfirmModal({ open: false, toRegister: false });
     setLogoutTwoStepCode('');
     handleDirectLogout(targetReg);
+  };
+
+  // Primary Device real-time listener + fallback polling for incoming new-device login approval requests
+  useEffect(() => {
+    if (!currentUser?.uid || isLocked || isAuthorizedAdminUser(currentUser)) {
+      setPendingDeviceApprovals([]);
+      return;
+    }
+    const localToken = typeof window !== 'undefined' ? (localStorage.getItem('amb_active_session_token') || '') : '';
+    if (!localToken) return;
+    let active = true;
+
+    const checkPending = async () => {
+      try {
+        const resp = await fetch(
+          apiUrl(`/api/auth/pending-device-approvals?uid=${encodeURIComponent(currentUser.uid)}`),
+          { headers: { ...getSessionAuthHeaders() } }
+        );
+        const data = await resp.json().catch(() => null);
+        if (!active) return;
+        if (data?.success && data?.isPrimaryDevice && Array.isArray(data.requests)) {
+          setPendingDeviceApprovals(data.requests);
+        } else {
+          setPendingDeviceApprovals([]);
+        }
+      } catch {}
+    };
+
+    checkPending();
+    // Instant real-time wake-up via Firestore notification listener (<0.5s popup)
+    let unsubNotif: (() => void) | null = null;
+    try {
+      const approvalNotifQuery = query(
+        collection(db, 'user_notifications'),
+        where('userId', '==', currentUser.uid),
+        where('category', '==', 'device_approval_request'),
+        where('read', '==', false),
+        limit(10)
+      );
+      unsubNotif = onSnapshot(
+        approvalNotifQuery,
+        () => {
+          if (active) checkPending();
+        },
+        () => {}
+      );
+    } catch {}
+
+    const iv = window.setInterval(checkPending, 15000);
+    return () => {
+      active = false;
+      window.clearInterval(iv);
+      if (unsubNotif) unsubNotif();
+    };
+  }, [currentUser?.uid, isLocked]);
+
+  const handleRespondDeviceApproval = async (requestId: string, decision: 'approve' | 'reject') => {
+    if (!currentUser?.uid || !requestId) return;
+    setRespondingApprovalId(requestId);
+    try {
+      const resp = await fetch(apiUrl('/api/auth/respond-device-approval'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...getSessionAuthHeaders()
+        },
+        body: JSON.stringify({
+          uid: currentUser.uid,
+          requestId,
+          decision
+        })
+      });
+      const data = await resp.json().catch(() => null);
+      if (resp.ok && data?.success) {
+        setPendingDeviceApprovals((prev) => prev.filter((r) => r.requestId !== requestId));
+      } else {
+        setPendingDeviceApprovals((prev) => prev.filter((r) => r.requestId !== requestId));
+      }
+    } finally {
+      setRespondingApprovalId(null);
+    }
   };
 
   const handleDirectLogout = (toRegister = false) => {
@@ -2632,6 +2861,7 @@ export default function App() {
     localStorage.removeItem('amb_standalone_admin_software');
     localStorage.removeItem('bnb_pending_otp_code');
     localStorage.removeItem('bnb_pending_otp_user');
+    void unregisterAdminRealtimePush();
     clearStoredAdminToken();
     revokeServerAdminSession(auth.currentUser?.uid).catch(() => {});
     sessionStorage.removeItem('amb_session_unlocked');
@@ -2664,12 +2894,12 @@ export default function App() {
       keysToRemove.forEach(key => localStorage.removeItem(key));
     } catch (e) {}
 
-    // 2. Authoritative backend logout (only clears session if localSessionToken is still the active one)
+    // 2. Authoritative backend logout (removes ONLY this device; keeps remaining active devices signed in)
     if (uid) {
       fetch(apiUrl('/api/auth/logout'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ uid, activeSessionToken: localSessionToken })
+        body: JSON.stringify({ uid, activeSessionToken: localSessionToken, deviceId })
       }).catch(() => {});
     }
     if (auth.currentUser) {
@@ -2730,8 +2960,22 @@ export default function App() {
                             setIsLocked(false);
                             setIsLoggingOutLock(false);
                             recordAdminLoginSession(currentUser).catch(() => {});
+                          } else {
+                            setForegroundNotification({
+                              id: `adm_err_${Date.now()}`,
+                              title: 'এডমিন পিন যাচাই ব্যর্থ',
+                              message: res.error || 'সার্ভারে পিন যাচাই করা যায়নি। আবার চেষ্টা করুন।',
+                              type: 'warning'
+                            } as any);
                           }
-                        }).catch(() => {});
+                        }).catch(() => {
+                          setForegroundNotification({
+                            id: `adm_err_${Date.now()}`,
+                            title: 'সংযোগ সমস্যা',
+                            message: 'এডমিন সেশন চালু করা যায়নি। ইন্টারনেট চেক করে আবার চেষ্টা করুন।',
+                            type: 'warning'
+                          } as any);
+                        });
                       }
                       return;
                     }
@@ -2890,8 +3134,22 @@ export default function App() {
                               setIsLocked(false);
                               setIsLoggingOutLock(false);
                               recordAdminLoginSession(currentUser).catch(() => {});
+                            } else {
+                              setForegroundNotification({
+                                id: `adm_err_${Date.now()}`,
+                                title: 'এডমিন পিন যাচাই ব্যর্থ',
+                                message: res.error || 'সার্ভারে পিন যাচাই করা যায়নি। আবার চেষ্টা করুন।',
+                                type: 'warning'
+                              } as any);
                             }
-                          }).catch(() => {});
+                          }).catch(() => {
+                            setForegroundNotification({
+                              id: `adm_err_${Date.now()}`,
+                              title: 'সংযোগ সমস্যা',
+                              message: 'এডমিন সেশন চালু করা যায়নি। ইন্টারনেট চেক করে আবার চেষ্টা করুন।',
+                              type: 'warning'
+                            } as any);
+                          });
                         }
                         return;
                       }
@@ -3247,18 +3505,16 @@ export default function App() {
                         </label>
                         <input
                           type="password"
-                          inputMode="numeric"
                           autoFocus
                           required
-                          maxLength={6}
+                          maxLength={64}
                           value={logoutTwoStepCode}
                           onChange={(e) => {
-                            const val = convertBengaliToEnglishDigits(e.target.value).replace(/\D/g, '').slice(0, 6);
-                            setLogoutTwoStepCode(val);
+                            setLogoutTwoStepCode(e.target.value);
                             if (logoutTwoStepError) setLogoutTwoStepError('');
                           }}
-                          placeholder="• • • • • •"
-                          className="w-full py-3 px-4 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-center font-mono text-lg font-black tracking-[0.4em] text-slate-900 dark:text-white focus:outline-none focus:border-emerald-600"
+                          placeholder={appLanguage === 'en' ? 'Enter password' : 'পাসওয়ার্ড লিখুন'}
+                          className="w-full py-3 px-4 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-center text-sm font-bold text-slate-900 dark:text-white focus:outline-none focus:border-emerald-600"
                         />
                       </div>
                     )}
@@ -3293,13 +3549,136 @@ export default function App() {
                 </motion.div>
               </div>
             )}
+
+            {/* Primary Device Real-Time Approval Popup for New Device Login (Max 5 Active Devices) */}
+            {pendingDeviceApprovals.length > 0 && (() => {
+              const req = pendingDeviceApprovals[0];
+              const isBusy = respondingApprovalId === req.requestId;
+              const isEn = appLanguage === 'en';
+              const reqLat = Number(req.latitude);
+              const reqLng = Number(req.longitude);
+              const reqHasCoords =
+                Number.isFinite(reqLat) &&
+                Number.isFinite(reqLng) &&
+                (Math.abs(reqLat) > 0.01 || Math.abs(reqLng) > 0.01) &&
+                !(Math.abs(reqLat - 23.8103) < 0.0001 && Math.abs(reqLng - 90.4125) < 0.0001);
+              const reqMapUrl = reqHasCoords ? `https://www.google.com/maps?q=${reqLat},${reqLng}` : '';
+              const modelDisplay = req.phoneModel || req.deviceName || (isEn ? 'Unknown Phone' : 'অজানা ফোন');
+              const locDisplay = req.location || (isEn ? 'Unknown location' : 'অজানা লোকেশন');
+              return (
+                <div className="fixed inset-0 z-[10000] bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4">
+                  <div className="w-full max-w-sm rounded-3xl bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-800 shadow-2xl overflow-hidden">
+                    <div className="bg-[#0B532C] px-5 py-4 text-white flex items-center gap-3">
+                      <div className="w-10 h-10 rounded-xl bg-white/15 flex items-center justify-center shrink-0">
+                        <ShieldCheck className="w-5 h-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <h3 className="text-sm font-black leading-tight">
+                          {isEn ? 'New Device Login Request' : 'নতুন ডিভাইস লগইন অনুমোদন'}
+                        </h3>
+                        <p className="text-[11px] text-emerald-100 mt-0.5 leading-snug">
+                          {isEn
+                            ? `Allow "${modelDisplay}" to log in from ${locDisplay}?`
+                            : `আপনি কি এই ফোনটিকে (${modelDisplay}) ${locDisplay} লোকেশন থেকে লগইন করার অনুমতি দিতে চান?`}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="p-5 space-y-3">
+                      <div className="rounded-2xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 divide-y divide-slate-200 dark:divide-slate-700 text-xs">
+                        <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
+                          <span className="font-bold text-slate-500 dark:text-slate-400">{isEn ? 'Phone Model' : 'ফোন মডেল'}</span>
+                          <span className="font-black text-slate-900 dark:text-white text-right break-words">{modelDisplay}</span>
+                        </div>
+                        <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
+                          <span className="font-bold text-slate-500 dark:text-slate-400">{isEn ? 'Device Name' : 'ডিভাইস'}</span>
+                          <span className="font-bold text-slate-900 dark:text-white text-right break-words">{req.deviceName || '—'}</span>
+                        </div>
+                        <div className="px-3.5 py-2.5 flex items-start justify-between gap-2">
+                          <span className="font-bold text-slate-500 dark:text-slate-400 shrink-0">{isEn ? 'Location' : 'লোকেশন'}</span>
+                          <div className="text-right min-w-0">
+                            <span className="font-bold text-slate-900 dark:text-white block break-words">{locDisplay}</span>
+                            {reqHasCoords && (
+                              <span className="text-[10px] font-mono text-emerald-700 dark:text-emerald-400 block mt-0.5">
+                                {reqLat.toFixed(5)}, {reqLng.toFixed(5)} {req.isRealGPS ? '(GPS)' : ''}
+                              </span>
+                            )}
+                            {reqMapUrl && (
+                              <a
+                                href={reqMapUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 mt-1 text-[10.5px] font-black text-teal-700 dark:text-teal-300 underline"
+                              >
+                                <span>{isEn ? 'View pinpoint on Google Maps' : 'গুগল ম্যাপে পিনপয়েন্ট দেখুন ↗'}</span>
+                              </a>
+                            )}
+                          </div>
+                        </div>
+                        <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
+                          <span className="font-bold text-slate-500 dark:text-slate-400">{isEn ? 'Time' : 'সময়'}</span>
+                          <span className="font-bold text-slate-900 dark:text-white text-right">{req.loginTimeFormatted || 'এখন'}</span>
+                        </div>
+                      </div>
+                      <p className="text-[11px] font-bold text-amber-800 dark:text-amber-300 leading-relaxed">
+                        {isEn
+                          ? 'Only approve if you recognize this phone & location. Maximum 5 simultaneous devices are allowed.'
+                          : 'ফোন মডেল ও লোকেশন আপনার পরিচিত হলে তবেই অনুমতি দিন। সর্বোচ্চ ৫টি ফোনে একসাথে চালানো যাবে।'}
+                      </p>
+                      <div className="grid grid-cols-2 gap-2.5 pt-1">
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleRespondDeviceApproval(req.requestId, 'reject')}
+                          className="py-3 rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 text-xs font-black cursor-pointer disabled:opacity-60"
+                        >
+                          {isEn ? 'Decline' : 'বাতিল করুন'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleRespondDeviceApproval(req.requestId, 'approve')}
+                          className="py-3 rounded-xl bg-[#0B532C] hover:bg-[#084223] text-white text-xs font-black cursor-pointer disabled:opacity-60 flex items-center justify-center gap-1.5"
+                        >
+                          {isBusy && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+                          <span>{isEn ? 'Approve' : 'অনুমতি দিন'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
           </AnimatePresence>
 
           {foregroundNotification && (
             <Suspense fallback={null}>
               <NotificationBanner 
                 notification={foregroundNotification} 
-                onClose={() => setForegroundNotification(null)} 
+                onClose={() => setForegroundNotification(null)}
+                onOpenTarget={(notif) => {
+                  if (notif.adminTab) {
+                    const target = { adminTab: notif.adminTab, notifId: notif.id };
+                    storePendingAdminNavigation(target);
+                    window.dispatchEvent(new CustomEvent('bnb_admin_navigate_tab', { detail: target }));
+                    if (isAuthorizedAdminUser(currentUser) && getStoredAdminToken() && !isLocked) {
+                      setAdminOpen(true);
+                    }
+                  }
+                  if (notif.id && isAuthorizedAdminUser(currentUser)) {
+                    void markAdminNotificationRead(notif.id, currentUser);
+                  }
+                  setForegroundNotification(null);
+                }}
+                onMarkRead={(notif) => {
+                  if (notif.id && isAuthorizedAdminUser(currentUser)) {
+                    void markAdminNotificationRead(notif.id, currentUser);
+                  }
+                  setForegroundNotification(null);
+                }}
+                onMute={(minutes) => {
+                  setAdminNotificationMutedMinutes(minutes);
+                  setForegroundNotification(null);
+                }}
               />
             </Suspense>
           )}

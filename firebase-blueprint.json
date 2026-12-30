@@ -635,7 +635,11 @@
     },
     "money_exchange_deals/{dealId}": {
       "schema": "MoneyExchangeDeal",
-      "description": "Escrow money exchange deals"
+      "description": "Admin-published money exchange offers"
+    },
+    "money_exchange_offer_orders/{orderId}": {
+      "schema": "ServiceRecord",
+      "description": "Member purchase orders for money exchange offers with Bank or MFS receiving account details"
     },
     "exchange_orders/{orderId}": {
       "schema": "ServiceRecord",

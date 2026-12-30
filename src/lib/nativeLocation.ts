@@ -76,6 +76,10 @@ interface NativeGpsPluginInterface {
     manufacturer: string;
     brand: string;
     model: string;
+    rawModel?: string;
+    device?: string;
+    product?: string;
+    customDeviceName?: string;
     deviceName: string;
     androidVersion: string;
   }>;
@@ -95,6 +99,10 @@ export async function getNativeAndroidDeviceInfo(): Promise<{
   manufacturer: string;
   brand: string;
   model: string;
+  rawModel?: string;
+  device?: string;
+  product?: string;
+  customDeviceName?: string;
   deviceName: string;
   androidVersion: string;
 } | null> {
@@ -182,6 +190,7 @@ export async function checkLocationStatus(): Promise<NativeGpsStatus> {
   }
 
   const supported = typeof navigator !== 'undefined' && 'geolocation' in navigator;
+  // On web browsers we cannot read the OS GPS hardware toggle separately without requesting a position.
   return {
     isNativeAndroid: false,
     gpsEnabled: supported,
@@ -237,20 +246,22 @@ export async function getRealDeviceCoordinates(
     let pluginUnimplemented = false;
     try {
       const status = await checkLocationStatus();
-      if (!status.gpsEnabled) {
-        throw new NativeLocationError(
-          'GPS_DISABLED',
-          getLocalizedLocationErrorMessage('GPS_DISABLED', lang),
-          true
-        );
-      }
-
+      let gpsOn = status.gpsEnabled;
       if (!status.permissionGranted) {
         const permRes = await NativeGps.requestLocationPermission();
         if (!permRes.permissionGranted) {
           const code: LocationErrorCode = permRes.permanentlyDenied ? 'PERMANENTLY_DENIED' : 'PERMISSION_DENIED';
           throw new NativeLocationError(code, getLocalizedLocationErrorMessage(code, lang), Boolean(permRes.permanentlyDenied));
         }
+        gpsOn = typeof permRes.gpsEnabled === 'boolean' ? permRes.gpsEnabled : gpsOn;
+      }
+
+      if (!gpsOn) {
+        throw new NativeLocationError(
+          'GPS_DISABLED',
+          getLocalizedLocationErrorMessage('GPS_DISABLED', lang),
+          true
+        );
       }
 
       const loc = await NativeGps.getCurrentLocation();
@@ -278,6 +289,14 @@ export async function getRealDeviceCoordinates(
       } else if (rawCode.includes('GPS_DISABLED')) {
         throw new NativeLocationError('GPS_DISABLED', getLocalizedLocationErrorMessage('GPS_DISABLED', lang), true);
       } else if (rawCode.includes('PERMISSION_DENIED')) {
+        // Re-check actual native status before falsely accusing the user of denying permission
+        const recheck = await checkLocationStatus().catch(() => null);
+        if (recheck && recheck.permissionGranted) {
+          if (!recheck.gpsEnabled) {
+            throw new NativeLocationError('GPS_DISABLED', getLocalizedLocationErrorMessage('GPS_DISABLED', lang), true);
+          }
+          throw new NativeLocationError('LOCATION_UNAVAILABLE', getLocalizedLocationErrorMessage('LOCATION_UNAVAILABLE', lang));
+        }
         throw new NativeLocationError('PERMISSION_DENIED', getLocalizedLocationErrorMessage('PERMISSION_DENIED', lang), true);
       } else if (rawCode.includes('TIMEOUT')) {
         throw new NativeLocationError('TIMEOUT', getLocalizedLocationErrorMessage('TIMEOUT', lang));
@@ -335,6 +354,22 @@ export async function getRealDeviceCoordinates(
       settled = true;
       cleanup();
       if (geoErr && geoErr.code === 1) {
+        const msgLower = String(geoErr?.message || '').toLowerCase();
+        if (
+          msgLower.includes('permissions policy') ||
+          msgLower.includes('disallowed by permissions') ||
+          msgLower.includes('feature policy')
+        ) {
+          reject(
+            new NativeLocationError(
+              'UNSUPPORTED',
+              getLocalizedLocationErrorMessage('UNSUPPORTED', lang),
+              false
+            )
+          );
+          return;
+        }
+        // Distinguish browser-level permission denial vs OS GPS off cleanly
         reject(
           new NativeLocationError(
             'PERMISSION_DENIED',

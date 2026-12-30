@@ -3,6 +3,7 @@ import html2canvas from 'html2canvas';
 import { motion, AnimatePresence } from 'motion/react';
 import UnifiedBackButton from './UnifiedBackButton';
 import { isOfficialAdminUser } from '../lib/adminAccessControl';
+import { getCachedTransactionSecurityMeta } from '../lib/deviceSecurity';
 import { 
   CreditCard, 
   HelpCircle, 
@@ -638,7 +639,8 @@ export const RationCardView = React.memo(function RationCardView({ liveUser, syn
         status: 'success',
         description: `ডিজিটাল রেশন কার্ড (${cardNo}) স্বয়ংক্রিয় সক্রিয়করণ ফি চার্জ করা হয়েছে।`,
         createdAt: timestamp,
-        paymentMethod: 'Main Balance'
+        paymentMethod: 'Main Balance',
+        ...getCachedTransactionSecurityMeta(liveUser)
       });
       addDoc(collection(db, 'admin_notifications'), {
         title: '🌾 নতুন ভর্তুকি রেশন কার্ড আবেদন ও সক্রিয়করণ',
@@ -927,7 +929,8 @@ export const RationCardView = React.memo(function RationCardView({ liveUser, syn
         status: 'success',
         description: `ডিজিটাল রেশন কার্ড (${cardNo}) সচলরণ ফি চার্জ করা হয়েছে।`,
         createdAt: timestamp,
-        paymentMethod: 'Main Balance'
+        paymentMethod: 'Main Balance',
+        ...getCachedTransactionSecurityMeta(liveUser)
       });
 
       alert("অভিনন্দন! আপনার ডিজিটাল রেশন কার্ডটি সফলভাবে সক্রিয় করা হয়েছে।");
@@ -1087,7 +1090,8 @@ export const RationCardView = React.memo(function RationCardView({ liveUser, syn
         status: 'success',
         description: `রেশন কার্ড মেম্বার রিফিল সুবিধাঃ অর্ডার নং ${orderNo}। সাবসিডি মূল্যে পণ্য সরবরাহ নিশ্চিত করা হয়েছে।`,
         createdAt: timestamp,
-        paymentMethod: 'Main Balance'
+        paymentMethod: 'Main Balance',
+        ...getCachedTransactionSecurityMeta(liveUser)
       });
       addDoc(collection(db, 'admin_notifications'), {
         title: '🛒 নতুন রেশন পণ্য ভর্তুকি অর্ডার',

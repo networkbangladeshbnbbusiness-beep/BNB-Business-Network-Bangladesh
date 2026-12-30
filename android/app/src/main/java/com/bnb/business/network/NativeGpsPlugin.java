@@ -60,9 +60,6 @@ public class NativeGpsPlugin extends Plugin {
         if (ctx == null) return false;
         LocationManager lm = (LocationManager) ctx.getSystemService(Context.LOCATION_SERVICE);
         if (lm == null) return false;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            return lm.isLocationEnabled();
-        }
         boolean gpsEnabled = false;
         boolean networkEnabled = false;
         try {
@@ -71,7 +68,19 @@ public class NativeGpsPlugin extends Plugin {
         try {
             networkEnabled = lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER);
         } catch (Exception ignored) {}
-        return gpsEnabled || networkEnabled;
+        if (gpsEnabled || networkEnabled) {
+            return true;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                return lm.isLocationEnabled();
+            } catch (Exception ignored) {}
+        }
+        try {
+            int mode = Settings.Secure.getInt(ctx.getContentResolver(), Settings.Secure.LOCATION_MODE);
+            return mode != Settings.Secure.LOCATION_MODE_OFF;
+        } catch (Exception ignored) {}
+        return false;
     }
 
     private boolean hasLocationPermissionGranted() {
@@ -94,16 +103,32 @@ public class NativeGpsPlugin extends Plugin {
 
         boolean fine = ctx != null && ActivityCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
         boolean coarse = ctx != null && ActivityCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
-        PermissionState capPerm = getPermissionState("location");
+        boolean granted = fine || coarse;
+        boolean gpsOn = isLocationServiceEnabled();
+        String permStateStr = granted ? "granted" : "prompt";
+        boolean permanentlyDenied = false;
+
+        if (!granted) {
+            PermissionState capPerm = getPermissionState("location");
+            if (capPerm != null && "denied".equalsIgnoreCase(capPerm.toString())) {
+                permStateStr = "denied";
+                if (getActivity() != null) {
+                    boolean showFine = ActivityCompat.shouldShowRequestPermissionRationale(getActivity(), Manifest.permission.ACCESS_FINE_LOCATION);
+                    boolean showCoarse = ActivityCompat.shouldShowRequestPermissionRationale(getActivity(), Manifest.permission.ACCESS_COARSE_LOCATION);
+                    permanentlyDenied = !showFine && !showCoarse;
+                }
+            }
+        }
 
         JSObject ret = new JSObject();
-        ret.put("gpsEnabled", isLocationServiceEnabled());
+        ret.put("gpsEnabled", gpsOn);
         ret.put("gpsProviderEnabled", gpsProvider);
         ret.put("networkProviderEnabled", networkProvider);
         ret.put("finePermissionGranted", fine);
         ret.put("coarsePermissionGranted", coarse);
-        ret.put("permissionGranted", fine || coarse);
-        ret.put("permissionState", capPerm != null ? capPerm.toString() : (fine || coarse ? "granted" : "prompt"));
+        ret.put("permissionGranted", granted);
+        ret.put("permissionState", permStateStr);
+        ret.put("permanentlyDenied", permanentlyDenied);
         return ret;
     }
 
@@ -118,6 +143,8 @@ public class NativeGpsPlugin extends Plugin {
         String manufacturer = Build.MANUFACTURER != null ? Build.MANUFACTURER.trim() : "";
         String model = Build.MODEL != null ? Build.MODEL.trim() : "";
         String brand = Build.BRAND != null ? Build.BRAND.trim() : "";
+        String deviceCode = Build.DEVICE != null ? Build.DEVICE.trim() : "";
+        String product = Build.PRODUCT != null ? Build.PRODUCT.trim() : "";
         String release = Build.VERSION.RELEASE != null ? Build.VERSION.RELEASE.trim() : "";
 
         String customName = "";
@@ -130,31 +157,53 @@ public class NativeGpsPlugin extends Plugin {
                     }
                 }
             } catch (Exception ignored) {}
+            if (customName.isEmpty()) {
+                try {
+                    String btName = Settings.Secure.getString(ctx.getContentResolver(), "bluetooth_name");
+                    if (btName != null && !btName.trim().isEmpty()) {
+                        customName = btName.trim();
+                    }
+                } catch (Exception ignored) {}
+            }
         }
+
+        // Ignore customName when OEM merely echoed the raw hardware model code (e.g., "V2239")
+        String meaningfulCustomName = (!customName.isEmpty()
+            && !customName.equalsIgnoreCase(model)
+            && !customName.equalsIgnoreCase(deviceCode))
+            ? customName
+            : "";
 
         String capManufacturer = manufacturer.isEmpty()
             ? ""
             : manufacturer.substring(0, 1).toUpperCase() + manufacturer.substring(1);
+        String capBrand = brand.isEmpty()
+            ? capManufacturer
+            : brand.substring(0, 1).toUpperCase() + brand.substring(1);
 
         String displayName;
-        if (!customName.isEmpty()) {
-            displayName = customName;
+        if (!meaningfulCustomName.isEmpty()) {
+            displayName = meaningfulCustomName;
         } else if (!capManufacturer.isEmpty() && !model.isEmpty()) {
             displayName = model.toLowerCase().startsWith(capManufacturer.toLowerCase())
                 ? model
                 : (capManufacturer + " " + model);
         } else if (!model.isEmpty()) {
             displayName = model;
-        } else if (!brand.isEmpty()) {
-            displayName = brand;
+        } else if (!capBrand.isEmpty()) {
+            displayName = capBrand;
         } else {
             displayName = "Android Smartphone";
         }
 
         JSObject ret = new JSObject();
         ret.put("manufacturer", capManufacturer);
-        ret.put("brand", brand);
+        ret.put("brand", capBrand);
         ret.put("model", model.isEmpty() ? displayName : model);
+        ret.put("rawModel", model);
+        ret.put("device", deviceCode);
+        ret.put("product", product);
+        ret.put("customDeviceName", meaningfulCustomName);
         ret.put("deviceName", displayName);
         ret.put("androidVersion", release.isEmpty() ? "Android" : ("Android " + release));
         call.resolve(ret);
@@ -193,7 +242,16 @@ public class NativeGpsPlugin extends Plugin {
             res.put("opened", true);
             call.resolve(res);
         } catch (Exception e) {
-            call.reject("LOCATION_SETTINGS_OPEN_FAILED", e);
+            try {
+                Intent fallback = new Intent(Settings.ACTION_SETTINGS);
+                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                getContext().startActivity(fallback);
+                JSObject res = new JSObject();
+                res.put("opened", true);
+                call.resolve(res);
+            } catch (Exception e2) {
+                call.reject("LOCATION_SETTINGS_OPEN_FAILED", e2);
+            }
         }
     }
 
@@ -309,7 +367,11 @@ public class NativeGpsPlugin extends Plugin {
                 }
             }, 9000L);
         } catch (SecurityException se) {
-            call.reject("PERMISSION_DENIED", "PERMISSION_DENIED");
+            if (!hasLocationPermissionGranted()) {
+                call.reject("PERMISSION_DENIED", "PERMISSION_DENIED");
+            } else {
+                fetchViaAndroidLocationManager(call);
+            }
         } catch (Exception e) {
             fetchViaAndroidLocationManager(call);
         }

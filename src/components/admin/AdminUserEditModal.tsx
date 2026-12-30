@@ -9,6 +9,7 @@ import { db } from '../../lib/firebase';
 import { getEffectiveBalance } from '../../lib/walletLedger';
 import { apiUrl } from '../../config/api';
 import { getAdminAuthHeaders } from '../../lib/adminAccessControl';
+import { sanitizeLocationText } from '../../lib/deviceSecurity';
 import {
   SAMITY_MONTHS,
   SAMITY_YEARS,
@@ -57,7 +58,9 @@ import {
   TrendingDown,
   Lock,
   LineChart,
-  Plus
+  Plus,
+  Eye,
+  EyeOff
 } from 'lucide-react';
 
 export const copyTextToClipboard = (text: string, label: string = 'নম্বর') => {
@@ -388,6 +391,13 @@ function AdminUserEditModalContent(props: any) {
   const [trackerToast, setTrackerToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [copiedBadge, setCopiedBadge] = useState<string>('');
   const [serverSecurityInfo, setServerSecurityInfo] = useState<any>(null);
+  const [revokingDeviceKey, setRevokingDeviceKey] = useState<string>('');
+  const [deviceActionFeedback, setDeviceActionFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [memberLoginOverride, setMemberLoginOverride] = useState<'default' | 'otp' | 'password' | 'both'>('default');
+  const [memberNewPassword, setMemberNewPassword] = useState('');
+  const [showMemberNewPassword, setShowMemberNewPassword] = useState(false);
+  const [memberLoginPolicySaving, setMemberLoginPolicySaving] = useState(false);
+  const [memberLoginPolicyFeedback, setMemberLoginPolicyFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   // Admin 4-Slot Extra Invest Control Panel State (Directly below Kisti in Member Profile)
   const [activeExtraSlotId, setActiveExtraSlotId] = useState<string | null>(null);
@@ -464,6 +474,12 @@ function AdminUserEditModalContent(props: any) {
       .then((data) => {
         if (!cancelled && data?.success && data?.security) {
           setServerSecurityInfo(data.security);
+          const ov = String(data.security.loginMethodOverride || 'default').toLowerCase();
+          setMemberLoginOverride(
+            ov === 'otp' || ov === 'password' || ov === 'both' ? ov : 'default'
+          );
+          setMemberNewPassword('');
+          setMemberLoginPolicyFeedback(null);
         }
       })
       .catch(() => {});
@@ -483,6 +499,58 @@ function AdminUserEditModalContent(props: any) {
     copyTextToClipboard(text, label);
     setCopiedBadge(`${label} কপি হয়েছে`);
     setTimeout(() => setCopiedBadge(''), 2000);
+  };
+
+  const handleAdminRevokeSingleDevice = async (device: any) => {
+    if (!targetUserId || !device) return;
+    const key = String(device.sessionId || device.deviceId || '');
+    if (!key) return;
+    setRevokingDeviceKey(key);
+    setDeviceActionFeedback(null);
+    try {
+      const resp = await fetch(apiUrl('/api/admin/revoke-user-device'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...getAdminAuthHeaders()
+        },
+        body: JSON.stringify({
+          userId: targetUserId,
+          sessionId: device.sessionId || '',
+          deviceId: device.deviceId || ''
+        })
+      });
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok || !data?.success) {
+        setDeviceActionFeedback({
+          type: 'err',
+          text: data?.error || 'ডিভাইস লগআউট করতে সমস্যা হয়েছে।'
+        });
+        return;
+      }
+      const remaining = Array.isArray(data.activeSessions) ? data.activeSessions : [];
+      const nextCount = typeof data.activeDeviceCount === 'number' ? data.activeDeviceCount : remaining.length;
+      setServerSecurityInfo((prev: any) =>
+        prev
+          ? {
+              ...prev,
+              activeSessions: remaining,
+              activeDeviceCount: nextCount
+            }
+          : prev
+      );
+      setDeviceActionFeedback({
+        type: 'ok',
+        text: `✅ "${safePrimitiveString(device.phoneModel || device.deviceName, 'ডিভাইস')}" থেকে লগআউট সম্পন্ন হয়েছে। (বাকি সক্রিয়: ${nextCount}/5)`
+      });
+    } catch {
+      setDeviceActionFeedback({
+        type: 'err',
+        text: 'সার্ভারের সাথে সংযোগ ব্যর্থ হয়েছে।'
+      });
+    } finally {
+      setRevokingDeviceKey('');
+    }
   };
 
   const scrollToSection = (id: string) => {
@@ -550,8 +618,14 @@ function AdminUserEditModalContent(props: any) {
     : [];
 
   const getAdminExtraSlotState = (yr: number, qId: string) => {
-    const qKey = `${yr}-${qId}`;
-    const entry = safeExtraList.find((item) => item && item.quarterKey === qKey);
+    const cleanQId = qId.toLowerCase().trim();
+    const qKey = `${yr}-${cleanQId}`;
+    const entry = safeExtraList.find((item) => {
+      if (!item) return false;
+      if (item.quarterKey === qKey) return true;
+      const itemYr = Number(item.year) || Number(String(item.quarterKey || '').split('-')[0]) || 0;
+      return itemYr === yr && String(item.quarterId || '').toLowerCase().trim() === cleanQId;
+    });
     const qMonths = Array.isArray(editingUser?.samityQuarterlyPaidMonths) ? editingUser.samityQuarterlyPaidMonths : [];
     const qAmounts = (editingUser?.samityQuarterlyPaidAmounts || {}) as Record<string, number>;
     const qSectors = (editingUser?.samityQuarterlyPaidSectors || {}) as Record<string, string>;
@@ -559,8 +633,9 @@ function AdminUserEditModalContent(props: any) {
     const isPaid = entry
       ? entry.status !== 'unpaid' && (Number(entry.amount) || 0) > 0
       : qMonths.includes(qKey);
+    const legacyQAmount = Number(qAmounts[qKey]) || 0;
     const paidAmt = isPaid
-      ? (Number(entry?.amount) || (typeof qAmounts[qKey] === 'number' ? qAmounts[qKey] : 10000))
+      ? (Number(entry?.amount) || (legacyQAmount > 0 ? legacyQAmount : 10000))
       : 0;
     const assignedAmt = Number(entry?.assignedAmount) || 0;
     const customMonth = (entry?.customMonth || '').trim();
@@ -595,8 +670,8 @@ function AdminUserEditModalContent(props: any) {
     setExtraSlotSector(st.sector);
     setExtraSlotDetails(st.details);
     setExtraSlotAmount(st.displayAmt > 0 ? String(st.displayAmt) : '');
-    setExtraSlotDate(st.date || new Date().toISOString().split('T')[0]);
-    setExtraSlotStatus(st.isPaid ? 'paid' : 'unpaid');
+    setExtraSlotDate(st.date || '');
+    setExtraSlotStatus(st.isPaid || !st.entry ? 'paid' : 'unpaid');
     setExtraSlotToast(null);
   };
 
@@ -2712,8 +2787,8 @@ function AdminUserEditModalContent(props: any) {
 
                       <div className="my-1 w-full px-0.5 space-y-0.5">
                         {st.displayAmt > 0 && (
-                          <div className="text-[10px] font-mono font-black text-rose-700 leading-none">
-                            ৳{st.displayAmt.toLocaleString('en-US')}
+                          <div className={`text-[10px] font-mono font-black leading-none ${st.isPaid ? 'text-emerald-700' : 'text-rose-700'}`}>
+                            {st.isPaid ? `✓ ৳${st.displayAmt.toLocaleString('en-US')}` : `বাকি: ৳${st.displayAmt.toLocaleString('en-US')}`}
                           </div>
                         )}
                         {st.sector ? (
@@ -2739,7 +2814,7 @@ function AdminUserEditModalContent(props: any) {
                               : 'bg-slate-200 text-slate-700'
                         }`}
                       >
-                        {st.isPaid ? '✓ পরিশোধিত' : (st.sector || st.details || st.assignedAmt > 0) ? '⏳ নির্ধারিত (এডিট)' : '✏️ লিখুন ও সেট করুন'}
+                        {st.isPaid ? '✓ পরিশোধিত' : (st.sector || st.details || st.assignedAmt > 0) ? '⏳ বাকি (জমা দিতে হবে)' : '✏️ লিখুন ও সেট করুন'}
                       </span>
                     </button>
                   );
@@ -2747,12 +2822,21 @@ function AdminUserEditModalContent(props: any) {
               </div>
 
               {/* Inline Admin Editor for Selected Extra Invest Slot */}
-              {activeExtraSlotId && (
+              {activeExtraSlotId && (() => {
+                const activeSt = getAdminExtraSlotState(editTrackerSelectedYear || 2026, activeExtraSlotId);
+                return (
                 <div className="bg-white border-2 border-amber-400 rounded-xl p-2.5 space-y-2 shadow-sm">
-                  <div className="flex items-center justify-between border-b border-amber-100 pb-1.5">
-                    <span className="text-[11px] font-black text-amber-950">
-                      ✏️ {editTrackerSelectedYear || 2026} — {SAMITY_QUARTERLY_MONTHS.find((q) => q.id === activeExtraSlotId)?.name || activeExtraSlotId} সম্পাদনা
-                    </span>
+                  <div className="flex items-center justify-between border-b border-amber-100 pb-1.5 gap-2 flex-wrap">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="text-[11px] font-black text-amber-950">
+                        ✏️ {editTrackerSelectedYear || 2026} — {SAMITY_QUARTERLY_MONTHS.find((q) => q.id === activeExtraSlotId)?.name || activeExtraSlotId} সম্পাদনা
+                      </span>
+                      {activeSt.isPaid && activeSt.entry?.addedBy === 'member' && (
+                        <span className="text-[9px] font-black bg-indigo-50 text-indigo-800 border border-indigo-200 px-1.5 py-0.5 rounded-full">
+                          👤 সদস্য ১ বার সাবমিট (এডমিন এডিট/নিয়ন্ত্রণ সচল)
+                        </span>
+                      )}
+                    </div>
                     <button
                       type="button"
                       onClick={() => setActiveExtraSlotId(null)}
@@ -2760,6 +2844,42 @@ function AdminUserEditModalContent(props: any) {
                     >
                       ✕ বন্ধ করুন
                     </button>
+                  </div>
+
+                  {/* Prominent 2-Button Status Toggle */}
+                  <div className="space-y-1.5">
+                    <label className="block text-[9.5px] font-black text-slate-700">
+                      ✅ জমার অবস্থা নির্বাচন করুন:
+                    </label>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setExtraSlotStatus('paid')}
+                        className={`px-2 py-1.5 rounded-lg border text-[10px] font-black transition cursor-pointer ${
+                          extraSlotStatus === 'paid'
+                            ? 'bg-emerald-600 text-white border-emerald-700 shadow-xs'
+                            : 'bg-emerald-50/70 text-emerald-900 border-emerald-200 hover:bg-emerald-100'
+                        }`}
+                      >
+                        ✅ পরিশোধিত (মোট এক্সট্রা ও সঞ্চয়ে যোগ)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setExtraSlotStatus('unpaid')}
+                        className={`px-2 py-1.5 rounded-lg border text-[10px] font-black transition cursor-pointer ${
+                          extraSlotStatus === 'unpaid'
+                            ? 'bg-amber-600 text-white border-amber-700 shadow-xs'
+                            : 'bg-amber-50/70 text-amber-950 border-amber-200 hover:bg-amber-100'
+                        }`}
+                      >
+                        ⏳ সদস্য জমা দিবে (বকেয়া)
+                      </button>
+                    </div>
+                    {extraSlotStatus === 'unpaid' && (
+                      <div className="bg-amber-50 border border-amber-300 rounded-lg px-2 py-1.5 text-[9.5px] font-bold text-amber-950">
+                        ⚠️ &quot;সদস্য জমা দিবে (বকেয়া)&quot; সিলেক্ট করা আছে — সদস্য নিজে জমা না দেওয়া পর্যন্ত এই টাকা মোট এক্সট্রা জমায় (৳০.০০ থাকবে) যোগ হবে না। সরাসরি জমা হিসেবে দেখাতে &quot;✅ পরিশোধিত&quot; চাপুন।
+                      </div>
+                    )}
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-2">
@@ -2771,7 +2891,7 @@ function AdminUserEditModalContent(props: any) {
                         type="text"
                         value={extraSlotCustomMonth}
                         onChange={(e) => setExtraSlotCustomMonth(e.target.value)}
-                        placeholder="যেমন: মে / ডিসেম্বর (খালি রাখতে পারেন)"
+                        placeholder="মাসের নাম লিখুন (ঐচ্ছিক)"
                         className="w-full px-2 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-[11px] font-bold text-slate-900 focus:outline-none focus:ring-1 focus:ring-amber-500"
                       />
                     </div>
@@ -2784,7 +2904,7 @@ function AdminUserEditModalContent(props: any) {
                         type="text"
                         value={extraSlotSector}
                         onChange={(e) => setExtraSlotSector(e.target.value)}
-                        placeholder="যেমন: জমি ক্রয় / স্বর্ণ ক্রয় / ব্যবসা"
+                        placeholder="ইনভেস্টের খাত বা কারণ লিখুন"
                         className="w-full px-2 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-[11px] font-bold text-slate-900 focus:outline-none focus:ring-1 focus:ring-amber-500"
                       />
                     </div>
@@ -2796,37 +2916,24 @@ function AdminUserEditModalContent(props: any) {
                       <input
                         type="number"
                         min={0}
+                        step="any"
                         value={extraSlotAmount}
                         onChange={(e) => setExtraSlotAmount(e.target.value)}
-                        placeholder="যেমন: 50000 (বাকি রাখলে ঐচ্ছিক)"
+                        placeholder="টাকার পরিমাণ লিখুন"
                         className="w-full px-2 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-[11px] font-mono font-black text-slate-900 focus:outline-none focus:ring-1 focus:ring-amber-500"
                       />
                     </div>
 
                     <div>
                       <label className="block text-[9.5px] font-black text-slate-700 mb-0.5">
-                        📆 তারিখ ও অবস্থা
+                        📆 তারিখ
                       </label>
-                      <div className="flex gap-1">
-                        <input
-                          type="date"
-                          value={extraSlotDate}
-                          onChange={(e) => setExtraSlotDate(e.target.value)}
-                          className="w-1/2 px-1.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-[10px] font-mono font-bold text-slate-900"
-                        />
-                        <select
-                          value={extraSlotStatus}
-                          onChange={(e) => setExtraSlotStatus(e.target.value as 'unpaid' | 'paid')}
-                          className={`w-1/2 px-1.5 py-1.5 border rounded-lg text-[10px] font-black cursor-pointer ${
-                            extraSlotStatus === 'paid'
-                              ? 'bg-emerald-50 border-emerald-400 text-emerald-900'
-                              : 'bg-amber-50 border-amber-400 text-amber-900'
-                          }`}
-                        >
-                          <option value="unpaid">⏳ সদস্য জমা দিবে</option>
-                          <option value="paid">✅ পরিশোধিত (সঞ্চয়ে যোগ)</option>
-                        </select>
-                      </div>
+                      <input
+                        type="date"
+                        value={extraSlotDate}
+                        onChange={(e) => setExtraSlotDate(e.target.value)}
+                        className="w-full px-2 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-[10.5px] font-mono font-bold text-slate-900"
+                      />
                     </div>
                   </div>
 
@@ -2851,13 +2958,13 @@ function AdminUserEditModalContent(props: any) {
                   {/* Admin detailed write-up */}
                   <div>
                     <label className="block text-[9.5px] font-black text-slate-700 mb-0.5">
-                      📝 বিস্তারিত বিবরণ (জমি / স্বর্ণ / ব্যবসা কোথায় কীভাবে ইনভেস্ট হলো — সদস্য নিজের স্ক্রিনে দেখতে পারবে)
+                      📝 বিস্তারিত বিবরণ (কী কারণে ও কোথায় ইনভেস্ট হলো — সদস্য নিজের স্ক্রিনে দেখতে পারবে)
                     </label>
                     <textarea
                       rows={2}
                       value={extraSlotDetails}
                       onChange={(e) => setExtraSlotDetails(e.target.value)}
-                      placeholder="বিস্তারিত লিখুন... যেমন: গাজীপুরে যৌথ জমি ক্রয় প্রজেক্টে ইনভেস্ট / ২২ ক্যারেট স্বর্ণ ক্রয় ব্যবসা / মুদি সুপার শপ স্টক ইনভেস্টমেন্ট..."
+                      placeholder="বিস্তারিত বিবরণ লিখুন..."
                       className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-[11px] font-medium text-slate-900 focus:outline-none focus:ring-1 focus:ring-amber-500"
                     />
                   </div>
@@ -2894,7 +3001,8 @@ function AdminUserEditModalContent(props: any) {
                     </button>
                   </div>
                 </div>
-              )}
+                );
+              })()}
             </div>
 
             {/* 📊 প্রজেক্টভিত্তিক লাভ ও লস (Profit / Loss CRUD) নিয়ন্ত্রণ প্যানেল */}
@@ -3552,6 +3660,155 @@ function AdminUserEditModalContent(props: any) {
             </label>
           </div>
 
+          {/* Per-Member Login Method Control (OTP / Password / Both / Default) */}
+          {(() => {
+            const hasPw = Boolean(serverSecurityInfo?.twoStepEnabled);
+            const globalPolicyVal = String(serverSecurityInfo?.globalMemberLoginPolicy || 'both');
+            const globalLabel =
+              globalPolicyVal === 'otp' ? 'শুধু OTP' : globalPolicyVal === 'password' ? 'শুধু পাসওয়ার্ড' : 'দুইটাই';
+
+            const handleSaveMemberLoginPolicy = async () => {
+              if (!targetUserId || memberLoginPolicySaving) return;
+              const cleanNewPw = memberNewPassword.trim();
+              if (cleanNewPw && (cleanNewPw.length < 6 || cleanNewPw.length > 64)) {
+                setMemberLoginPolicyFeedback({ type: 'err', text: 'পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।' });
+                return;
+              }
+              setMemberLoginPolicySaving(true);
+              setMemberLoginPolicyFeedback(null);
+              try {
+                const resp = await fetch(apiUrl('/api/admin/member-login-policy'), {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    ...getAdminAuthHeaders()
+                  },
+                  body: JSON.stringify({
+                    uid: targetUserId,
+                    loginMethodOverride: memberLoginOverride,
+                    newPassword: cleanNewPw || undefined
+                  })
+                });
+                const data = await resp.json().catch(() => null);
+                if (!resp.ok || !data?.success) {
+                  setMemberLoginPolicyFeedback({
+                    type: 'err',
+                    text: data?.error || data?.message || 'সেভ করতে সমস্যা হয়েছে।'
+                  });
+                  return;
+                }
+                setServerSecurityInfo((prev: any) => ({
+                  ...(prev || {}),
+                  loginMethodOverride: data.loginMethodOverride,
+                  effectiveLoginPolicy: data.effectiveLoginPolicy,
+                  twoStepEnabled: data.twoStepEnabled
+                }));
+                setMemberNewPassword('');
+                setMemberLoginPolicyFeedback({
+                  type: 'ok',
+                  text: cleanNewPw
+                    ? 'লগইন পদ্ধতি ও নতুন পাসওয়ার্ড সফলভাবে সেভ হয়েছে!'
+                    : 'এই সদস্যের লগইন পদ্ধতি সফলভাবে আপডেট হয়েছে!'
+                });
+                setTimeout(() => setMemberLoginPolicyFeedback(null), 4000);
+              } catch {
+                setMemberLoginPolicyFeedback({ type: 'err', text: 'সার্ভারে সংযোগ করা যায়নি।' });
+              } finally {
+                setMemberLoginPolicySaving(false);
+              }
+            };
+
+            return (
+              <div className="bg-emerald-50/70 border border-emerald-300 rounded-xl p-3 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-[11px] font-black text-emerald-950 flex items-center gap-1.5">
+                    <KeyRound className="w-3.5 h-3.5 text-emerald-700" />
+                    <span>এই সদস্যের লগইন পদ্ধতি কন্ট্রোল</span>
+                  </div>
+                  <span
+                    className={`text-[10px] font-black px-2 py-0.5 rounded-full border ${
+                      hasPw
+                        ? 'bg-emerald-100 border-emerald-300 text-emerald-900'
+                        : 'bg-amber-100 border-amber-300 text-amber-900'
+                    }`}
+                  >
+                    {hasPw ? 'পাসওয়ার্ড সেট আছে' : 'পাসওয়ার্ড সেট নেই'}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                  {([
+                    { id: 'default', label: `ডিফল্ট (${globalLabel})` },
+                    { id: 'otp', label: 'শুধু OTP' },
+                    { id: 'password', label: 'শুধু পাসওয়ার্ড' },
+                    { id: 'both', label: 'দুইটাই' }
+                  ] as const).map((opt) => {
+                    const active = memberLoginOverride === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setMemberLoginOverride(opt.id)}
+                        className={`py-1.5 px-2 rounded-lg text-[10.5px] font-black border transition cursor-pointer ${
+                          active
+                            ? 'bg-[#0B532C] border-[#0B532C] text-white shadow-2xs'
+                            : 'bg-white border-emerald-200 text-slate-800 hover:border-emerald-500'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <div className="relative flex-1">
+                    <input
+                      type={showMemberNewPassword ? 'text' : 'password'}
+                      value={memberNewPassword}
+                      onChange={(e) => setMemberNewPassword(e.target.value)}
+                      maxLength={64}
+                      placeholder={
+                        hasPw
+                          ? 'নতুন পাসওয়ার্ড সেট করতে লিখুন (ঐচ্ছিক, ৬+ অক্ষর)'
+                          : 'OTP না গেলে পাসওয়ার্ড সেট করে দিন (৬+ অক্ষর)'
+                      }
+                      className="w-full px-3 pr-9 py-1.5 bg-white border border-emerald-300 rounded-lg text-[11px] font-bold text-slate-900 focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowMemberNewPassword((v) => !v)}
+                      className="absolute inset-y-0 right-0 pr-2.5 flex items-center text-slate-500 hover:text-emerald-700 cursor-pointer"
+                      aria-label={showMemberNewPassword ? 'Hide password' : 'Show password'}
+                    >
+                      {showMemberNewPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={memberLoginPolicySaving}
+                    onClick={handleSaveMemberLoginPolicy}
+                    className="px-4 py-1.5 bg-[#0B532C] hover:bg-[#084223] disabled:opacity-60 text-white rounded-lg text-[11px] font-black cursor-pointer shrink-0 transition"
+                  >
+                    {memberLoginPolicySaving ? 'সেভ হচ্ছে...' : 'লগইন সেটিংস সেভ'}
+                  </button>
+                </div>
+
+                {memberLoginPolicyFeedback && (
+                  <div
+                    className={`text-[10.5px] font-bold px-2.5 py-1.5 rounded-lg border ${
+                      memberLoginPolicyFeedback.type === 'ok'
+                        ? 'bg-emerald-100 border-emerald-400 text-emerald-950'
+                        : 'bg-rose-50 border-rose-300 text-rose-800'
+                    }`}
+                  >
+                    {memberLoginPolicyFeedback.text}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
           {/* 3-Column Unified Security Controls (SINGLE PIN BOX — No Duplicates!) */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
             {/* 1. Single Unified 4-Digit Security PIN / App Lock Code */}
@@ -3696,40 +3953,40 @@ function AdminUserEditModalContent(props: any) {
             const latNum = hasCoords ? Number(userLat) : null;
             const lngNum = hasCoords ? Number(userLng) : null;
 
-            const gpsCountryVal = safePrimitiveString(
+            const gpsCountryVal = sanitizeLocationText(safePrimitiveString(
               sec.country || (editingUser as any).gpsCountry || editingUser.country,
-              'N/A'
-            );
-            const gpsDivisionVal = safePrimitiveString(
+              ''
+            )) || '—';
+            const gpsDivisionVal = sanitizeLocationText(safePrimitiveString(
               sec.division || (editingUser as any).gpsDivision || editingUser.division,
-              'N/A'
-            );
-            const gpsDistrictVal = safePrimitiveString(
+              ''
+            )) || '—';
+            const gpsDistrictVal = sanitizeLocationText(safePrimitiveString(
               sec.district || (editingUser as any).gpsDistrict || editingUser.district,
-              'N/A'
-            );
-            const gpsUpazilaVal = safePrimitiveString(
+              ''
+            )) || '—';
+            const gpsUpazilaVal = sanitizeLocationText(safePrimitiveString(
               sec.upazila || (editingUser as any).gpsUpazila || editingUser.thana,
-              'N/A'
-            );
-            const gpsVillageVal = safePrimitiveString(
+              ''
+            )) || '—';
+            const gpsVillageVal = sanitizeLocationText(safePrimitiveString(
               sec.village || (editingUser as any).gpsVillage || sec.nearestArea || editingUser.village,
-              'N/A'
-            );
+              ''
+            )) || '—';
 
             const rawAddress =
-              sec.fullAddress ||
-              editingUser.fullAddress ||
-              (typeof (editingUser as any).lastLocation === 'string'
+              sanitizeLocationText(sec.fullAddress) ||
+              sanitizeLocationText(editingUser.fullAddress) ||
+              sanitizeLocationText(typeof (editingUser as any).lastLocation === 'string'
                 ? (editingUser as any).lastLocation
                 : (editingUser as any).lastLocation?.address) ||
-              (editingUser as any).address ||
+              sanitizeLocationText((editingUser as any).address) ||
               [
-                gpsVillageVal !== 'N/A' ? gpsVillageVal : '',
-                gpsUpazilaVal !== 'N/A' ? gpsUpazilaVal : '',
-                gpsDistrictVal !== 'N/A' ? gpsDistrictVal : '',
-                gpsDivisionVal !== 'N/A' ? gpsDivisionVal : '',
-                gpsCountryVal !== 'N/A' ? gpsCountryVal : ''
+                gpsVillageVal !== '—' ? gpsVillageVal : '',
+                gpsUpazilaVal !== '—' ? gpsUpazilaVal : '',
+                gpsDistrictVal !== '—' ? gpsDistrictVal : '',
+                gpsDivisionVal !== '—' ? gpsDivisionVal : '',
+                gpsCountryVal !== '—' ? gpsCountryVal : ''
               ]
                 .filter(Boolean)
                 .join(', ') ||
@@ -3925,6 +4182,105 @@ function AdminUserEditModalContent(props: any) {
                     </div>
                   </div>
                 </div>
+
+                {/* All Active Connected Devices List (Admin Only — Max 5, Individual Remote Logout) */}
+                {deviceActionFeedback && (
+                  <div
+                    className={`rounded-lg px-2.5 py-1.5 text-[10.5px] font-bold border ${
+                      deviceActionFeedback.type === 'ok'
+                        ? 'bg-emerald-100/90 text-emerald-900 border-emerald-300'
+                        : 'bg-rose-50 text-rose-800 border-rose-300'
+                    }`}
+                  >
+                    {deviceActionFeedback.text}
+                  </div>
+                )}
+                {Array.isArray(sec.activeSessions) && sec.activeSessions.length > 0 && (
+                  <div className="pt-2 border-t border-emerald-200/80 space-y-1.5">
+                    <div className="text-[10.5px] font-black text-emerald-950 flex items-center justify-between gap-2 flex-wrap">
+                      <span>সংযুক্ত সকল সক্রিয় ডিভাইস ({sec.activeSessions.length}/5)</span>
+                      <span className="text-[9.5px] font-bold text-emerald-700">প্রতিটি ডিভাইস আলাদাভাবে লগআউট করা যাবে</span>
+                    </div>
+                    <div className="space-y-1.5">
+                      {sec.activeSessions.map((d: any, idx: number) => {
+                        const devKey = String(d.sessionId || d.deviceId || idx);
+                        const isRevoking = revokingDeviceKey === devKey;
+                        const dLat = Number(d.latitude ?? d.lat);
+                        const dLng = Number(d.longitude ?? d.lng);
+                        const dHasCoords =
+                          Number.isFinite(dLat) &&
+                          Number.isFinite(dLng) &&
+                          (Math.abs(dLat) > 0.01 || Math.abs(dLng) > 0.01) &&
+                          !(Math.abs(dLat - 23.8103) < 0.0001 && Math.abs(dLng - 90.4125) < 0.0001);
+                        const cleanDevLoc = sanitizeLocationText(d.location || d.fullAddress || '');
+                        const dAcc = Number(d.accuracy || 0);
+                        const dIsRealGps = Boolean(d.isRealGPS === true || (dAcc > 0 && dAcc <= 150));
+                        const devMapUrl = dHasCoords
+                          ? `https://www.google.com/maps?q=${dLat},${dLng}`
+                          : cleanDevLoc
+                          ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(cleanDevLoc)}`
+                          : '';
+                        return (
+                          <div
+                            key={devKey}
+                            className="bg-white border border-emerald-200 rounded-xl px-2.5 py-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-[10.5px]"
+                          >
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="font-black text-slate-900">
+                                  📱 {safePrimitiveString(d.deviceName || d.phoneModel, 'Unknown Device')}
+                                </span>
+                                {d.isPrimary && (
+                                  <span className="text-[9px] font-black px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-300">
+                                    মেইন ডিভাইস
+                                  </span>
+                                )}
+                                {d.phoneModel && d.phoneModel !== d.deviceName && (
+                                  <span className="text-slate-600 font-bold text-[10px]">
+                                    মডেল: {safePrimitiveString(d.phoneModel, '—')}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[10px] text-slate-600 font-medium break-words flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                                {cleanDevLoc && <span>📍 {cleanDevLoc}</span>}
+                                {dHasCoords && (
+                                  <span className={`font-mono text-[9.5px] font-bold ${dIsRealGps ? 'text-emerald-700' : 'text-amber-700'}`}>
+                                    ({dLat.toFixed(5)}, {dLng.toFixed(5)}{dIsRealGps && dAcc > 0 ? ` ±${Math.round(dAcc)}m` : ''})
+                                  </span>
+                                )}
+                                {devMapUrl && (
+                                  <a
+                                    href={devMapUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="text-teal-700 hover:text-teal-900 underline font-black text-[9.5px] inline-flex items-center gap-0.5"
+                                  >
+                                    <span>ম্যাপে দেখুন</span>
+                                    <ExternalLink className="w-2.5 h-2.5" />
+                                  </a>
+                                )}
+                                {!cleanDevLoc && !dHasCoords && <span className="text-slate-400">লোকেশন পরবর্তী সিঙ্কে আসবে</span>}
+                              </div>
+                              <div className="text-[9.5px] text-slate-500 font-mono flex flex-wrap items-center gap-x-2">
+                                {d.ipAddress && <span>IP: {d.ipAddress}</span>}
+                                <span>🕒 {safePrimitiveString(d.loginTimeFormatted || formatSafeDateTime(d.loginAt), '—')}</span>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={isRevoking}
+                              onClick={() => handleAdminRevokeSingleDevice(d)}
+                              className="shrink-0 self-start sm:self-center px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-600 text-rose-700 hover:text-white border border-rose-300 font-black text-[10px] transition cursor-pointer disabled:opacity-60 inline-flex items-center gap-1"
+                            >
+                              {isRevoking ? <RefreshCw className="w-3 h-3 animate-spin" /> : null}
+                              <span>{isRevoking ? 'হচ্ছে...' : 'লগআউট'}</span>
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
             );
           })()}

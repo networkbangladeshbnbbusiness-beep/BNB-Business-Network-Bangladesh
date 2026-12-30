@@ -58,7 +58,12 @@ import {
   FileText,
   ShieldAlert,
   RefreshCw,
-  Check
+  Check,
+  PhoneCall,
+  MessageSquare,
+  Copy,
+  ExternalLink,
+  Sparkles
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { doc, updateDoc } from 'firebase/firestore';
@@ -82,7 +87,7 @@ export interface DrawerMenuProps {
   appConfig?: AppConfig;
 }
 
-type MainSectionPage = null | 'security' | 'settings' | 'information' | 'about';
+type MainSectionPage = null | 'security' | 'settings' | 'information' | 'about' | 'helpline';
 type SecuritySubView = null | 'change_pin' | 'biometric' | 'two_step' | 'logout_all' | 'delete_account';
 
 interface ActiveDeviceSession {
@@ -97,6 +102,7 @@ interface ActiveDeviceSession {
   loginAt: string;
   loginTimeFormatted: string;
   isCurrentDevice: boolean;
+  isPrimary?: boolean;
 }
 
 export const DrawerMenu = React.memo(function DrawerMenu({
@@ -115,6 +121,7 @@ export const DrawerMenu = React.memo(function DrawerMenu({
   const [activePage, setActivePage] = useState<MainSectionPage>(null);
   const [securityView, setSecurityView] = useState<SecuritySubView>(null);
   const [expandedInfoIdx, setExpandedInfoIdx] = useState<number | null>(0);
+  const [copiedHelpline, setCopiedHelpline] = useState(false);
 
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -172,8 +179,10 @@ export const DrawerMenu = React.memo(function DrawerMenu({
   const [deletePinInput, setDeletePinInput] = useState('');
   const [deleteConfirmedCheck, setDeleteConfirmedCheck] = useState(false);
 
-  // Active Logged-in Devices states
+  // Active Logged-in Devices states (max 5; full list visible only on Primary device)
   const [activeDevices, setActiveDevices] = useState<ActiveDeviceSession[]>([]);
+  const [devicesPrimaryOnly, setDevicesPrimaryOnly] = useState(false);
+  const [totalConnectedCount, setTotalConnectedCount] = useState(0);
   const [devicesLoading, setDevicesLoading] = useState(false);
   const [devicesError, setDevicesError] = useState<string | null>(null);
   const [revokingSessionId, setRevokingSessionId] = useState<string | null>(null);
@@ -315,7 +324,11 @@ export const DrawerMenu = React.memo(function DrawerMenu({
             ? {
                 deviceId: localDeviceId,
                 deviceName: hwInfo.deviceName,
-                phoneModel: hwInfo.model,
+                phoneModel: hwInfo.phoneModel,
+                manufacturer: hwInfo.manufacturer || '',
+                brand: hwInfo.brand || '',
+                deviceCode: hwInfo.deviceCode || '',
+                browser: hwInfo.browser || '',
                 androidVersion: hwInfo.androidVersion,
                 platform: hwInfo.platform
               }
@@ -330,6 +343,8 @@ export const DrawerMenu = React.memo(function DrawerMenu({
         return;
       }
       setActiveDevices(Array.isArray(data.devices) ? data.devices : []);
+      setDevicesPrimaryOnly(Boolean(data.primaryOnly));
+      setTotalConnectedCount(Number(data.activeCount) || (Array.isArray(data.devices) ? data.devices.length : 0));
     } catch {
       setDevicesError(isBn ? 'ইন্টারনেট সংযোগ পরীক্ষা করুন।' : 'Network error. Please check your connection.');
     } finally {
@@ -500,22 +515,24 @@ export const DrawerMenu = React.memo(function DrawerMenu({
     setFeedback(null);
 
     const cPin = convertBengaliToEnglishDigits(twoStepPinVerify).replace(/\D/g, '').trim();
-    const cCurrent = convertBengaliToEnglishDigits(twoStepCurrentCode).replace(/\D/g, '').trim();
-    const cNew = convertBengaliToEnglishDigits(twoStepNewCode).replace(/\D/g, '').trim();
-    const cConfirm = convertBengaliToEnglishDigits(twoStepConfirmCode).replace(/\D/g, '').trim();
+    const cCurrent = String(twoStepCurrentCode || '').trim();
+    const cNew = String(twoStepNewCode || '').trim();
+    const cConfirm = String(twoStepConfirmCode || '').trim();
 
     if (twoStepActionMode === 'enable' || twoStepActionMode === 'change') {
-      if (!/^\d{6}$/.test(cNew)) {
+      if (cNew.length < 6 || cNew.length > 64) {
         setFeedback({
           type: 'error',
-          message: isBn ? 'অনুগ্রহ করে সঠিক 6 সংখ্যার পাসকোড লিখুন।' : 'Please enter a valid 6-digit passcode.'
+          message: isBn
+            ? 'পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে (নাম, সংখ্যা বা চিহ্ন দেওয়া যাবে)।'
+            : 'Password must be at least 6 characters (letters, numbers, or symbols).'
         });
         return;
       }
       if (cNew !== cConfirm) {
         setFeedback({
           type: 'error',
-          message: isBn ? 'দুইবার দেওয়া 6 সংখ্যার পাসকোড মেলেনি।' : 'The two 6-digit passcodes do not match.'
+          message: isBn ? 'দুইবার দেওয়া পাসওয়ার্ড মেলেনি।' : 'The two passwords do not match.'
         });
         return;
       }
@@ -880,6 +897,7 @@ export const DrawerMenu = React.memo(function DrawerMenu({
     if (activePage === 'settings') return i18nT('settingsTitle', lang);
     if (activePage === 'information') return i18nT('infoTitle', lang);
     if (activePage === 'about') return i18nT('aboutTitle', lang);
+    if (activePage === 'helpline') return isBn ? 'হেল্পলাইন' : 'Helpline';
     return i18nT('profileMenuTitle', lang);
   };
 
@@ -1084,7 +1102,27 @@ export const DrawerMenu = React.memo(function DrawerMenu({
                       <ChevronRight className="w-4.5 h-4.5 text-slate-400 shrink-0" />
                     </button>
 
-                    {/* 5. Logout */}
+                    {/* 5. Helpline (Moved from BNB Telecom Quick Actions) */}
+                    <button
+                      type="button"
+                      onClick={() => setActivePage('helpline')}
+                      className="w-full min-h-[60px] px-4 py-3.5 flex items-center gap-3.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800/60 transition cursor-pointer"
+                    >
+                      <div className="w-10 h-10 rounded-xl bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 flex items-center justify-center shrink-0">
+                        <Headphones className="w-5 h-5" />
+                      </div>
+                      <div className="flex-1 min-w-0">
+                        <span className="block text-sm font-extrabold text-slate-900 dark:text-white">
+                          {isBn ? 'হেল্পলাইন' : 'Helpline'}
+                        </span>
+                        <span className="block text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                          {isBn ? 'সরাসরি কল, WhatsApp ও ফেসবুক সাপোর্ট' : 'Direct call, WhatsApp & Facebook support'}
+                        </span>
+                      </div>
+                      <ChevronRight className="w-4.5 h-4.5 text-slate-400 shrink-0" />
+                    </button>
+
+                    {/* 6. Logout */}
                     <button
                       type="button"
                       onClick={() => {
@@ -1560,17 +1598,12 @@ export const DrawerMenu = React.memo(function DrawerMenu({
                         </label>
                         <input
                           type="password"
-                          inputMode="numeric"
-                          maxLength={6}
+                          maxLength={64}
                           required
                           value={twoStepCurrentCode}
-                          onChange={(e) =>
-                            setTwoStepCurrentCode(
-                              convertBengaliToEnglishDigits(e.target.value).replace(/\D/g, '').slice(0, 6)
-                            )
-                          }
-                          placeholder="• • • • • •"
-                          className="w-full px-4 py-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-center font-mono text-base font-bold tracking-[0.35em] text-slate-900 dark:text-white focus:outline-none focus:border-emerald-600"
+                          onChange={(e) => setTwoStepCurrentCode(e.target.value)}
+                          placeholder={isBn ? 'বর্তমান পাসওয়ার্ড লিখুন' : 'Current password'}
+                          className="w-full px-4 py-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-center text-sm font-bold text-slate-900 dark:text-white focus:outline-none focus:border-emerald-600"
                         />
                       </div>
                     )}
@@ -1583,17 +1616,13 @@ export const DrawerMenu = React.memo(function DrawerMenu({
                           </label>
                           <input
                             type="password"
-                            inputMode="numeric"
-                            maxLength={6}
+                            minLength={6}
+                            maxLength={64}
                             required
                             value={twoStepNewCode}
-                            onChange={(e) =>
-                              setTwoStepNewCode(
-                                convertBengaliToEnglishDigits(e.target.value).replace(/\D/g, '').slice(0, 6)
-                              )
-                            }
-                            placeholder="• • • • • •"
-                            className="w-full px-4 py-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-center font-mono text-base font-bold tracking-[0.35em] text-slate-900 dark:text-white focus:outline-none focus:border-emerald-600"
+                            onChange={(e) => setTwoStepNewCode(e.target.value)}
+                            placeholder={isBn ? 'নাম, সংখ্যা বা চিহ্নসহ ৬+ অক্ষর' : '6+ chars (letters/numbers/symbols)'}
+                            className="w-full px-4 py-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-center text-sm font-bold text-slate-900 dark:text-white focus:outline-none focus:border-emerald-600"
                           />
                         </div>
                         <div>
@@ -1602,17 +1631,13 @@ export const DrawerMenu = React.memo(function DrawerMenu({
                           </label>
                           <input
                             type="password"
-                            inputMode="numeric"
-                            maxLength={6}
+                            minLength={6}
+                            maxLength={64}
                             required
                             value={twoStepConfirmCode}
-                            onChange={(e) =>
-                              setTwoStepConfirmCode(
-                                convertBengaliToEnglishDigits(e.target.value).replace(/\D/g, '').slice(0, 6)
-                              )
-                            }
-                            placeholder="• • • • • •"
-                            className="w-full px-4 py-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-center font-mono text-base font-bold tracking-[0.35em] text-slate-900 dark:text-white focus:outline-none focus:border-emerald-600"
+                            onChange={(e) => setTwoStepConfirmCode(e.target.value)}
+                            placeholder={isBn ? 'পুনরায় পাসওয়ার্ড লিখুন' : 'Re-enter password'}
+                            className="w-full px-4 py-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-center text-sm font-bold text-slate-900 dark:text-white focus:outline-none focus:border-emerald-600"
                           />
                         </div>
                       </>
@@ -1655,7 +1680,7 @@ export const DrawerMenu = React.memo(function DrawerMenu({
                         </p>
                         <div className="flex items-baseline gap-1.5 mt-0.5">
                           <span className="text-xl font-black font-mono text-slate-900 dark:text-white">
-                            {devicesLoading ? '...' : toEnglishDigits(String(activeDevices.length))}
+                            {devicesLoading ? '...' : `${toEnglishDigits(String(totalConnectedCount || activeDevices.length))} / 5`}
                           </span>
                           <span className="text-xs font-bold text-slate-600 dark:text-slate-300">
                             {i18nT('devicesUnit', lang)}
@@ -1735,9 +1760,16 @@ export const DrawerMenu = React.memo(function DrawerMenu({
                                   <Smartphone className="w-4 h-4" />
                                 </div>
                                 <div className="min-w-0">
-                                  <p className="text-sm font-black text-slate-900 dark:text-white leading-snug break-words">
-                                    {toEnglishDigits(device.deviceName || (isBn ? 'অজানা ডিভাইস' : 'Unknown Device'))}
-                                  </p>
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <p className="text-sm font-black text-slate-900 dark:text-white leading-snug break-words">
+                                      {toEnglishDigits(device.deviceName || (isBn ? 'অজানা ডিভাইস' : 'Unknown Device'))}
+                                    </p>
+                                    {device.isPrimary && (
+                                      <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700">
+                                        {isBn ? 'মেইন ডিভাইস' : 'Primary'}
+                                      </span>
+                                    )}
+                                  </div>
                                   <p
                                     className={`text-[11px] font-bold mt-0.5 ${
                                       device.isCurrentDevice
@@ -1844,7 +1876,16 @@ export const DrawerMenu = React.memo(function DrawerMenu({
                     </div>
                   )}
 
-                  {/* Bulk Action Card: Logout From All Devices */}
+                  {/* Secondary Device Privacy Notice vs Primary Bulk Logout Card */}
+                  {devicesPrimaryOnly ? (
+                    <div className="bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 rounded-2xl p-4">
+                      <p className="text-xs font-bold text-amber-900 dark:text-amber-200 leading-relaxed">
+                        {isBn
+                          ? 'নিরাপত্তার জন্য শুধুমাত্র মেইন (প্রথম লগইনকৃত) ডিভাইস থেকে সংযুক্ত সব ডিভাইসের তালিকা দেখা ও নিয়ন্ত্রণ করা যাবে। এখান থেকে আপনি শুধু নিজের এই ডিভাইসটি লগআউট করতে পারবেন।'
+                          : 'For security, only the primary device can view and manage all connected devices. You can log out from this device above.'}
+                      </p>
+                    </div>
+                  ) : (
                   <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-4 space-y-3">
                     <p className="text-xs font-medium text-slate-600 dark:text-slate-300 leading-relaxed">
                       {i18nT('logoutAllWarning', lang)}
@@ -1889,6 +1930,7 @@ export const DrawerMenu = React.memo(function DrawerMenu({
                       </button>
                     )}
                   </div>
+                  )}
                 </div>
               )}
 
@@ -2272,6 +2314,125 @@ export const DrawerMenu = React.memo(function DrawerMenu({
                   </button>
                 </div>
               )}
+
+              {/* 5. HELPLINE SUB-PAGE (Moved from BNB Telecom Quick Actions) */}
+              {activePage === 'helpline' && (() => {
+                const rawPhone = appConfig?.telecomHelplinePhone || appConfig?.supportPhone || '01865911728';
+                const digitsOnly = rawPhone.replace(/\D/g, '');
+                const waNum = digitsOnly.startsWith('88') ? digitsOnly : `88${digitsOnly}`;
+                const fbRaw = appConfig?.telecomHelplineFacebook || 'https://facebook.com';
+                const fbUrl = fbRaw.startsWith('http') ? fbRaw : `https://${fbRaw}`;
+                const noticeText =
+                  appConfig?.telecomHelplineNotice ||
+                  (isBn
+                    ? 'যেকোনো বিষয় জানতে বা সমস্যার সমাধানের জন্য আমাদের হেল্পলাইন ওয়াটসঅ্যাপে মেসেজ অথবা সরাসরি কল করুন।'
+                    : 'Message our WhatsApp helpline or call directly for any assistance or support.');
+
+                return (
+                  <div className="space-y-4">
+                    <div className="p-4 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded-2xl text-xs font-bold text-emerald-900 dark:text-emerald-200 leading-relaxed flex items-start gap-2.5">
+                      <Sparkles className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                      <span>{noticeText}</span>
+                    </div>
+
+                    <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-4 space-y-4 shadow-2xs">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[10.5px] font-black uppercase text-slate-400">
+                          {isBn ? 'হেল্পলাইন নম্বর:' : 'Helpline Number:'}
+                        </span>
+                        <span className="text-[10px] font-black text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/70 border border-emerald-200 dark:border-emerald-800 px-2 py-0.5 rounded-md font-mono">
+                          {isBn ? '24/7 সচল' : '24/7 Active'}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center justify-between bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-2xl p-3.5 gap-2">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <PhoneCall className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                          <span className="text-base font-black text-slate-900 dark:text-white font-mono tracking-wider truncate">
+                            {rawPhone}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard?.writeText(rawPhone).catch(() => {});
+                            setCopiedHelpline(true);
+                            setTimeout(() => setCopiedHelpline(false), 2000);
+                          }}
+                          className="flex items-center gap-1.5 text-[11px] font-black bg-white dark:bg-slate-700 hover:bg-slate-100 dark:hover:bg-slate-600 text-slate-700 dark:text-slate-100 border border-slate-200 dark:border-slate-600 px-3 py-1.5 rounded-xl transition cursor-pointer shrink-0"
+                        >
+                          {copiedHelpline ? (
+                            <Check className="w-3.5 h-3.5 text-emerald-600" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5 text-slate-500 dark:text-slate-300" />
+                          )}
+                          <span>
+                            {copiedHelpline
+                              ? isBn ? 'কপি হয়েছে' : 'Copied'
+                              : isBn ? 'কপি করুন' : 'Copy'}
+                          </span>
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-2.5">
+                        <a
+                          href={`https://wa.me/${waNum}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="w-full py-3.5 bg-[#25D366] hover:bg-[#20bd5a] text-white font-black text-sm rounded-2xl flex items-center justify-center gap-2 transition shadow-sm"
+                        >
+                          <MessageSquare className="w-5 h-5" />
+                          <span>{isBn ? 'WhatsApp মেসেজ পাঠান' : 'Send WhatsApp Message'}</span>
+                        </a>
+
+                        <a
+                          href={`tel:${rawPhone}`}
+                          className="w-full py-3.5 bg-indigo-600 hover:bg-indigo-700 text-white font-black text-sm rounded-2xl flex items-center justify-center gap-2 transition shadow-sm"
+                        >
+                          <PhoneCall className="w-5 h-5" />
+                          <span>{isBn ? 'সরাসরি কল করুন' : 'Call Directly'}</span>
+                        </a>
+
+                        {fbRaw && (
+                          <a
+                            href={fbUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="w-full py-3 bg-[#1877F2] hover:bg-[#166fe5] text-white font-black text-xs rounded-2xl flex items-center justify-center gap-2 transition shadow-sm"
+                          >
+                            <ExternalLink className="w-4 h-4" />
+                            <span>{isBn ? 'অফিসিয়াল ফেসবুক পেজে যান' : 'Visit Official Facebook Page'}</span>
+                          </a>
+                        )}
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onSelectAction('chat');
+                      }}
+                      className="w-full bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-4 flex items-center justify-between text-left hover:border-emerald-300 transition cursor-pointer shadow-2xs"
+                    >
+                      <div className="flex items-center gap-3">
+                        <div className="w-10 h-10 rounded-xl bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 flex items-center justify-center shrink-0">
+                          <Headphones className="w-5 h-5" />
+                        </div>
+                        <div>
+                          <span className="block text-sm font-black text-slate-900 dark:text-white">
+                            {isBn ? 'লাইভ চ্যাট সহায়তা' : 'Live Chat Support'}
+                          </span>
+                          <span className="block text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                            {isBn ? 'সরাসরি এডমিনের সাথে মেসেজে কথা বলুন' : 'Chat directly with admin support'}
+                          </span>
+                        </div>
+                      </div>
+                      <ChevronRight className="w-4 h-4 text-slate-400" />
+                    </button>
+                  </div>
+                );
+              })()}
             </div>
 
             {/* Clean Static Security Footer */}

@@ -1036,8 +1036,8 @@ export async function verifyLockScreenDeviceBiometric(
   if (isNativeAndroidBiometricRuntime()) {
     try {
       const res = await NativeBiometric.verifyDeviceBiometric({
-        title: isBn ? 'আঙুল দিয়ে খুলুন' : 'Unlock with Fingerprint',
-        subtitle: isBn ? 'ফোনের ফিঙ্গারপ্রিন্ট সেন্সরে আঙুল দিন' : 'Touch your phone fingerprint sensor',
+        title: isBn ? 'BNB' : 'BNB',
+        subtitle: '',
         negativeText: isBn ? 'PIN ব্যবহার করুন' : 'Use PIN'
       });
       if (res?.verified) {

@@ -1400,6 +1400,7 @@ export function useSectionAuditsEngine({
       amount: number;
       sector: string;
       date: string;
+      customMonth?: string;
       note?: string;
     }) => {
       const cleanUid = String(params.uid || '').trim();
@@ -1408,6 +1409,8 @@ export function useSectionAuditsEngine({
       const cleanYear = Number(params.year) || new Date().getFullYear();
       const cleanAmt = Number(params.amount);
       const cleanDate = String(params.date || '').trim() || new Date().toISOString().split('T')[0];
+      const cleanCustomMonth = String(params.customMonth || '').trim();
+      const cleanNote = String(params.note || '').trim();
 
       if (!cleanUid) throw new Error('অনুগ্রহ করে একজন সদস্য নির্বাচন করুন।');
       if (!cleanSector) throw new Error('কোন খাতে ইনভেস্ট করেছে তা লিখুন।');
@@ -1416,11 +1419,12 @@ export function useSectionAuditsEngine({
       const qKey = `${cleanYear}-${cleanQId}`;
       const qDef = SAMITY_QUARTERLY_MONTHS.find((q) => q.id === cleanQId);
       const mDef = SAMITY_MONTHS.find((m) => m.id === cleanQId);
-      const quarterLabel = qDef
+      const slotName = qDef
         ? `${qDef.name} (${qDef.quarter})`
         : mDef
           ? mDef.name
           : cleanQId;
+      const quarterLabel = cleanCustomMonth ? `${cleanCustomMonth} (${qDef?.name || slotName})` : slotName;
 
       const userRef = doc(db, 'users', cleanUid);
       const nowIso = new Date().toISOString();
@@ -1447,7 +1451,7 @@ export function useSectionAuditsEngine({
           : existingList.findIndex((item) => item.quarterKey === qKey);
 
         if (existingIdx >= 0) {
-          oldAmt = Number(existingList[existingIdx].amount) || 0;
+          oldAmt = existingList[existingIdx].status === 'unpaid' ? 0 : (Number(existingList[existingIdx].amount) || 0);
         } else if (existingAmounts[matchKey] !== undefined) {
           oldAmt = Number(existingAmounts[matchKey]) || 0;
         } else if (existingMonths.includes(matchKey)) {
@@ -1455,21 +1459,22 @@ export function useSectionAuditsEngine({
         }
 
         const isEdit = Boolean(params.entryId || existingIdx >= 0 || existingMonths.includes(matchKey));
+        const resolvedCustomMonth = cleanCustomMonth || (existingIdx >= 0 ? (existingList[existingIdx]?.customMonth || '').trim() : '');
+        const resolvedDetails = cleanNote || (existingIdx >= 0 ? (existingList[existingIdx]?.details || existingList[existingIdx]?.note || '').trim() : '');
         const nextEntry: SamityExtraInvestEntry = {
           id: params.entryId || existingList[existingIdx]?.id || `extra_adm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           quarterKey: qKey,
           year: cleanYear,
           quarterId: cleanQId,
           quarterLabel,
-          ...(existingList[existingIdx]?.customMonth ? { customMonth: existingList[existingIdx].customMonth } : {}),
+          ...(resolvedCustomMonth ? { customMonth: resolvedCustomMonth } : {}),
           amount: cleanAmt,
           ...(existingList[existingIdx]?.assignedAmount ? { assignedAmount: existingList[existingIdx].assignedAmount } : {}),
           sector: cleanSector,
-          ...(existingList[existingIdx]?.details ? { details: existingList[existingIdx].details } : {}),
+          ...(resolvedDetails ? { details: resolvedDetails, note: resolvedDetails } : {}),
           date: cleanDate,
           status: 'paid',
           addedBy: existingIdx >= 0 && existingList[existingIdx]?.addedBy ? existingList[existingIdx].addedBy : 'admin',
-          note: (params.note || '').trim(),
           createdAt: existingIdx >= 0 ? existingList[existingIdx].createdAt || nowIso : nowIso,
           updatedAt: nowIso
         };
@@ -1898,6 +1903,7 @@ export function useSectionAuditsEngine({
         year: number;
         quarterId: string;
         quarterLabel: string;
+        customMonth?: string;
         amount: number;
         sector: string;
         date: string;
@@ -1955,6 +1961,7 @@ export function useSectionAuditsEngine({
               year: yr,
               quarterId: qId,
               quarterLabel: qLabel,
+              customMonth: String(item.customMonth || '').trim(),
               amount: amt,
               sector: String(item.sector || u.samityQuarterlyPaidSectors?.[qKey] || 'প্রজেক্ট ইনভেস্ট'),
               date: String(item.date || (item.createdAt ? String(item.createdAt).split('T')[0] : '')),
@@ -1971,7 +1978,8 @@ export function useSectionAuditsEngine({
         qMonths.forEach((qKey) => {
           if (!qKey || seenKeys.has(qKey)) return;
           seenKeys.add(qKey);
-          const amt = typeof qAmounts[qKey] === 'number' && qAmounts[qKey] > 0 ? qAmounts[qKey] : 10000;
+          const qAmtRaw = Number(qAmounts[qKey]) || 0;
+          const amt = qAmtRaw > 0 ? qAmtRaw : 10000;
           const parts = String(qKey).split('-');
           const yr = Number(parts[0]) || selectedYear;
           const qId = String(parts[1] || 'jan').toLowerCase();
@@ -3189,6 +3197,7 @@ export default function AdminSectionAuditBar({
   const [extraYear, setExtraYear] = useState<number>(new Date().getFullYear());
   const [extraQuarterId, setExtraQuarterId] = useState<string>('jan');
   const [extraAmount, setExtraAmount] = useState<string>('');
+  const [extraCustomMonth, setExtraCustomMonth] = useState<string>('');
   const [extraSector, setExtraSector] = useState<string>('');
   const [extraDate, setExtraDate] = useState<string>(() => new Date().toISOString().split('T')[0]);
   const [extraNote, setExtraNote] = useState<string>('');
@@ -4219,6 +4228,7 @@ export default function AdminSectionAuditBar({
             setExtraYear(samityAuditYear);
             setExtraQuarterId('jan');
             setExtraAmount('');
+            setExtraCustomMonth('');
             setExtraSector('');
             setExtraDate(new Date().toISOString().split('T')[0]);
             setExtraNote('');
@@ -4240,6 +4250,7 @@ export default function AdminSectionAuditBar({
                 amount: amtNum,
                 sector: extraSector,
                 date: extraDate,
+                customMonth: extraCustomMonth,
                 note: extraNote
               });
               setExtraFeedback({
@@ -4267,6 +4278,7 @@ export default function AdminSectionAuditBar({
             setExtraYear(row.year);
             setExtraQuarterId(row.quarterId);
             setExtraAmount(String(row.amount));
+            setExtraCustomMonth(row.customMonth || '');
             setExtraSector(row.sector);
             setExtraDate(row.date || new Date().toISOString().split('T')[0]);
             setExtraNote(row.note || '');
@@ -4443,8 +4455,8 @@ export default function AdminSectionAuditBar({
                     />
                   </div>
 
-                  {/* Year, Quarter, Amount, Date */}
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {/* Year, Quarter, Custom Month, Amount, Date */}
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
                     <div>
                       <label className="text-[10px] font-black text-slate-600 block mb-1">সাল *</label>
                       <select
@@ -4472,6 +4484,16 @@ export default function AdminSectionAuditBar({
                       </select>
                     </div>
                     <div>
+                      <label className="text-[10px] font-black text-slate-600 block mb-1">মাসের নাম (ঐচ্ছিক)</label>
+                      <input
+                        type="text"
+                        value={extraCustomMonth}
+                        onChange={(e) => setExtraCustomMonth(e.target.value)}
+                        placeholder="যেমন: মে / ডিসেম্বর"
+                        className="w-full bg-slate-50 border border-slate-300 rounded-xl px-2.5 py-2 text-xs font-bold text-slate-900 outline-none focus:border-emerald-600"
+                      />
+                    </div>
+                    <div>
                       <label className="text-[10px] font-black text-slate-600 block mb-1">টাকার পরিমাণ (৳) *</label>
                       <input
                         type="text"
@@ -4497,12 +4519,12 @@ export default function AdminSectionAuditBar({
 
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 items-end">
                     <div className="sm:col-span-2">
-                      <label className="text-[10px] font-black text-slate-600 block mb-1">অতিরিক্ত নোট (ঐচ্ছিক)</label>
+                      <label className="text-[10px] font-black text-slate-600 block mb-1">বিস্তারিত বিবরণ ও কারণ (সদস্য দেখতে পাবেন)</label>
                       <input
                         type="text"
                         value={extraNote}
                         onChange={(e) => setExtraNote(e.target.value)}
-                        placeholder="যেমন: নগদ জমা / ব্যাংক ট্রান্সফার..."
+                        placeholder="যেমন: গাজীপুর জমি ক্রয় প্রজেক্ট / নগদ জমা..."
                         className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-xs font-medium text-slate-800 outline-none focus:border-emerald-600"
                       />
                     </div>

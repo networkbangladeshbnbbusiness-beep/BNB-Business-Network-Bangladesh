@@ -206,10 +206,9 @@ export default function LockScreen({
   const isSecretLocked = !!user?.isAppLocked;
 
   const [showForgotPinModal, setShowForgotPinModal] = useState(false);
-  const [showPinPad, setShowPinPad] = useState<boolean>(requiresServerAdminPin);
+  const [showPinPad, setShowPinPad] = useState<boolean>(true);
   const [bioChecking, setBioChecking] = useState<boolean>(false);
   const [bioSupported, setBioSupported] = useState<boolean | null>(null);
-  const [bioMessage, setBioMessage] = useState<string>('');
   const bioRunningRef = useRef(false);
   const bioAutoAttemptedRef = useRef(false);
 
@@ -219,7 +218,6 @@ export default function LockScreen({
     }
     bioRunningRef.current = true;
     setBioChecking(true);
-    setBioMessage('');
     setError('');
 
     const lang = isBn ? 'bn' : 'en';
@@ -227,10 +225,6 @@ export default function LockScreen({
       const support = await checkLockScreenBiometricSupport(lang);
       if (!support.supported) {
         setBioSupported(false);
-        setBioMessage(
-          support.reason ||
-            (isBn ? 'এই ফোনে ফিঙ্গারপ্রিন্ট সুবিধা পাওয়া যায়নি। PIN ব্যবহার করুন।' : 'Fingerprint unavailable. Use PIN.')
-        );
         return;
       }
 
@@ -256,17 +250,8 @@ export default function LockScreen({
       if (res.unsupported) {
         setBioSupported(false);
       }
-      if (res.usePin) {
-        setShowPinPad(true);
-        setBioMessage('');
-        return;
-      }
-      setBioMessage(
-        res.message ||
-          (isBn ? 'ফিঙ্গারপ্রিন্ট মেলেনি। আবার চেষ্টা করুন অথবা PIN ব্যবহার করুন।' : 'Fingerprint failed. Try again or use PIN.')
-      );
     } catch {
-      setBioMessage(isBn ? 'ফিঙ্গারপ্রিন্ট যাচাই করা যায়নি। PIN ব্যবহার করুন।' : 'Could not verify fingerprint. Use PIN.');
+      // Keep full PIN pad immediately usable
     } finally {
       bioRunningRef.current = false;
       setBioChecking(false);
@@ -274,17 +259,13 @@ export default function LockScreen({
   };
 
   useEffect(() => {
-    if (requiresServerAdminPin) {
-      setShowPinPad(true);
-      return;
-    }
-    if (isSecretLocked || lockoutInfo.isLocked || showForgotPinModal || bioAutoAttemptedRef.current) {
+    if (requiresServerAdminPin || isSecretLocked || lockoutInfo.isLocked || showForgotPinModal || bioAutoAttemptedRef.current) {
       return;
     }
     bioAutoAttemptedRef.current = true;
     const timer = setTimeout(() => {
       triggerDeviceFingerprintPrompt();
-    }, 150);
+    }, 50);
     return () => clearTimeout(timer);
   }, [requiresServerAdminPin, isSecretLocked, lockoutInfo.isLocked, showForgotPinModal]);
 
@@ -900,7 +881,11 @@ export default function LockScreen({
             )}
           </div>
           <h1 className="text-base font-black tracking-wide text-emerald-850 text-center">
-            {appConfig?.appName && !appConfig.appName.toUpperCase().includes('MAYADIN') ? appConfig.appName : 'BNB BUSINESS network Bangladesh'}
+            {appConfig?.appName &&
+            !appConfig.appName.toUpperCase().includes('MAYADIN') &&
+            appConfig.appName.trim().toLowerCase() !== 'bnb business network bangladesh'
+              ? appConfig.appName
+              : 'BNB Business Network Bangladesh'}
           </h1>
           <p className="text-[10px] font-black text-slate-500 uppercase tracking-widest">DIGITAL SAMITY SYSTEM</p>
         </div>
@@ -1044,19 +1029,8 @@ export default function LockScreen({
           /* ========================================================= */
           <>
             {/* User Card */}
-            <div className="flex flex-col items-center gap-1 mb-1 text-center shrink-0 w-full max-w-[300px]">
-              <div className="w-14 h-14 bg-emerald-100/70 border border-emerald-200 rounded-full flex items-center justify-center text-emerald-700 shadow-xs mb-1">
-                <Fingerprint className="w-7 h-7 text-emerald-700" />
-              </div>
-              <span className="text-[10.5px] font-extrabold text-emerald-800 tracking-wider bg-emerald-50 px-3 py-0.5 rounded-full border border-emerald-200 shadow-2xs">
-                {isBn ? 'নিরাপত্তা লক' : 'Security Lock'}
-              </span>
-              {!showPinPad && (
-                <p className="text-sm font-black text-emerald-800 mt-1">
-                  {isBn ? 'আঙুল দিয়ে খুলুন' : 'Unlock with Fingerprint'}
-                </p>
-              )}
-              <h2 className="text-lg font-black text-slate-900 tracking-tight mt-0.5">{user.name || (isBn ? 'সদস্য' : 'Member')}</h2>
+            <div className="flex flex-col items-center gap-1.5 mb-1 text-center shrink-0 w-full max-w-[300px]">
+              <h2 className="text-lg font-black text-slate-900 tracking-tight mt-1">{user.name || (isBn ? 'সদস্য' : 'Member')}</h2>
               <div className="flex items-center gap-2 justify-center">
                 <p className="text-[11px] font-mono font-bold text-slate-800 bg-white px-3 py-0.5 rounded-full border border-slate-200 shadow-2xs">
                   {user.memberId || localStorage.getItem('amb_user_member_id') || 'BNB00000000'}
@@ -1069,58 +1043,8 @@ export default function LockScreen({
               </div>
             </div>
 
-            {!showPinPad ? (
-              /* Fingerprint Primary Screen */
-              <div className="w-full max-w-[300px] space-y-3 pt-2 shrink-0">
-                <div className={`rounded-2xl border px-4 py-3 text-center text-xs font-bold leading-relaxed ${
-                  bioChecking
-                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                    : bioMessage
-                    ? 'bg-amber-50 border-amber-200 text-amber-800'
-                    : 'bg-white border-slate-200 text-slate-600'
-                }`}>
-                  {bioChecking
-                    ? (isBn ? 'ফোনের ফিঙ্গারপ্রিন্ট সেন্সরে আঙুল দিন...' : 'Touch your phone fingerprint sensor...')
-                    : bioMessage || (isBn ? 'ফোনের ফিঙ্গারপ্রিন্ট সেন্সরে আঙুল দিন' : 'Touch your phone fingerprint sensor')}
-                </div>
-
-                {bioSupported !== false && !bioChecking && (
-                  <button
-                    type="button"
-                    onClick={triggerDeviceFingerprintPrompt}
-                    className="w-full py-3 px-4 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-black text-xs rounded-2xl shadow-md transition-all cursor-pointer flex items-center justify-center gap-2"
-                  >
-                    <Fingerprint className="w-4 h-4" />
-                    {isBn ? 'আঙুল দিয়ে খুলুন' : 'Unlock with Fingerprint'}
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowPinPad(true);
-                    setError('');
-                    setBioMessage('');
-                  }}
-                  className="w-full py-3 px-4 bg-white hover:bg-slate-50 active:scale-95 text-slate-800 border border-slate-300 font-black text-xs rounded-2xl shadow-xs transition-all cursor-pointer flex items-center justify-center gap-2"
-                >
-                  <KeyRound className="w-4 h-4 text-emerald-700" />
-                  {isBn ? 'PIN ব্যবহার করুন' : 'Use PIN'}
-                </button>
-
-                <div className="flex justify-center pt-2 border-t border-slate-200">
-                  <button
-                    type="button"
-                    onClick={onLogout}
-                    className="flex items-center gap-1.5 text-rose-600 hover:text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 px-3 py-1.5 rounded-xl transition-all font-bold text-xs cursor-pointer active:scale-95 shadow-2xs"
-                  >
-                    <LogOut className="w-3.5 h-3.5" />
-                    {isBn ? 'অন্য অ্যাকাউন্ট' : 'Switch Account'}
-                  </button>
-                </div>
-              </div>
-            ) : (
-              /* Fallback 4-Digit PIN Pad */
+            {(
+              /* Complete 4-Digit PIN Pad + Fingerprint Sensor Trigger */
               <>
                 {/* PIN Input Circles */}
                 <div className="flex flex-col items-center gap-1 mb-1 shrink-0 w-full">
@@ -1160,14 +1084,12 @@ export default function LockScreen({
                 {!requiresServerAdminPin && bioSupported !== false && (
                   <button
                     type="button"
+                    disabled={bioChecking}
                     onClick={() => {
-                      setShowPinPad(false);
                       setError('');
-                      pinRef.current = '';
-                      setPin('');
                       triggerDeviceFingerprintPrompt();
                     }}
-                    className="w-full max-w-[300px] py-2 px-3 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer shrink-0"
+                    className="w-full max-w-[300px] py-2 px-3 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer shrink-0 disabled:opacity-60"
                   >
                     <Fingerprint className="w-4 h-4" />
                     {isBn ? 'আঙুল দিয়ে খুলুন' : 'Unlock with Fingerprint'}

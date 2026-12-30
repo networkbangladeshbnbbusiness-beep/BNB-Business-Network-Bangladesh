@@ -4,6 +4,7 @@ import { db } from '../lib/firebase';
 import UnifiedBackButton from './UnifiedBackButton';
 import { collection, addDoc, doc, updateDoc } from 'firebase/firestore';
 import { motion, AnimatePresence } from 'motion/react';
+import { getCachedTransactionSecurityMeta } from '../lib/deviceSecurity';
 
 export default function RationApplicationForm({ liveUser, onClose, appConfig }: any) {
   const [name, setName] = useState(liveUser?.name || '');
@@ -123,7 +124,8 @@ export default function RationApplicationForm({ liveUser, onClose, appConfig }: 
         status: 'success',
         description: `${selectedCategoryObj.name} সক্রিয়করণ ফি (মেয়াদঃ ${duration} বছর)। আবেদনটি পর্যালোচনার জন্য পাঠানো হয়েছে।`,
         createdAt: timestamp,
-        paymentMethod: 'Main Balance'
+        paymentMethod: 'Main Balance',
+        ...getCachedTransactionSecurityMeta(liveUser)
       });
 
       // 6. Save Personal Notification

@@ -1,11 +1,20 @@
 import { Capacitor } from '@capacitor/core';
 import { getClientDeviceId, getDeviceFingerprint } from './memberUtils';
+import { apiUrl } from '../config/api';
+import {
+  checkLocationStatus,
+  getRealDeviceCoordinates,
+  resolveNetworkGeolocationFallback
+} from './nativeLocation';
 
 export interface CollectedDeviceInfo {
   deviceId: string;
   deviceFingerprint: string;
   deviceName: string;
   phoneModel: string;
+  manufacturer?: string;
+  brand?: string;
+  deviceCode?: string;
   androidVersion: string;
   osName: string;
   platform: string;
@@ -41,9 +50,9 @@ export interface MandatoryLoginTelemetry {
 }
 
 export class MandatoryGpsError extends Error {
-  code: 'PERMISSION_DENIED' | 'POSITION_UNAVAILABLE' | 'TIMEOUT' | 'UNSUPPORTED';
+  code: 'GPS_DISABLED' | 'PERMISSION_DENIED' | 'PERMANENTLY_DENIED' | 'POSITION_UNAVAILABLE' | 'TIMEOUT' | 'UNSUPPORTED';
   constructor(
-    code: 'PERMISSION_DENIED' | 'POSITION_UNAVAILABLE' | 'TIMEOUT' | 'UNSUPPORTED',
+    code: 'GPS_DISABLED' | 'PERMISSION_DENIED' | 'PERMANENTLY_DENIED' | 'POSITION_UNAVAILABLE' | 'TIMEOUT' | 'UNSUPPORTED',
     message: string
   ) {
     super(message);
@@ -166,14 +175,20 @@ export async function collectDeviceInfo(): Promise<CollectedDeviceInfo> {
 
   let nativeDeviceName = '';
   let nativeModel = '';
+  let nativeManufacturer = '';
+  let nativeBrand = '';
+  let nativeDeviceCode = '';
   let nativeAndroidVer = '';
   if (isNative && capPlatform === 'android') {
     try {
       const { getNativeAndroidDeviceInfo } = await import('./nativeLocation');
       const nativeInfo = await getNativeAndroidDeviceInfo();
       if (nativeInfo) {
-        nativeDeviceName = String(nativeInfo.deviceName || '').trim();
-        nativeModel = String(nativeInfo.model || '').trim();
+        nativeDeviceName = String(nativeInfo.customDeviceName || nativeInfo.deviceName || '').trim();
+        nativeModel = String(nativeInfo.rawModel || nativeInfo.model || '').trim();
+        nativeManufacturer = String(nativeInfo.manufacturer || '').trim();
+        nativeBrand = String(nativeInfo.brand || '').trim();
+        nativeDeviceCode = String(nativeInfo.device || '').trim();
         nativeAndroidVer = String(nativeInfo.androidVersion || '').trim();
       }
     } catch {}
@@ -191,17 +206,63 @@ export async function collectDeviceInfo(): Promise<CollectedDeviceInfo> {
 
   const androidVersion = nativeAndroidVer || (osVersion ? `${osName} ${osVersion}` : osName);
   const resolvedModel = nativeModel || phoneModel || (osName === 'Android' ? 'Android Smartphone' : `${osName} Device`);
-  const deviceName = nativeDeviceName
-    ? nativeDeviceName
-    : isNative
-    ? `${resolvedModel} (BNB App)`
-    : `${resolvedModel} • ${browser}`;
+
+  // Resolve real marketing name (e.g., V2239 -> Vivo Y100) from Google Play official device catalog via backend
+  let resolvedDisplayName = nativeDeviceName || '';
+  if (osName.toLowerCase() === 'android' && resolvedModel && resolvedModel !== 'Android Smartphone') {
+    try {
+      const cacheKey = `bnb_dev_name_${resolvedModel.toUpperCase()}_${nativeManufacturer.toLowerCase()}`;
+      let cachedName = '';
+      try {
+        cachedName = sessionStorage.getItem(cacheKey) || '';
+      } catch {}
+
+      if (cachedName) {
+        resolvedDisplayName = cachedName;
+      } else {
+        const params = new URLSearchParams({
+          model: resolvedModel,
+          ...(nativeManufacturer ? { manufacturer: nativeManufacturer } : {}),
+          ...(nativeBrand ? { brand: nativeBrand } : {}),
+          ...(nativeDeviceCode ? { device: nativeDeviceCode } : {}),
+          ...(nativeDeviceName ? { deviceName: nativeDeviceName } : {})
+        });
+        const controller = new AbortController();
+        const tid = setTimeout(() => controller.abort(), 2500);
+        const resp = await fetch(apiUrl(`/api/device/resolve-model?${params.toString()}`), {
+          signal: controller.signal
+        }).catch(() => null);
+        clearTimeout(tid);
+        if (resp && resp.ok) {
+          const data = await resp.json().catch(() => null);
+          if (data?.success && data?.deviceName && data?.resolvedFromCatalog) {
+            resolvedDisplayName = String(data.deviceName).trim();
+            if (!nativeManufacturer && data.manufacturer) {
+              nativeManufacturer = String(data.manufacturer).trim();
+            }
+            try {
+              sessionStorage.setItem(cacheKey, resolvedDisplayName);
+            } catch {}
+          }
+        }
+      }
+    } catch {}
+  }
+
+  const cleanDeviceName = resolvedDisplayName
+    ? resolvedDisplayName
+    : nativeManufacturer && resolvedModel && !resolvedModel.toLowerCase().startsWith(nativeManufacturer.toLowerCase())
+    ? `${nativeManufacturer} ${resolvedModel}`
+    : resolvedModel;
 
   return {
     deviceId,
     deviceFingerprint,
-    deviceName,
+    deviceName: cleanDeviceName,
     phoneModel: resolvedModel,
+    ...(nativeManufacturer ? { manufacturer: nativeManufacturer } : {}),
+    ...(nativeBrand ? { brand: nativeBrand } : {}),
+    ...(nativeDeviceCode ? { deviceCode: nativeDeviceCode } : {}),
     androidVersion,
     osName,
     platform: platformLabel,
@@ -232,6 +293,24 @@ export async function fetchClientPublicIp(): Promise<string> {
     } catch {}
   }
   return '';
+}
+
+const PLACEHOLDER_LOC_RE = /^(পাওয়া যায়নি|পাওয়া যায়নি|অজানা দেশ|অজানা অবস্থান|নাই|নেই|n\/a|na|unknown|null|undefined|-|—)$/i;
+
+export function sanitizeLocationText(raw?: string | null): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const parts = s
+    .split(',')
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0 && !PLACEHOLDER_LOC_RE.test(p));
+  const deduped: string[] = [];
+  for (const part of parts) {
+    if (deduped.length === 0 || deduped[deduped.length - 1].toLowerCase() !== part.toLowerCase()) {
+      deduped.push(part);
+    }
+  }
+  return deduped.join(', ');
 }
 
 /**
@@ -316,11 +395,11 @@ export async function reverseGeocodeStructured(lat: number, lng: number): Promis
     } catch {}
   }
 
-  const nearestArea = village || upazila || district || division || `GPS (${coordFallback})`;
-  const resolvedVillage = village || `নিকটস্থ এলাকা: ${upazila || district || coordFallback}`;
+  const nearestArea = sanitizeLocationText(village || upazila || district || division) || `GPS (${coordFallback})`;
+  const resolvedVillage = sanitizeLocationText(village) || (sanitizeLocationText(upazila || district) ? `নিকটস্থ এলাকা: ${sanitizeLocationText(upazila || district)}` : `GPS: ${coordFallback}`);
   const assembledAddress =
-    fullAddress ||
-    [village, upazila, district, division, country].filter(Boolean).join(', ') ||
+    sanitizeLocationText(fullAddress) ||
+    sanitizeLocationText([village, upazila, district, division, country].filter(Boolean).join(', ')) ||
     `GPS: ${coordFallback}`;
 
   return {
@@ -328,10 +407,10 @@ export async function reverseGeocodeStructured(lat: number, lng: number): Promis
     longitude: lng,
     accuracy: 0,
     isRealGPS: true,
-    country: country || 'অজানা দেশ',
-    division: division || 'পাওয়া যায়নি',
-    district: district || 'পাওয়া যায়নি',
-    upazila: upazila || 'পাওয়া যায়নি',
+    country: sanitizeLocationText(country) || '',
+    division: sanitizeLocationText(division) || '',
+    district: sanitizeLocationText(district) || '',
+    upazila: sanitizeLocationText(upazila) || '',
     village: resolvedVillage,
     nearestArea,
     fullAddress: assembledAddress
@@ -344,11 +423,10 @@ export async function reverseGeocodeStructured(lat: number, lng: number): Promis
  * embedded iframe restricts hardware geolocation — ensuring valid users are never falsely locked out.
  */
 export async function captureMandatoryLoginGps(isBn = true): Promise<MandatoryLoginTelemetry> {
-  const { getRealDeviceCoordinates, resolveNetworkGeolocationFallback } = await import('./nativeLocation');
   const lang = isBn ? 'bn' : 'en';
 
   try {
-    const res = await getRealDeviceCoordinates(lang, { timeoutMs: 7000 });
+    const res = await getRealDeviceCoordinates(lang, { timeoutMs: 8000 });
     const [device, structuredLocation, ipAddress] = await Promise.all([
       collectDeviceInfo(),
       reverseGeocodeStructured(res.latitude, res.longitude),
@@ -370,9 +448,46 @@ export async function captureMandatoryLoginGps(isBn = true): Promise<MandatoryLo
       ipAddress,
       capturedAt: new Date().toISOString()
     };
-  } catch {
-    // Hardware GPS blocked by browser/iframe/WebView permissions policy or indoor timeout ->
-    // Seamlessly resolve real location via our Server Network/IP Geolocation API
+  } catch (err: any) {
+    const errCode = String(err?.code || '');
+    const errMsg = String(err?.message || '').toLowerCase();
+    const isPermissionPolicyBlocked =
+      errMsg.includes('permissions policy') ||
+      errMsg.includes('disallowed by permissions') ||
+      errMsg.includes('feature policy');
+
+    // Re-check actual native/browser status independently before throwing any denial error
+    const liveStatus = await checkLocationStatus().catch(() => null);
+
+    if (!isPermissionPolicyBlocked) {
+      if (errCode === 'GPS_DISABLED' || (liveStatus?.isNativeAndroid && !liveStatus.gpsEnabled)) {
+        throw new MandatoryGpsError(
+          'GPS_DISABLED',
+          isBn
+            ? 'আপনার ফোনের GPS / লোকেশন বন্ধ রয়েছে। নিচের "লোকেশন চালু করুন" বাটনে চাপ দিয়ে চালু করুন।'
+            : 'Your phone GPS / Location is turned off. Tap "Turn On Location" below to enable it.'
+        );
+      }
+      if (errCode === 'PERMANENTLY_DENIED' || (liveStatus?.isNativeAndroid && liveStatus.permanentlyDenied && !liveStatus.permissionGranted)) {
+        throw new MandatoryGpsError(
+          'PERMANENTLY_DENIED',
+          isBn
+            ? 'লোকেশন পারমিশন স্থায়ীভাবে বন্ধ রয়েছে। অ্যাপ সেটিংস থেকে Permissions > Location > Allow করুন।'
+            : 'Location permission is permanently denied. Open App Settings and set Location to Allow.'
+        );
+      }
+      if (errCode === 'PERMISSION_DENIED' && !(liveStatus && liveStatus.permissionGranted)) {
+        throw new MandatoryGpsError(
+          'PERMISSION_DENIED',
+          isBn
+            ? 'লোকেশন পারমিশন দেওয়া হয়নি। অ্যাপে প্রবেশ করতে Location Permission Allow করুন।'
+            : 'Location permission was not granted. Please allow Location permission to enter the app.'
+        );
+      }
+    }
+
+    // Only when permission IS granted (or embedded iframe restricts hardware geolocation API)
+    // and hardware satellite timed out/unavailable -> resolve real location via backend API
     const [device, netLoc] = await Promise.all([
       collectDeviceInfo(),
       resolveNetworkGeolocationFallback()
@@ -422,4 +537,206 @@ export async function captureMandatoryLoginGps(isBn = true): Promise<MandatoryLo
       capturedAt: new Date().toISOString()
     };
   }
+}
+
+export const CURRENT_DEVICE_TELEMETRY_KEY = 'bnb_current_device_telemetry';
+
+export interface StoredCurrentDeviceTelemetry {
+  deviceId?: string;
+  deviceName?: string;
+  phoneModel?: string;
+  isPrimaryDevice?: boolean;
+  latitude?: number;
+  longitude?: number;
+  fullAddress?: string;
+  area?: string;
+  district?: string;
+  capturedAt?: string;
+}
+
+export function persistCurrentDeviceTelemetry(
+  telemetry: Partial<MandatoryLoginTelemetry> | null | undefined,
+  isPrimaryDevice?: boolean
+): void {
+  if (typeof window === 'undefined' || !telemetry) return;
+  try {
+    const dev = telemetry.device;
+    const loc = telemetry.location;
+    const gps = telemetry.gps;
+    const latNum = Number(gps?.latitude ?? loc?.latitude);
+    const lngNum = Number(gps?.longitude ?? loc?.longitude);
+    const payload: StoredCurrentDeviceTelemetry = {
+      deviceId: String(dev?.deviceId || getClientDeviceId() || '').trim() || undefined,
+      deviceName: String(dev?.deviceName || '').trim() || undefined,
+      phoneModel: String(dev?.phoneModel || '').trim() || undefined,
+      isPrimaryDevice:
+        typeof isPrimaryDevice === 'boolean' ? isPrimaryDevice : undefined,
+      fullAddress: String(loc?.fullAddress || '').trim() || undefined,
+      area: String(loc?.nearestArea || loc?.upazila || loc?.village || '').trim() || undefined,
+      district: String(loc?.district || '').trim() || undefined,
+      capturedAt: String(telemetry.capturedAt || new Date().toISOString())
+    };
+    if (
+      Number.isFinite(latNum) &&
+      Number.isFinite(lngNum) &&
+      (Math.abs(latNum) > 0.01 || Math.abs(lngNum) > 0.01)
+    ) {
+      payload.latitude = latNum;
+      payload.longitude = lngNum;
+    }
+    localStorage.setItem(CURRENT_DEVICE_TELEMETRY_KEY, JSON.stringify(payload));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export async function refreshLiveDeviceTelemetrySilently(
+  isPrimaryDevice?: boolean
+): Promise<void> {
+  if (typeof window === 'undefined' || !navigator.geolocation) return;
+  try {
+    const existingRaw = localStorage.getItem(CURRENT_DEVICE_TELEMETRY_KEY);
+    const existing: StoredCurrentDeviceTelemetry = existingRaw ? JSON.parse(existingRaw) : {};
+    const device = await collectDeviceInfo().catch(() => null);
+
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        try {
+          const lat = pos.coords.latitude;
+          const lng = pos.coords.longitude;
+          if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+          const geo = await reverseGeocodeStructured(lat, lng).catch(() => null);
+          const merged: StoredCurrentDeviceTelemetry = {
+            ...existing,
+            deviceId: device?.deviceId || existing.deviceId || getClientDeviceId(),
+            deviceName: device?.deviceName || existing.deviceName,
+            phoneModel: device?.phoneModel || existing.phoneModel,
+            isPrimaryDevice:
+              typeof isPrimaryDevice === 'boolean'
+                ? isPrimaryDevice
+                : existing.isPrimaryDevice,
+            latitude: lat,
+            longitude: lng,
+            fullAddress: geo?.fullAddress || existing.fullAddress,
+            area: geo?.nearestArea || geo?.upazila || geo?.village || existing.area,
+            district: geo?.district || existing.district,
+            capturedAt: new Date().toISOString()
+          };
+          localStorage.setItem(CURRENT_DEVICE_TELEMETRY_KEY, JSON.stringify(merged));
+        } catch {
+          // ignore
+        }
+      },
+      () => {
+        // Silent refresh never interrupts user
+      },
+      { enableHighAccuracy: true, timeout: 12000, maximumAge: 60000 }
+    );
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Lightweight, synchronous helper that returns the CURRENT device's model, role & area/location
+ * (preferring this phone's own locally stored telemetry so all 5 simultaneous devices record
+ * their own real device & GPS rather than overwriting each other from user.loginSecurityInfo).
+ * Never includes PIN/password.
+ */
+export function getCachedTransactionSecurityMeta(user?: any): {
+  txDeviceModel?: string;
+  txDeviceName?: string;
+  txDeviceId?: string;
+  txIsPrimaryDevice?: boolean;
+  txLocation?: string;
+  txArea?: string;
+  txDistrict?: string;
+  txLatitude?: number;
+  txLongitude?: number;
+  txCapturedAt?: string;
+} {
+  let localTel: StoredCurrentDeviceTelemetry | null = null;
+  let u = user;
+  if (typeof window !== 'undefined') {
+    try {
+      const rawTel = localStorage.getItem(CURRENT_DEVICE_TELEMETRY_KEY);
+      if (rawTel) localTel = JSON.parse(rawTel);
+    } catch {
+      // ignore
+    }
+    if (!u) {
+      try {
+        const raw = localStorage.getItem('amb_last_user');
+        if (raw) u = JSON.parse(raw);
+      } catch {
+        // ignore
+      }
+    }
+  }
+  const sec = u?.loginSecurityInfo || {};
+  const deviceId = String(localTel?.deviceId || sec.deviceId || '').trim();
+  const model = String(localTel?.phoneModel || sec.phoneModel || u?.deviceModel || '').trim();
+  const deviceName = String(localTel?.deviceName || sec.deviceName || u?.deviceName || '').trim();
+  const district = String(localTel?.district || sec.district || u?.gpsDistrict || u?.district || '').trim();
+  const area = String(
+    localTel?.area || sec.nearestArea || sec.upazila || sec.village || u?.gpsUpazila || u?.thana || ''
+  ).trim();
+  const fullLocRaw = String(
+    localTel?.fullAddress ||
+    sec.fullAddress ||
+    u?.fullAddress ||
+    (typeof u?.lastLocation === 'string' ? u.lastLocation : '') ||
+    [area, district].filter(Boolean).join(', ')
+  ).trim();
+  const fullLoc = sanitizeLocationText(fullLocRaw);
+  const cleanArea = sanitizeLocationText(area);
+  const cleanDistrict = sanitizeLocationText(district);
+  const latNum = Number(localTel?.latitude ?? sec.latitude ?? u?.latitude);
+  const lngNum = Number(localTel?.longitude ?? sec.longitude ?? u?.longitude);
+  const accNum = Number(sec.accuracy ?? u?.gpsAccuracy ?? 0);
+  const isRealGpsFlag =
+    typeof sec.isRealGPS === 'boolean'
+      ? sec.isRealGPS
+      : typeof u?.hasRealGPS === 'boolean'
+        ? u.hasRealGPS
+        : (Number.isFinite(accNum) && accNum > 0 && accNum <= 250);
+  const isPrimaryRaw =
+    typeof localTel?.isPrimaryDevice === 'boolean'
+      ? localTel.isPrimaryDevice
+      : typeof u?.isPrimaryDevice === 'boolean'
+        ? u.isPrimaryDevice
+        : undefined;
+  const capturedAt = String(localTel?.capturedAt || sec.capturedAt || '').trim();
+
+  const meta: {
+    txDeviceModel?: string;
+    txDeviceName?: string;
+    txDeviceId?: string;
+    txIsPrimaryDevice?: boolean;
+    txLocation?: string;
+    txArea?: string;
+    txDistrict?: string;
+    txLatitude?: number;
+    txLongitude?: number;
+    txAccuracy?: number;
+    txIsRealGPS?: boolean;
+    txLocationSource?: string;
+    txCapturedAt?: string;
+  } = {};
+  if (model) meta.txDeviceModel = model.slice(0, 100);
+  if (deviceName) meta.txDeviceName = deviceName.slice(0, 140);
+  if (deviceId) meta.txDeviceId = deviceId.slice(0, 120);
+  if (typeof isPrimaryRaw === 'boolean') meta.txIsPrimaryDevice = isPrimaryRaw;
+  if (fullLoc) meta.txLocation = fullLoc.slice(0, 260);
+  if (cleanArea) meta.txArea = cleanArea.slice(0, 120);
+  if (cleanDistrict) meta.txDistrict = cleanDistrict.slice(0, 100);
+  if (capturedAt) meta.txCapturedAt = capturedAt.slice(0, 64);
+  if (Number.isFinite(latNum) && Number.isFinite(lngNum) && (Math.abs(latNum) > 0.01 || Math.abs(lngNum) > 0.01)) {
+    meta.txLatitude = latNum;
+    meta.txLongitude = lngNum;
+    meta.txIsRealGPS = Boolean(isRealGpsFlag);
+    meta.txLocationSource = isRealGpsFlag ? 'gps' : 'network_ip';
+    if (Number.isFinite(accNum) && accNum > 0) meta.txAccuracy = Math.round(accNum);
+  }
+  return meta;
 }

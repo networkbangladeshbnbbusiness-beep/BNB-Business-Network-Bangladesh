@@ -26,6 +26,8 @@ import { User, Transaction, Notice, Offer, BapReport, BapGroup, BapAdminRequest,
 import { normalizeMemberId, formatBanglaAmount, normalizePhoneNumber, findUserInFirestoreByPhone, getNextSequentialMemberId, deleteUserCompletelyFromDatabase, convertBengaliToEnglishDigits } from '../../lib/memberUtils';
 import { sortTransactionsNewestFirst, getTxTime } from '../../lib/transactionUtils';
 import { saveAppConfig, DEFAULT_QARD_CONFIG } from '../../lib/config';
+import { apiUrl } from '../../config/api';
+import { getAdminAuthHeaders } from '../../lib/adminAccessControl';
 import { BNBLogo } from '../BNBLogo';
 import { HeaderPendingModal } from '../HeaderPendingModal';
 import SamityScreen from '../SamityScreen';
@@ -372,6 +374,62 @@ export function AdminConfigSection(props: any) {
   } = props;
 
   const [configActiveSubTab, setConfigActiveSubTab] = useState<'app_params' | 'receipt_theme'>('app_params');
+  const [globalLoginPolicy, setGlobalLoginPolicy] = useState<'otp' | 'password' | 'both'>(() => {
+    const p = String((appConfig as any)?.memberLoginPolicy || 'both').toLowerCase();
+    return p === 'otp' || p === 'password' || p === 'both' ? p : 'both';
+  });
+  const [loginPolicySaving, setLoginPolicySaving] = useState(false);
+  const [loginPolicyFeedback, setLoginPolicyFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  useEffect(() => {
+    const p = String((appConfig as any)?.memberLoginPolicy || 'both').toLowerCase();
+    if (p === 'otp' || p === 'password' || p === 'both') {
+      setGlobalLoginPolicy(p);
+    }
+  }, [(appConfig as any)?.memberLoginPolicy]);
+
+  const handleUpdateGlobalLoginPolicy = async (nextPolicy: 'otp' | 'password' | 'both') => {
+    if (loginPolicySaving) return;
+    setLoginPolicySaving(true);
+    setLoginPolicyFeedback(null);
+    try {
+      const resp = await fetch(apiUrl('/api/admin/global-login-policy'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...getAdminAuthHeaders()
+        },
+        body: JSON.stringify({ policy: nextPolicy })
+      });
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok || !data?.success) {
+        setLoginPolicyFeedback({
+          type: 'err',
+          text: data?.error || data?.message || 'লগইন পদ্ধতি সেভ করতে সমস্যা হয়েছে।'
+        });
+        return;
+      }
+      setGlobalLoginPolicy(nextPolicy);
+      if (typeof onChangeConfig === 'function') {
+        onChangeConfig({ ...appConfig, memberLoginPolicy: nextPolicy });
+      }
+      const labelBn =
+        nextPolicy === 'otp'
+          ? 'শুধু Gmail OTP'
+          : nextPolicy === 'password'
+          ? 'শুধু পাসওয়ার্ড লগইন'
+          : 'দুইটাই (OTP ও পাসওয়ার্ড)';
+      setLoginPolicyFeedback({
+        type: 'ok',
+        text: `সকল সদস্যের লগইন পদ্ধতি "${labelBn}" হিসেবে চালু হয়েছে!`
+      });
+      setTimeout(() => setLoginPolicyFeedback(null), 4000);
+    } catch {
+      setLoginPolicyFeedback({ type: 'err', text: 'সার্ভারে সংযোগ করা যায়নি।' });
+    } finally {
+      setLoginPolicySaving(false);
+    }
+  };
 
 
   return (
@@ -908,6 +966,74 @@ export function AdminConfigSection(props: any) {
               )}
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                {/* Global Member Login Method Control (OTP / Password / Both) */}
+                <div className="md:col-span-2 bg-emerald-50/70 border border-emerald-300 rounded-2xl p-5 space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                      <h4 className="text-sm font-black text-emerald-950 flex items-center gap-2">
+                        🔐 সকল সদস্যের লগইন পদ্ধতি কন্ট্রোল (Global Login Policy)
+                      </h4>
+                      <p className="text-[11px] text-emerald-900/80 font-semibold mt-0.5">
+                        এক ক্লিকে সকলের জন্য OTP, পাসওয়ার্ড, অথবা দুইটাই চালু/বন্ধ করুন। (নির্দিষ্ট সদস্যের জন্য সদস্যের প্রোফাইলে আলাদা অপশন আছে। মেইন এডমিন অ্যাকাউন্টে সবসময় OTP + PIN চালু থাকবে।)
+                      </p>
+                    </div>
+                    <span className="shrink-0 self-start text-[10.5px] font-black px-3 py-1 rounded-full bg-[#0B532C] text-white">
+                      {globalLoginPolicy === 'otp'
+                        ? 'বর্তমান: শুধু OTP'
+                        : globalLoginPolicy === 'password'
+                        ? 'বর্তমান: শুধু পাসওয়ার্ড'
+                        : 'বর্তমান: দুইটাই'}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    {([
+                      { id: 'otp', title: 'শুধু Gmail OTP', desc: 'সদস্যরা শুধু ইমেইল OTP ও PIN দিয়ে লগইন করবে' },
+                      { id: 'password', title: 'শুধু পাসওয়ার্ড লগইন', desc: 'OTP ছাড়াই ৬+ অক্ষরের পাসওয়ার্ড ও PIN দিয়ে লগইন' },
+                      { id: 'both', title: 'দুইটাই (OTP + পাসওয়ার্ড)', desc: 'সদস্যরা OTP অথবা পাসওয়ার্ড যেকোনোটি দিয়ে লগইন করতে পারবে' }
+                    ] as const).map((opt) => {
+                      const active = globalLoginPolicy === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          disabled={loginPolicySaving}
+                          onClick={() => handleUpdateGlobalLoginPolicy(opt.id)}
+                          className={`p-3 rounded-xl border-2 text-left transition cursor-pointer disabled:opacity-60 ${
+                            active
+                              ? 'bg-[#0B532C] border-[#0B532C] text-white shadow-sm'
+                              : 'bg-white border-emerald-200 text-slate-900 hover:border-emerald-500'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-black">{opt.title}</span>
+                            {active && <Check className="w-4 h-4 shrink-0" />}
+                          </div>
+                          <p className={`text-[10.5px] mt-1 font-semibold ${active ? 'text-emerald-100' : 'text-slate-600'}`}>
+                            {opt.desc}
+                          </p>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="text-[11px] font-bold text-emerald-900 bg-white/80 border border-emerald-200 rounded-xl px-3.5 py-2">
+                    📩 OTP সময়সীমা (প্রতি অ্যাকাউন্ট): ১ম সাথে সাথে • ২য় ২ মিনিট পর • ৩য় ৫ মিনিট পর • এরপর ২৪ ঘণ্টা পর পর ১টি (দিনে সর্বোচ্চ ৩টি)।
+                  </div>
+
+                  {loginPolicyFeedback && (
+                    <div
+                      className={`text-xs font-bold px-3.5 py-2 rounded-xl border ${
+                        loginPolicyFeedback.type === 'ok'
+                          ? 'bg-emerald-100 border-emerald-400 text-emerald-950'
+                          : 'bg-rose-50 border-rose-300 text-rose-800'
+                      }`}
+                    >
+                      {loginPolicyFeedback.text}
+                    </div>
+                  )}
+                </div>
+
                 {/* Brand Logo Upload (Base64) */}
                 <div className="md:col-span-2 bg-slate-50 border border-slate-200/80 rounded-2xl p-5 flex flex-col md:flex-row items-center gap-5">
                   <div className="w-24 h-24 bg-white/5 backdrop-blur-md rounded-2xl flex items-center justify-center shrink-0 border border-white/10 shadow-lg relative overflow-hidden group">

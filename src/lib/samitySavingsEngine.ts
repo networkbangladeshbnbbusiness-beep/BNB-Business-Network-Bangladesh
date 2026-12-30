@@ -348,12 +348,18 @@ export function getUserQuarterlyInstallmentRate(_user: User): number {
  */
 export function isUserQuarterlyPaid(user: User, year: number, qId: string): boolean {
   if (!user) return false;
-  const qKey = `${year}-${qId.toLowerCase().trim()}`;
+  const cleanQId = qId.toLowerCase().trim();
+  const qKey = `${year}-${cleanQId}`;
   const extraList = Array.isArray(user.samityExtraInvestments) ? user.samityExtraInvestments : [];
-  const matchingEntry = extraList.find((item) => item && item.quarterKey === qKey);
+  const matchingEntry = extraList.find((item) => {
+    if (!item) return false;
+    if (item.quarterKey === qKey) return true;
+    const itemYr = Number(item.year) || Number(String(item.quarterKey || '').split('-')[0]) || 0;
+    return itemYr === year && String(item.quarterId || '').toLowerCase().trim() === cleanQId;
+  });
   if (matchingEntry) {
     if (matchingEntry.status === 'unpaid') return false;
-    if (matchingEntry.status === 'paid' && (Number(matchingEntry.amount) || 0) > 0) return true;
+    if ((Number(matchingEntry.amount) || 0) > 0) return true;
   }
   const qList = Array.isArray(user.samityQuarterlyPaidMonths) ? user.samityQuarterlyPaidMonths : [];
   return qList.includes(qKey);
@@ -1134,7 +1140,9 @@ export async function processQuarterlyInstallmentPayment(
   paymentSource: 'payer' | 'target' = 'payer',
   customAmount?: number,
   sector?: string,
-  investDate?: string
+  investDate?: string,
+  customMonth?: string,
+  details?: string
 ): Promise<{ success: boolean; message: string; newBalance?: number; newSavings?: number }> {
   if (!targetUser || !targetUser.uid) {
     return { success: false, message: 'অবৈধ ব্যবহারকারী প্রোফাইল।' };
@@ -1142,8 +1150,10 @@ export async function processQuarterlyInstallmentPayment(
 
   const normalizedQId = quarterId.toLowerCase().trim();
   const qKey = `${year}-${normalizedQId}`;
-  const cleanSector = (sector || '').trim() || 'সাধারণ প্রজেক্ট ইনভেস্ট';
+  const cleanSector = (sector || '').trim();
   const cleanDate = (investDate || '').trim() || new Date().toISOString().split('T')[0];
+  const cleanCustomMonth = (customMonth || '').trim();
+  const cleanDetails = (details || '').trim();
   const targetUserRef = doc(db, 'users', targetUser.uid);
   const isPayerDifferent = Boolean(payerUser && payerUser.uid && payerUser.uid !== targetUser.uid && paymentSource === 'payer');
   const payerRef = isPayerDifferent ? doc(db, 'users', payerUser!.uid) : null;
@@ -1165,13 +1175,13 @@ export async function processQuarterlyInstallmentPayment(
         : qExisting.includes(qKey);
 
       if (isAlreadyPaid) {
-        throw new Error(`এই এক্সট্রা ইনভেস্টমেন্ট (${qKey}) ইতিমধ্যে পরিশোধ করা হয়েছে।`);
+        throw new Error(`এই এক্সট্রা ইনভেস্টমেন্ট (${qKey}) ইতিমধ্যে একবার সাবমিট ও পরিশোধ সম্পন্ন হয়েছে — এটি আর পরিবর্তন বা পুনরায় সাবমিট করা যাবে না।`);
       }
 
       const adminAssignedAmt = Number(existingEntry?.assignedAmount) || 0;
-      const qRate = adminAssignedAmt > 0
-        ? adminAssignedAmt
-        : ((typeof customAmount === 'number' && customAmount > 0) ? customAmount : 0);
+      const qRate = (typeof customAmount === 'number' && customAmount > 0)
+        ? customAmount
+        : adminAssignedAmt;
       if (qRate <= 0) {
         throw new Error('অনুগ্রহ করে প্রজেক্ট ইনভেস্টমেন্টের সঠিক পরিমাণ (টাকা) লিখুন।');
       }
@@ -1210,12 +1220,21 @@ export async function processQuarterlyInstallmentPayment(
         });
       }
 
+      const isUnpaidOrNew = !existingEntry || existingEntry.status === 'unpaid';
       const slotObj = SAMITY_QUARTERLY_MONTHS.find((q) => q.id === normalizedQId);
       const slotName = slotObj?.name || 'এক্সট্রা ইনভেস্ট';
-      const resolvedCustomMonth = (existingEntry?.customMonth || '').trim();
-      const resolvedSector = (existingEntry?.sector || '').trim() || cleanSector;
-      const resolvedDetails = (existingEntry?.details || existingEntry?.note || '').trim();
-      const resolvedDate = (existingEntry?.date || '').trim() || cleanDate;
+      const resolvedCustomMonth = isUnpaidOrNew
+        ? cleanCustomMonth
+        : (cleanCustomMonth || (existingEntry?.customMonth || '').trim());
+      const resolvedSector = (isUnpaidOrNew
+        ? cleanSector
+        : (cleanSector || (existingEntry?.sector || '').trim())) || 'প্রজেক্ট ইনভেস্ট';
+      const resolvedDetails = isUnpaidOrNew
+        ? cleanDetails
+        : (cleanDetails || (existingEntry?.details || existingEntry?.note || '').trim());
+      const resolvedDate = isUnpaidOrNew
+        ? cleanDate
+        : (cleanDate || (existingEntry?.date || '').trim() || new Date().toISOString().split('T')[0]);
       const qMonthName = resolvedCustomMonth ? `${resolvedCustomMonth} (${slotName})` : slotName;
       const nowIso = new Date().toISOString();
 
@@ -1241,13 +1260,12 @@ export async function processQuarterlyInstallmentPayment(
         quarterLabel: qMonthName,
         ...(resolvedCustomMonth ? { customMonth: resolvedCustomMonth } : {}),
         amount: qRate,
-        ...(adminAssignedAmt > 0 ? { assignedAmount: adminAssignedAmt } : {}),
         sector: resolvedSector,
         ...(resolvedDetails ? { details: resolvedDetails, note: resolvedDetails } : {}),
         date: resolvedDate,
         status: 'paid' as const,
-        addedBy: existingEntry?.addedBy === 'admin' ? ('admin' as const) : ('member' as const),
-        createdAt: existingEntry?.createdAt || nowIso,
+        addedBy: 'member' as const,
+        createdAt: isUnpaidOrNew ? nowIso : (existingEntry?.createdAt || nowIso),
         updatedAt: nowIso
       };
       const filteredExtra = existingExtraList.filter(item => item.quarterKey !== qKey);
@@ -1282,7 +1300,7 @@ export async function processQuarterlyInstallmentPayment(
           status: 'approved',
           isApproved: true,
           paymentMethod: 'BNB Wallet',
-          description: `সদস্য ${freshTarget.name || ''} (${freshTarget.memberId || ''})-এর ${qMonthName} ${year} এক্সট্রা ইনভেস্ট ৳${qRate.toLocaleString('bn-BD')} (খাত: ${resolvedSector}) আপনার ওয়ালেট থেকে পরিশোধ করা হয়েছে।`,
+          description: `সদস্য ${freshTarget.name || ''} (${freshTarget.memberId || ''})-এর ${qMonthName} ${year} এক্সট্রা ইনভেস্ট ৳${qRate.toLocaleString('bn-BD')} (খাত/কারণ: ${resolvedSector}${resolvedDetails ? ` — ${resolvedDetails}` : ''}) আপনার ওয়ালেট থেকে পরিশোধ করা হয়েছে।`,
           createdAt: nowIso,
           receiptNo: receiptCode
         });
@@ -1293,7 +1311,7 @@ export async function processQuarterlyInstallmentPayment(
           userId: freshPayer.uid,
           memberId: freshPayer.memberId || '',
           title: `✅ সদস্যের এক্সট্রা ইনভেস্ট সফল (${qMonthName} ${year})`,
-          body: `আপনার ব্যালেন্স থেকে সদস্য ${freshTarget.name} (${freshTarget.memberId})-এর ${qMonthName} ${year} এক্সট্রা ইনভেস্ট ৳${qRate.toLocaleString('bn-BD')} (খাত: ${resolvedSector}) সফলভাবে জমা হয়েছে।`,
+          body: `আপনার ব্যালেন্স থেকে সদস্য ${freshTarget.name} (${freshTarget.memberId})-এর ${qMonthName} ${year} এক্সট্রা ইনভেস্ট ৳${qRate.toLocaleString('bn-BD')} (কারণ/খাত: ${resolvedSector}) সফলভাবে জমা হয়েছে।`,
           read: false,
           isPersonal: true,
           isTransactionHistory: true,
@@ -1316,7 +1334,7 @@ export async function processQuarterlyInstallmentPayment(
           status: 'approved',
           isApproved: true,
           paymentMethod: 'Member Sponsor Deposit',
-          description: `সদস্য ${freshPayer.name || ''} (${freshPayer.memberId || ''})-এর ওয়ালেট থেকে আপনার ${qMonthName} ${year} এক্সট্রা ইনভেস্ট ৳${qRate.toLocaleString('bn-BD')} (খাত: ${resolvedSector}) জমা সম্পন্ন।`,
+          description: `সদস্য ${freshPayer.name || ''} (${freshPayer.memberId || ''})-এর ওয়ালেট থেকে আপনার ${qMonthName} ${year} এক্সট্রা ইনভেস্ট ৳${qRate.toLocaleString('bn-BD')} (কারণ/খাত: ${resolvedSector}${resolvedDetails ? ` — ${resolvedDetails}` : ''}) জমা সম্পন্ন।`,
           createdAt: nowIso,
           receiptNo: receiptCode
         });
@@ -1327,7 +1345,7 @@ export async function processQuarterlyInstallmentPayment(
           userId: freshTarget.uid,
           memberId: freshTarget.memberId || '',
           title: `🎉 এক্সট্রা ইনভেস্ট জমা সম্পন্ন (${qMonthName} ${year})`,
-          body: `সদস্য ${freshPayer.name} (${freshPayer.memberId}) কর্তৃক আপনার ${qMonthName} ${year} সালের এক্সট্রা ইনভেস্ট ৳${qRate.toLocaleString('bn-BD')} (খাত: ${resolvedSector}) সঞ্চয় ফান্ডে জমা করা হয়েছে। নতুন সঞ্চয়: ৳${newSavings.toLocaleString('bn-BD')}।`,
+          body: `সদস্য ${freshPayer.name} (${freshPayer.memberId}) কর্তৃক আপনার ${qMonthName} ${year} সালের এক্সট্রা ইনভেস্ট ৳${qRate.toLocaleString('bn-BD')} (কারণ/খাত: ${resolvedSector}) সঞ্চয় ফান্ডে জমা করা হয়েছে। নতুন সঞ্চয়: ৳${newSavings.toLocaleString('bn-BD')}।`,
           read: false,
           isPersonal: true,
           isTransactionHistory: true,
@@ -1352,7 +1370,7 @@ export async function processQuarterlyInstallmentPayment(
           status: 'approved',
           isApproved: true,
           paymentMethod: deductFromMainBalance ? 'BNB Wallet' : 'Direct Deposit',
-          description: `মেইন ব্যালেন্স থেকে ${qMonthName} ${year} এক্সট্রা ইনভেস্ট ৳${qRate.toLocaleString('bn-BD')} টাকা (খাত: ${resolvedSector}) জমা দেওয়া হয়েছে।`,
+          description: `মেইন ব্যালেন্স থেকে ${qMonthName} ${year} এক্সট্রা ইনভেস্ট ৳${qRate.toLocaleString('bn-BD')} টাকা (কারণ/খাত: ${resolvedSector}${resolvedDetails ? ` — ${resolvedDetails}` : ''}, তারিখ: ${resolvedDate}) জমা দেওয়া হয়েছে।`,
           createdAt: nowIso,
           receiptNo: receiptCode
         });
@@ -1362,7 +1380,7 @@ export async function processQuarterlyInstallmentPayment(
           userId: targetUser.uid,
           memberId: freshTarget.memberId || targetUser.memberId || '',
           title: `🎉 এক্সট্রা ইনভেস্ট জমা সম্পন্ন (${qMonthName} ${year})`,
-          body: `আপনার মেইন ব্যালেন্স থেকে ${qMonthName} ${year} সালের এক্সট্রা ইনভেস্ট ৳${qRate.toLocaleString('bn-BD')} টাকা (খাত: ${resolvedSector}) সফলভাবে সঞ্চয় তহবিলে জমা করা হয়েছে। নতুন মোট সঞ্চয়: ৳${newSavings.toLocaleString('bn-BD')}।`,
+          body: `আপনার মেইন ব্যালেন্স থেকে ${qMonthName} ${year} সালের এক্সট্রা ইনভেস্ট ৳${qRate.toLocaleString('bn-BD')} টাকা (কারণ/খাত: ${resolvedSector}${resolvedDetails ? ` — ${resolvedDetails}` : ''}) সফলভাবে সঞ্চয় তহবিলে জমা করা হয়েছে। নতুন মোট সঞ্চয়: ৳${newSavings.toLocaleString('bn-BD')}।`,
           read: false,
           isPersonal: true,
           isTransactionHistory: true,
@@ -1370,6 +1388,20 @@ export async function processQuarterlyInstallmentPayment(
           createdAt: nowIso
         });
       }
+
+      const adminNotifRef = doc(collection(db, 'admin_notifications'));
+      transaction.set(adminNotifRef, {
+        id: adminNotifRef.id,
+        title: `🚀 নতুন এক্সট্রা ইনভেস্ট জমা (${qMonthName} ${year})`,
+        message: `${freshTarget.name || 'সদস্য'} (${freshTarget.memberId || 'N/A'}) ৳${qRate.toLocaleString('bn-BD')} এক্সট্রা ইনভেস্ট জমা করেছেন — মাস: ${resolvedCustomMonth || slotName}, তারিখ: ${resolvedDate}, খাত/কারণ: ${resolvedSector}${resolvedDetails ? `, বিবরণ: ${resolvedDetails}` : ''}।`,
+        userId: freshTarget.uid || targetUser.uid,
+        memberId: freshTarget.memberId || targetUser.memberId || '',
+        userName: freshTarget.name || '',
+        userPhone: freshTarget.phone || '',
+        type: 'samity_extra_invest',
+        read: false,
+        createdAt: nowIso
+      });
 
       return {
         success: true,
@@ -1676,14 +1708,16 @@ export function getMemberTotalExtraInvestments(user?: User | null): number {
   if (Array.isArray(user.samityExtraInvestments)) {
     user.samityExtraInvestments.forEach((item) => {
       if (!item) return;
-      const key = item.quarterKey || `${item.year}-${item.quarterId}`;
+      const itemYr = Number(item.year) || Number(String(item.quarterKey || '').split('-')[0]) || 0;
+      const key = item.quarterKey || `${itemYr}-${item.quarterId}`;
       if (item.status === 'unpaid') {
         unpaidKeys.add(key);
         return;
       }
-      if (Number(item.amount) > 0 && !seen.has(key)) {
+      const amt = Number(item.amount) || 0;
+      if (amt > 0 && !seen.has(key)) {
         seen.add(key);
-        total += Number(item.amount) || 0;
+        total += amt;
       }
     });
   }
@@ -1693,8 +1727,8 @@ export function getMemberTotalExtraInvestments(user?: User | null): number {
   qMonths.forEach((qKey) => {
     if (!seen.has(qKey) && !unpaidKeys.has(qKey)) {
       seen.add(qKey);
-      const amt = qAmounts[qKey];
-      total += (typeof amt === 'number' && amt > 0) ? amt : 10000;
+      const amt = Number(qAmounts[qKey]) || 0;
+      total += amt > 0 ? amt : 10000;
     }
   });
 
@@ -1710,15 +1744,18 @@ export function getYearExtraInvestmentsTotal(user?: User | null, yr?: number): n
 
   if (Array.isArray(user.samityExtraInvestments)) {
     user.samityExtraInvestments.forEach((item) => {
-      if (!item || Number(item.year) !== yr) return;
+      if (!item) return;
+      const itemYr = Number(item.year) || Number(String(item.quarterKey || '').split('-')[0]) || 0;
+      if (itemYr !== yr) return;
       const key = item.quarterKey || `${yr}-${item.quarterId}`;
       if (item.status === 'unpaid') {
         unpaidKeys.add(key);
         return;
       }
-      if (Number(item.amount) > 0 && !seen.has(key)) {
+      const amt = Number(item.amount) || 0;
+      if (amt > 0 && !seen.has(key)) {
         seen.add(key);
-        total += Number(item.amount) || 0;
+        total += amt;
       }
     });
   }
@@ -1728,8 +1765,8 @@ export function getYearExtraInvestmentsTotal(user?: User | null, yr?: number): n
   qMonths.forEach((qKey) => {
     if (qKey.startsWith(prefix) && !seen.has(qKey) && !unpaidKeys.has(qKey)) {
       seen.add(qKey);
-      const amt = qAmounts[qKey];
-      total += (typeof amt === 'number' && amt > 0) ? amt : 10000;
+      const amt = Number(qAmounts[qKey]) || 0;
+      total += amt > 0 ? amt : 10000;
     }
   });
 

@@ -67,7 +67,7 @@ export async function restoreAndSeedDatabase() {
     const configSnap = await getDoc(configRef);
     if (!configSnap.exists()) {
       await setDoc(configRef, {
-        appName: 'BNB BUSINESS network Bangladesh',
+        appName: 'BNB Business Network Bangladesh',
         appSubtitle: 'ন্যাশনাল কোঅপারেটিভ ও বিজনেস পোর্টাল',
         noticeText: 'BNB ম্যানেজমেন্ট কোম্পানি ইনভেস্টর সাধারণ ফান্ডে স্বাগতম! আপনার অ্যাকাউন্ট এবং ব্যালেন্স সম্পূর্ণ সুরক্ষিত রয়েছে।',
         helpline: '01865911728',
@@ -83,7 +83,7 @@ export async function restoreAndSeedDatabase() {
     } else {
       const existingConfig = configSnap.data();
       if (existingConfig?.appName && (existingConfig.appName.toUpperCase().includes('MAYADIN') || existingConfig.appName.toUpperCase().includes('AL MAYADIN'))) {
-        await setDoc(configRef, { appName: 'BNB BUSINESS network Bangladesh' }, { merge: true });
+        await setDoc(configRef, { appName: 'BNB Business Network Bangladesh' }, { merge: true });
       }
     }
 

@@ -1,6 +1,7 @@
 package com.bnb.business.network;
 
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
@@ -53,6 +54,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(NativeGpsPlugin.class);
         registerPlugin(NativeAdMobPlugin.class);
         registerPlugin(NativeBiometricPlugin.class);
+        registerPlugin(NativeAdminPushPlugin.class);
 
         final int splashGreen = Color.parseColor("#06822e");
         // Apply branded green window & system bar background BEFORE super.onCreate so there is zero white or black frame
@@ -168,9 +170,37 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        forwardAdminNotificationIntent(intent);
+    }
+
+    private void forwardAdminNotificationIntent(Intent intent) {
+        if (intent == null) return;
+        final String adminTab = intent.getStringExtra("bnb_admin_tab");
+        final String notifId = intent.getStringExtra("bnb_notif_id");
+        if (adminTab == null || adminTab.isEmpty()) return;
+        if (getBridge() != null && getBridge().getWebView() != null) {
+            final WebView webView = getBridge().getWebView();
+            final String safeTab = adminTab.replace("'", "");
+            final String safeId = notifId != null ? notifId.replace("'", "") : "";
+            final String js = "(function(){" +
+                "try{" +
+                "var detail={adminTab:'" + safeTab + "',notifId:'" + safeId + "'};" +
+                "window.__bnbInitialAdminDeepLink=detail;" +
+                "window.dispatchEvent(new CustomEvent('bnb_native_admin_deep_link',{detail:detail}));" +
+                "}catch(e){}" +
+                "})();";
+            webView.post(() -> webView.evaluateJavascript(js, null));
+        }
+    }
+
+    @Override
     public void onResume() {
         super.onResume();
         pushSafeAreaInsetsToWebView();
+        forwardAdminNotificationIntent(getIntent());
     }
 
     private void setupDarkGreenSystemBars() {

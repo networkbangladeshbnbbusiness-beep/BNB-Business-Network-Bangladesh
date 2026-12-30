@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { db } from '../../lib/firebase';
 import { SAMITY_MONTHS, SAMITY_YEARS, getUniquePaidMonthsCount, normalizePaidMonthsArray, getEffectiveBalance } from '../../types';
 import { processUserSamitySavingsAutoDeduction, processBulkSamitySavingsAutoDeduction, calculateSamityFine, getMemberSamitySummary, adminDeductSamityFineWithNotice, adminSetMemberDueFineWithNotice, adminSendSamityFineNotice, MemberSamityOverdueMonth, MemberSamitySummary, isUserMonthPaid, getSamityProfitLossSummary } from '../../lib/samitySavingsEngine';
@@ -24,6 +24,7 @@ import {
 import { User, Transaction, Notice, Offer, BapReport, BapGroup, BapAdminRequest, AppConfig, Product, UserNotification, CompanyFundAccount, AdminBroadcastLog, QardRuleItem, QardConfig, PhoneChangeRequest, SamityPolicyConfig, SamityFineTier } from '../../types';
 import { normalizeMemberId, formatBanglaAmount, normalizePhoneNumber, findUserInFirestoreByPhone, getNextSequentialMemberId, deleteUserCompletelyFromDatabase, convertBengaliToEnglishDigits, getUserCreationTimestampMs } from '../../lib/memberUtils';
 import { isOfficialAdminEmail } from '../../lib/adminAccessControl';
+import { sanitizeLocationText } from '../../lib/deviceSecurity';
 import { sortTransactionsNewestFirst, getTxTime } from '../../lib/transactionUtils';
 import { saveAppConfig, DEFAULT_QARD_CONFIG } from '../../lib/config';
 import { BNBLogo } from '../BNBLogo';
@@ -340,6 +341,11 @@ export function AdminSamitySection(props: any) {
   const [fineSubTab, setFineSubTab] = useState<'due' | 'paid' | 'all'>('due');
   const [fineActionUid, setFineActionUid] = useState<string | null>(null);
   const [fineFeedback, setFineFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [visibleMemberLimit, setVisibleMemberLimit] = useState<number>(40);
+
+  useEffect(() => {
+    setVisibleMemberLimit(40);
+  }, [generalMemberFilterTab, generalMemberSearch, fineSubTab, memberSortOrder]);
 
   // Real-time helper: compute automatic monthly late fine (15th free, 16th onwards auto fine) & collected fines per member
   const lateFineNow = new Date();
@@ -350,13 +356,61 @@ export function AdminSamitySection(props: any) {
   const lateFineCurMonthKey = `${lateFineCurYear}-${lateFineCurMonthObj.id}`;
   const lateFineCurMonthNumKey = `${lateFineCurYear}-${String(lateFineCurMonthIdx + 1).padStart(2, '0')}`;
 
+  // Pre-index approved agent phones once so member cards do O(1) Set lookup instead of O(requests) per card
+  const approvedAgentPhoneSet = useMemo(() => {
+    const phones = new Set<string>();
+    (adminAgentRequests || []).forEach((r: any) => {
+      if (r?.status === 'approved' && r?.phone) {
+        phones.add(String(r.phone));
+      }
+    });
+    return phones;
+  }, [adminAgentRequests]);
+
+  // Pre-index approved fine transactions ONCE (O(T)) instead of scanning all transactions per user (O(U*T))
+  const fineTxIndex = useMemo(() => {
+    const byUid = new Map<string, any[]>();
+    const byMemberId = new Map<string, any[]>();
+    (transactions || []).forEach((t: any) => {
+      const st = String(t?.status || '').toLowerCase();
+      if (!(st === 'approved' || st === 'success' || st === 'completed' || t?.isApproved === true)) return;
+      const tp = String(t?.type || '').toLowerCase();
+      const cat = String(t?.category || '').toLowerCase();
+      if (tp.includes('qard') || cat.includes('qard')) return;
+      const lbl = String(t?.typeLabel || '');
+      const desc = String(t?.description || '');
+      const isFineTx =
+        tp === 'samity_late_fine' ||
+        tp === 'late_fine' ||
+        tp === 'fine' ||
+        tp === 'penalty' ||
+        cat === 'fine' ||
+        (tp === 'fee_payment' && (lbl.includes('জরিমানা') || desc.includes('জরিমানা')));
+      if (!isFineTx) return;
+      const txAmt = Math.max(0, Number(t?.amount) || 0);
+      if (txAmt <= 0) return;
+
+      const tUid = String(t?.userId || '');
+      if (tUid) {
+        const list = byUid.get(tUid);
+        if (list) list.push(t);
+        else byUid.set(tUid, [t]);
+      }
+      const tMid = String(t?.memberId || '');
+      if (tMid) {
+        const list = byMemberId.get(tMid);
+        if (list) list.push(t);
+        else byMemberId.set(tMid, [t]);
+      }
+    });
+    return { byUid, byMemberId };
+  }, [transactions]);
+
   const computeLateFineForMember = (member: any) => {
     const uid = String(member?.uid || member?.id || '');
     const memberIdStr = String(member?.memberId || '');
-    const isSamity = isRegisteredSamityInvestor(member);
-    const isSwOff = isSamitySwitchOff(member);
 
-    // 1. Collect all paid fine records (from user.samityPaidFines + approved fine transactions)
+    // 1. Collect all paid fine records (from user.samityPaidFines + pre-indexed approved fine transactions)
     const paidList: Array<{ id: string; monthKey?: string; monthLabel: string; amount: number; paidAt: string; method: string }> = [];
     const seenFineIds = new Set<string>();
     const paidMonthKeys = new Set<string>();
@@ -379,27 +433,27 @@ export function AdminSamitySection(props: any) {
       });
     }
 
-    (transactions || []).forEach((t: any) => {
-      const st = String(t?.status || '').toLowerCase();
-      if (!(st === 'approved' || st === 'success' || st === 'completed' || t?.isApproved === true)) return;
-      const tUid = String(t?.userId || '');
-      const tMid = String(t?.memberId || '');
-      if (!((uid && tUid === uid) || (memberIdStr && tMid === memberIdStr))) return;
-      const tp = String(t?.type || '').toLowerCase();
-      const cat = String(t?.category || '').toLowerCase();
+    const candidateTxs: any[] = [];
+    const seenTxRefs = new Set<any>();
+    const addCandidates = (arr?: any[]) => {
+      if (!arr) return;
+      for (let i = 0; i < arr.length; i++) {
+        const item = arr[i];
+        if (!seenTxRefs.has(item)) {
+          seenTxRefs.add(item);
+          candidateTxs.push(item);
+        }
+      }
+    };
+    if (uid) addCandidates(fineTxIndex.byUid.get(uid));
+    if (memberIdStr) addCandidates(fineTxIndex.byMemberId.get(memberIdStr));
+
+    for (let i = 0; i < candidateTxs.length; i++) {
+      const t = candidateTxs[i];
+      const txAmt = Math.max(0, Number(t?.amount) || 0);
+      if (txAmt <= 0) continue;
       const lbl = String(t?.typeLabel || '');
       const desc = String(t?.description || '');
-      if (tp.includes('qard') || cat.includes('qard')) return;
-      const isFineTx =
-        tp === 'samity_late_fine' ||
-        tp === 'late_fine' ||
-        tp === 'fine' ||
-        tp === 'penalty' ||
-        cat === 'fine' ||
-        (tp === 'fee_payment' && (lbl.includes('জরিমানা') || desc.includes('জরিমানা')));
-      if (!isFineTx) return;
-      const txAmt = Math.max(0, Number(t?.amount) || 0);
-      if (txAmt <= 0) return;
       // Avoid double counting if already captured in samityPaidFines around same timestamp & amount
       const txTime = new Date(t.createdAt || 0).getTime();
       const alreadyInUserFines = paidList.some((pf) => {
@@ -407,9 +461,9 @@ export function AdminSamitySection(props: any) {
         const pfTime = new Date(pf.paidAt || 0).getTime();
         return Math.abs(pfTime - txTime) < 120000;
       });
-      if (alreadyInUserFines) return;
+      if (alreadyInUserFines) continue;
       const fid = String(t.id || t.docId || `tx_${txTime}_${txAmt}`);
-      if (seenFineIds.has(fid)) return;
+      if (seenFineIds.has(fid)) continue;
       seenFineIds.add(fid);
       if (desc.includes(lateFineCurMonthObj.name) && desc.includes(String(lateFineCurYear))) {
         paidMonthKeys.add(lateFineCurMonthKey);
@@ -421,7 +475,7 @@ export function AdminSamitySection(props: any) {
         paidAt: String(t.createdAt || ''),
         method: String(t.paymentMethod || 'ওয়ালেট')
       });
-    });
+    }
 
     const paidFineTotalFromTx = paidList.reduce((s, r) => s + r.amount, 0);
 
@@ -457,6 +511,261 @@ export function AdminSamitySection(props: any) {
       isExemptedOrWaived: !summary.fineEnabledForMember
     };
   };
+
+  // Single-pass memoized metrics across all users (eliminates duplicate full scans on every render)
+  const samityMetrics = useMemo(() => {
+    const subAdminUsers: any[] = [];
+    const ownerUsers: any[] = [];
+    const samityShareholderUsers: any[] = [];
+    const investorUsers: any[] = [];
+    const supporterUsers: any[] = [];
+    const generalAppUsers: any[] = [];
+    const switchOffUsers: any[] = [];
+    const paidCurrentMonthUsers: any[] = [];
+    const dueCurrentMonthUsers: any[] = [];
+    const appLockResetUsers: any[] = [];
+
+    let samityRegisteredCount = 0;
+    let generalAppCount = 0;
+    let samityPendingCount = 0;
+
+    let totalSamityDepositAll = 0;
+    let totalRegularSavingsAll = 0;
+    let totalExtraInvestAll = 0;
+    let totalSamityDueFineBar = 0;
+    let totalSamityUnpaidInstallmentBar = 0;
+    let totalSamityDueFineMembersBar = 0;
+    let totalSwitchOffRefundAmount = 0;
+
+    const fineMapByUid: Record<string, ReturnType<typeof computeLateFineForMember>> = {};
+    let totalDueFineHub = 0;
+    let totalPaidFineHub = 0;
+    let dueFineMembersCount = 0;
+    let paidFineMembersCount = 0;
+    let allFineCountAll = 0;
+
+    const currentMonthIdNow = SAMITY_MONTHS[lateFineCurMonthIdx]?.id || 'jan';
+
+    (users || []).forEach((u: any) => {
+      const tier = getSamityMemberTier(u);
+      const isSubAdmin = Boolean(
+        u.role === 'sub_admin' ||
+        u.role === 'admin' ||
+        (Array.isArray(u.subAdminPermissions) && u.subAdminPermissions.length > 0) ||
+        u.isSubAdmin === true
+      );
+      const isSamity = isRegisteredSamityInvestor(u);
+      const isSwOff = isSamitySwitchOff(u);
+      const isResetReq = Boolean(
+        u.appLockResetRequested === true ||
+        u.appLockResetStatus === 'pending' ||
+        u.forgotPinRequested === true ||
+        u.pinResetRequested === true ||
+        (u.isAppLocked && (u.appLockResetStatus === 'pending' || u.appLockResetRequested === true))
+      );
+
+      if (isSubAdmin) subAdminUsers.push(u);
+      if (tier === 'owner') ownerUsers.push(u);
+      else if (tier === 'shareholder') samityShareholderUsers.push(u);
+      else if (tier === 'investor') investorUsers.push(u);
+      else if (tier === 'supporter') supporterUsers.push(u);
+      else if (u.role !== 'admin' && u.role !== 'sub_admin') generalAppUsers.push(u);
+
+      if (isSwOff) {
+        switchOffUsers.push(u);
+        totalSwitchOffRefundAmount += (Number(u.savings) || 0) + (Number(u.samityBalance) || 0);
+      }
+
+      if (isResetReq) appLockResetUsers.push(u);
+
+      if (u.samityStatus === 'pending' || u.approved === false) {
+        samityPendingCount += 1;
+      }
+
+      const fm = computeLateFineForMember(u);
+      fineMapByUid[u.uid] = fm;
+      if (fm.hasDueFine) {
+        totalDueFineHub += fm.dueFine;
+        dueFineMembersCount += 1;
+      }
+      if (fm.hasPaidFine) {
+        totalPaidFineHub += fm.paidFineTotal;
+        paidFineMembersCount += 1;
+      }
+      if (fm.hasDueFine || fm.hasPaidFine) {
+        allFineCountAll += 1;
+      }
+
+      if (isSamity) {
+        samityRegisteredCount += 1;
+        totalSamityDepositAll += fm.summary.totalDepositWithInvest;
+        totalRegularSavingsAll += fm.summary.regularSavingsOnly;
+        totalExtraInvestAll += fm.summary.totalExtraInvest;
+        totalSamityDueFineBar += fm.summary.totalDueFine;
+        totalSamityUnpaidInstallmentBar += fm.summary.unpaidInstallmentTotal;
+        if (fm.summary.totalDueFine > 0) totalSamityDueFineMembersBar += 1;
+
+        if (!isSwOff) {
+          if (isUserMonthPaid(u, lateFineCurYear, currentMonthIdNow, lateFineCurMonthIdx)) {
+            paidCurrentMonthUsers.push(u);
+          } else {
+            dueCurrentMonthUsers.push(u);
+          }
+        }
+      } else if (u.samityStatus !== 'pending' && u.approved !== false) {
+        generalAppCount += 1;
+      }
+    });
+
+    return {
+      subAdminUsers,
+      ownerUsers,
+      samityShareholderUsers,
+      investorUsers,
+      supporterUsers,
+      generalAppUsers,
+      switchOffUsers,
+      paidCurrentMonthUsers,
+      dueCurrentMonthUsers,
+      appLockResetUsers,
+      samityRegisteredCount,
+      generalAppCount,
+      samityPendingCount,
+      totalSamityDepositAll,
+      totalRegularSavingsAll,
+      totalExtraInvestAll,
+      totalSamityDueFineBar,
+      totalSamityUnpaidInstallmentBar,
+      totalSamityDueFineMembersBar,
+      totalSwitchOffRefundAmount,
+      fineMapByUid,
+      totalDueFineHub,
+      totalPaidFineHub,
+      dueFineMembersCount,
+      paidFineMembersCount,
+      allFineCountAll
+    };
+  }, [users, fineTxIndex, appConfig, lateFineCurYear, lateFineCurMonthIdx, lateFineCurMonthObj.name, lateFineCurMonthKey]);
+
+  const filteredMembersList = useMemo(() => {
+    const currentMonthNumber = lateFineCurMonthIdx + 1;
+    const q = (generalMemberSearch || '').trim().toLowerCase();
+
+    const getPaidMonthsCountForUser = (u: any, tier: string) => {
+      if (Array.isArray(u.samityPaidMonths) && u.samityPaidMonths.length > 0) {
+        return getUniquePaidMonthsCount(u.samityPaidMonths, u.savings, u.monthlySavingsTarget);
+      }
+      const monthlyRate = Number(u.monthlySavingsTarget) || (tier === 'owner' ? 5000 : tier === 'shareholder' ? 3000 : tier === 'investor' ? 2000 : 1000);
+      const savings = Number(u.savings) || Number(u.dpsBalance) || 0;
+      return Math.floor(savings / monthlyRate);
+    };
+
+    const { fineMapByUid } = samityMetrics;
+
+    return (users || [])
+      .filter((u: any) => {
+        if (
+          u.uid === 'admin_master' ||
+          u.phone === '+8801111222233' ||
+          u.name === 'Bangladesh BNB Administrator' ||
+          u.isArchivedDuplicate === true ||
+          u.status === 'archived_duplicate'
+        ) {
+          return false;
+        }
+        const tier = getSamityMemberTier(u);
+        const isSubAdmin = Boolean(
+          u.role === 'sub_admin' ||
+          u.role === 'admin' ||
+          (Array.isArray(u.subAdminPermissions) && u.subAdminPermissions.length > 0) ||
+          u.isSubAdmin === true
+        );
+        const isSamity = isRegisteredSamityInvestor(u);
+        const isSwOff = isSamitySwitchOff(u);
+        const isSwOn = isSamitySwitchOn(u);
+        const isResetReq = Boolean(
+          u.appLockResetRequested === true ||
+          u.appLockResetStatus === 'pending' ||
+          u.forgotPinRequested === true ||
+          u.pinResetRequested === true ||
+          (u.isAppLocked && (u.appLockResetStatus === 'pending' || u.appLockResetRequested === true))
+        );
+        const fm = fineMapByUid[u.uid];
+
+        if (generalMemberFilterTab === 'reset_requests' && !isResetReq) return false;
+        if (generalMemberFilterTab === 'switch_off' && !isSwOff) return false;
+        if (generalMemberFilterTab === 'switch_on' && !isSwOn) return false;
+        if (generalMemberFilterTab === 'sub_admin' && !isSubAdmin) return false;
+        if (generalMemberFilterTab === 'owner' && tier !== 'owner') return false;
+        if (generalMemberFilterTab === 'shareholder' && tier !== 'shareholder') return false;
+        if (generalMemberFilterTab === 'investor' && tier !== 'investor') return false;
+        if (generalMemberFilterTab === 'supporter' && tier !== 'supporter') return false;
+        if (generalMemberFilterTab === 'general' && !(tier === 'regular' && u.role !== 'admin' && u.role !== 'sub_admin')) return false;
+        if (generalMemberFilterTab === 'samity' && !isSamity) return false;
+        if (generalMemberFilterTab === 'paid_current_month') {
+          if (!isSamity || isSwOff) return false;
+          if (getPaidMonthsCountForUser(u, tier) < currentMonthNumber) return false;
+        }
+        if (generalMemberFilterTab === 'due_current_month') {
+          if (!isSamity || isSwOff) return false;
+          if (getPaidMonthsCountForUser(u, tier) >= currentMonthNumber) return false;
+        }
+        if (generalMemberFilterTab === 'late_fines') {
+          if (fineSubTab === 'due' && !fm?.hasDueFine) return false;
+          if (fineSubTab === 'paid' && !fm?.hasPaidFine) return false;
+          if (fineSubTab === 'all' && !(fm?.hasDueFine || fm?.hasPaidFine)) return false;
+        }
+
+        if (!q) return true;
+        return (
+          (u.name || '').toLowerCase().includes(q) ||
+          (u.phone || '').includes(q) ||
+          (u.email || '').toLowerCase().includes(q) ||
+          (u.memberId || '').toLowerCase().includes(q)
+        );
+      })
+      .sort((a: any, b: any) => {
+        if (generalMemberFilterTab === 'late_fines') {
+          const fa = fineMapByUid[a.uid];
+          const fb = fineMapByUid[b.uid];
+          const scoreA = fineSubTab === 'paid' ? (fa?.paidFineTotal || 0) : (fa?.dueFine || 0) + (fa?.paidFineTotal || 0);
+          const scoreB = fineSubTab === 'paid' ? (fb?.paidFineTotal || 0) : (fb?.dueFine || 0) + (fb?.paidFineTotal || 0);
+          if (scoreB !== scoreA) return scoreB - scoreA;
+        }
+        const isAdminA = isOfficialAdminEmail(a.email);
+        const isAdminB = isOfficialAdminEmail(b.email);
+
+        if (memberSortOrder === 'id_asc') {
+          if (isAdminA && !isAdminB) return -1;
+          if (!isAdminA && isAdminB) return 1;
+          const serA = Number(a.serialNumber);
+          const serB = Number(b.serialNumber);
+          const validSerA = Number.isFinite(serA) && serA > 0 ? serA : (parseInt((a.memberId || '').replace(/\D/g, ''), 10) || 99999999);
+          const validSerB = Number.isFinite(serB) && serB > 0 ? serB : (parseInt((b.memberId || '').replace(/\D/g, ''), 10) || 99999999);
+          if (validSerA !== validSerB) return validSerA - validSerB;
+          return getUserCreationTimestampMs(a, a.uid) - getUserCreationTimestampMs(b, b.uid);
+        } else if (memberSortOrder === 'id_desc') {
+          if (isAdminA && !isAdminB) return -1;
+          if (!isAdminA && isAdminB) return 1;
+          const serA = Number(a.serialNumber);
+          const serB = Number(b.serialNumber);
+          const validSerA = Number.isFinite(serA) && serA > 0 ? serA : (parseInt((a.memberId || '').replace(/\D/g, ''), 10) || 0);
+          const validSerB = Number.isFinite(serB) && serB > 0 ? serB : (parseInt((b.memberId || '').replace(/\D/g, ''), 10) || 0);
+          if (validSerA !== validSerB) return validSerB - validSerA;
+          return getUserCreationTimestampMs(b, b.uid) - getUserCreationTimestampMs(a, a.uid);
+        } else if (memberSortOrder === 'newest') {
+          const timeA = getUserCreationTimestampMs(a, a.uid);
+          const timeB = getUserCreationTimestampMs(b, b.uid);
+          const safeA = timeA === Number.MAX_SAFE_INTEGER ? 0 : timeA;
+          const safeB = timeB === Number.MAX_SAFE_INTEGER ? 0 : timeB;
+          return safeB - safeA;
+        } else {
+          const valA = (Number(a.balance) || 0) + (Number(a.savings) || 0) + (Number(a.telecomBalance) || 0) + (Number(a.superShopBalance) || 0);
+          const valB = (Number(b.balance) || 0) + (Number(b.savings) || 0) + (Number(b.telecomBalance) || 0) + (Number(b.superShopBalance) || 0);
+          return valB - valA;
+        }
+      });
+  }, [users, samityMetrics, generalMemberFilterTab, fineSubTab, generalMemberSearch, memberSortOrder, lateFineCurMonthIdx]);
 
   const handleCollectMemberLateFine = async (
     member: User,
@@ -1956,66 +2265,21 @@ export function AdminSamitySection(props: any) {
 
               {/* 3. 10-Section Member Category & Status Filter Hub (2 compact rows × 5 columns) */}
               {(() => {
-                const isSubAdminUser = (u: any) => Boolean(
-                  u.role === 'sub_admin' ||
-                  u.role === 'admin' ||
-                  (Array.isArray(u.subAdminPermissions) && u.subAdminPermissions.length > 0) ||
-                  u.isSubAdmin === true
-                );
-
-                const isOwnerUser = (u: any) => getSamityMemberTier(u) === 'owner';
-                const isShareholderUser = (u: any) => getSamityMemberTier(u) === 'shareholder';
-                const isInvestorUser = (u: any) => getSamityMemberTier(u) === 'investor';
-                const isSupporterUser = (u: any) => getSamityMemberTier(u) === 'supporter';
-
-                const isGeneralUser = (u: any) => Boolean(
-                  getSamityMemberTier(u) === 'regular' &&
-                  u.role !== 'admin' &&
-                  u.role !== 'sub_admin'
-                );
-
-                const isSamityMemberUser = (u: any) => isRegisteredSamityInvestor(u);
-                const isSwitchOffUser = (u: any) => isSamitySwitchOff(u);
-                const currentYearNow = new Date().getFullYear();
-                const currentMonthIdxNow = new Date().getMonth();
-                const currentMonthIdNow = SAMITY_MONTHS[currentMonthIdxNow]?.id || 'jan';
-
-                const isPaidCurrentMonthUser = (u: any) => {
-                  if (!isSamityMemberUser(u)) return false;
-                  if (isSwitchOffUser(u)) return false;
-                  return isUserMonthPaid(u, currentYearNow, currentMonthIdNow, currentMonthIdxNow);
-                };
-
-                const isDueCurrentMonthUser = (u: any) => {
-                  if (!isSamityMemberUser(u)) return false;
-                  if (isSwitchOffUser(u)) return false;
-                  return !isUserMonthPaid(u, currentYearNow, currentMonthIdNow, currentMonthIdxNow);
-                };
-
-                const isResetRequestedUser = (u: any) => Boolean(
-                  u.appLockResetRequested === true ||
-                  u.appLockResetStatus === 'pending' ||
-                  u.forgotPinRequested === true ||
-                  u.pinResetRequested === true ||
-                  (u.isAppLocked && (u.appLockResetStatus === 'pending' || u.appLockResetRequested === true))
-                );
-
-                const subAdminUsers = users.filter(isSubAdminUser);
-                const ownerUsers = users.filter(isOwnerUser);
-                const samityShareholderUsers = users.filter(isShareholderUser);
-                const investorUsers = users.filter(isInvestorUser);
-                const supporterUsers = users.filter(isSupporterUser);
-                const generalAppUsers = users.filter(isGeneralUser);
-                const switchOffUsers = users.filter(isSwitchOffUser);
-                const paidCurrentMonthUsers = users.filter(isPaidCurrentMonthUser);
-                const dueCurrentMonthUsers = users.filter(isDueCurrentMonthUser);
-                const appLockResetUsers = users.filter(isResetRequestedUser);
-
-                const fineMetricsList = users.map((u: any) => ({ u, fine: computeLateFineForMember(u) }));
-                const dueFineMembersCount = fineMetricsList.filter((x) => x.fine.hasDueFine).length;
-                const paidFineMembersCount = fineMetricsList.filter((x) => x.fine.hasPaidFine).length;
-                const totalDueFineHub = fineMetricsList.reduce((s, x) => s + x.fine.dueFine, 0);
-                const totalPaidFineHub = fineMetricsList.reduce((s, x) => s + x.fine.paidFineTotal, 0);
+                const {
+                  ownerUsers,
+                  samityShareholderUsers,
+                  investorUsers,
+                  supporterUsers,
+                  generalAppUsers,
+                  switchOffUsers,
+                  paidCurrentMonthUsers,
+                  dueCurrentMonthUsers,
+                  appLockResetUsers,
+                  dueFineMembersCount,
+                  paidFineMembersCount,
+                  totalDueFineHub,
+                  totalPaidFineHub
+                } = samityMetrics;
 
                 return (
                   <div className="bg-white px-2 py-2 sm:px-3 sm:py-2.5 text-slate-900 space-y-1.5 border-t border-emerald-200">
@@ -2477,46 +2741,34 @@ export function AdminSamitySection(props: any) {
 
             {/* Filter and Search Section for Directory */}
             {(() => {
-              const isSamityMemberUser = (u: any) => isRegisteredSamityInvestor(u);
-
-              const samityMembersOnly = users.filter(isSamityMemberUser);
-              const samityRegisteredCount = samityMembersOnly.length;
-              const generalAppCount = users.filter(u => !isSamityMemberUser(u) && u.samityStatus !== 'pending' && u.approved !== false).length;
-              const samityPendingCount = users.filter(u => u.samityStatus === 'pending' || u.approved === false).length;
-
-              let totalSamityDepositAll = 0;
-              let totalRegularSavingsAll = 0;
-              let totalExtraInvestAll = 0;
-              let totalSamityDueFineBar = 0;
-              let totalSamityUnpaidInstallmentBar = 0;
-              let totalSamityDueFineMembersBar = 0;
-
-              samityMembersOnly.forEach((u) => {
-                const s = getMemberSamitySummary(u, appConfig);
-                totalSamityDepositAll += s.totalDepositWithInvest;
-                totalRegularSavingsAll += s.regularSavingsOnly;
-                totalExtraInvestAll += s.totalExtraInvest;
-                totalSamityDueFineBar += s.totalDueFine;
-                totalSamityUnpaidInstallmentBar += s.unpaidInstallmentTotal;
-                if (s.totalDueFine > 0) totalSamityDueFineMembersBar += 1;
-              });
+              const {
+                samityRegisteredCount,
+                generalAppCount,
+                samityPendingCount,
+                totalSamityDepositAll,
+                totalRegularSavingsAll,
+                totalExtraInvestAll,
+                totalSamityDueFineBar,
+                totalSamityUnpaidInstallmentBar,
+                totalSamityDueFineMembersBar
+              } = samityMetrics;
 
               return (
-                <div className="bg-white border border-slate-150 rounded-3xl p-3.5 sm:p-4.5 space-y-3.5 pb-12">
+                <div className="bg-white border border-slate-150 rounded-3xl p-2.5 sm:p-4.5 space-y-3 pb-12 overflow-x-hidden w-full min-w-0">
 
                   {/* 2-Column Samity Balance Summary: Left Green (Total Deposit with Invest) | Right Red (Overdue & Late Fine 1 BDT/1000/day after 15th) */}
-                  <div className="grid grid-cols-2 gap-2.5">
-                    <div className="rounded-2xl border-2 border-emerald-300 bg-gradient-to-br from-emerald-50 via-white to-teal-50/70 p-2.5 sm:p-3 shadow-2xs flex flex-col justify-between">
-                      <div className="flex items-center justify-between gap-1">
-                        <span className="text-[10px] sm:text-[11px] font-black text-emerald-900 leading-tight">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 min-w-0">
+                    <div className="rounded-2xl border-2 border-emerald-300 bg-gradient-to-br from-emerald-50 via-white to-teal-50/70 p-2.5 sm:p-3 shadow-2xs flex flex-col justify-between min-w-0 overflow-hidden">
+                      <div className="flex items-start justify-between gap-1.5 flex-wrap">
+                        <span className="text-[10.5px] sm:text-[11px] font-black text-emerald-900 leading-tight min-w-0">
                           💚 সমিতির মোট জমা (ইনভেস্ট সহ)
                         </span>
                         <span className="text-[8.5px] font-black bg-emerald-600 text-white px-1.5 py-0.5 rounded-md shrink-0">
                           {samityRegisteredCount} জন
                         </span>
                       </div>
-                      <div className="mt-1.5">
-                        <div className="text-base sm:text-xl font-black font-mono tabular-nums text-emerald-950 tracking-tight">
+                      <div className="mt-1.5 min-w-0">
+                        <div className="text-lg sm:text-xl font-black font-mono tabular-nums text-emerald-950 tracking-tight break-all">
                           ৳{totalSamityDepositAll.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                         </div>
                         <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[9.5px] font-bold text-emerald-800">
@@ -2530,18 +2782,18 @@ export function AdminSamitySection(props: any) {
                     <button
                       type="button"
                       onClick={() => setGeneralMemberFilterTab('late_fines')}
-                      className="text-left rounded-2xl border-2 border-rose-300 bg-gradient-to-br from-rose-50 via-white to-red-50/80 hover:border-rose-400 p-2.5 sm:p-3 shadow-2xs transition cursor-pointer flex flex-col justify-between"
+                      className="text-left rounded-2xl border-2 border-rose-300 bg-gradient-to-br from-rose-50 via-white to-red-50/80 hover:border-rose-400 p-2.5 sm:p-3 shadow-2xs transition cursor-pointer flex flex-col justify-between min-w-0 overflow-hidden"
                     >
-                      <div className="flex items-center justify-between gap-1">
-                        <span className="text-[10px] sm:text-[11px] font-black text-rose-900 leading-tight">
+                      <div className="flex items-start justify-between gap-1.5 flex-wrap">
+                        <span className="text-[10.5px] sm:text-[11px] font-black text-rose-900 leading-tight min-w-0">
                           ⚠️ বকেয়া ও বিলম্ব জরিমানা
                         </span>
                         <span className="text-[8.5px] font-black bg-rose-600 text-white px-1.5 py-0.5 rounded-md shrink-0">
                           হাজারে ৳{Math.max(1, Number(appConfig?.lateFineAmount) || 1)}/দিন
                         </span>
                       </div>
-                      <div className="mt-1.5">
-                        <div className="text-base sm:text-xl font-black font-mono tabular-nums text-rose-700 tracking-tight">
+                      <div className="mt-1.5 min-w-0">
+                        <div className="text-lg sm:text-xl font-black font-mono tabular-nums text-rose-700 tracking-tight break-all">
                           ৳{totalSamityDueFineBar.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                         </div>
                         <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[9.5px] font-bold text-rose-800">
@@ -2549,7 +2801,7 @@ export function AdminSamitySection(props: any) {
                           <span>•</span>
                           <span>বকেয়া কিস্তি: ৳{totalSamityUnpaidInstallmentBar.toLocaleString('en-US')}</span>
                         </div>
-                        <p className="text-[8.5px] font-extrabold text-rose-600 mt-0.5">
+                        <p className="text-[8.5px] font-extrabold text-rose-600 mt-0.5 leading-snug">
                           ১৫ তারিখের ভিতরে পরিশোধ বাধ্যতামূলক • জরিমানা তালিকা দেখতে ক্লিক করুন →
                         </p>
                       </div>
@@ -2600,178 +2852,17 @@ export function AdminSamitySection(props: any) {
                   {/* Members Grid/List */}
                   <div className="space-y-2">
                     {(() => {
-                      const isSubAdminUser = (u: any) => Boolean(
-                        u.role === 'sub_admin' ||
-                        u.role === 'admin' ||
-                        (Array.isArray(u.subAdminPermissions) && u.subAdminPermissions.length > 0) ||
-                        u.isSubAdmin === true
-                      );
-
-                      const isOwnerUser = (u: any) => getSamityMemberTier(u) === 'owner';
-                      const isShareholderUser = (u: any) => getSamityMemberTier(u) === 'shareholder';
-                      const isInvestorUser = (u: any) => getSamityMemberTier(u) === 'investor';
-                      const isSupporterUser = (u: any) => getSamityMemberTier(u) === 'supporter';
-
-                      const isGeneralUser = (u: any) => Boolean(
-                        getSamityMemberTier(u) === 'regular' &&
-                        u.role !== 'admin' &&
-                        u.role !== 'sub_admin'
-                      );
-
                       const isSamityMemberUser = (u: any) => isRegisteredSamityInvestor(u);
-
-                      const isSwitchOffUser = (u: any) => isSamitySwitchOff(u);
-
-                      const isSwitchOnUser = (u: any) => isSamitySwitchOn(u);
-
-                      const currentMonthNumber = new Date().getMonth() + 1;
-
-                      const getPaidMonthsCountForUser = (u: any) => {
-                        if (Array.isArray(u.samityPaidMonths) && u.samityPaidMonths.length > 0) {
-                          return getUniquePaidMonthsCount(u.samityPaidMonths, u.savings, u.monthlySavingsTarget);
-                        }
-                        const monthlyRate = Number(u.monthlySavingsTarget) || (isOwnerUser(u) ? 5000 : isShareholderUser(u) ? 3000 : isInvestorUser(u) ? 2000 : isSupporterUser(u) ? 1000 : 1000);
-                        const savings = Number(u.savings) || Number(u.dpsBalance) || 0;
-                        return Math.floor(savings / monthlyRate);
-                      };
-
-                      const isPaidCurrentMonthUser = (u: any) => {
-                        if (!isSamityMemberUser(u)) return false;
-                        if (isSwitchOffUser(u)) return false;
-                        const paidCount = getPaidMonthsCountForUser(u);
-                        return paidCount >= currentMonthNumber;
-                      };
-
-                      const isDueCurrentMonthUser = (u: any) => {
-                        if (!isSamityMemberUser(u)) return false;
-                        if (isSwitchOffUser(u)) return false;
-                        const paidCount = getPaidMonthsCountForUser(u);
-                        return paidCount < currentMonthNumber;
-                      };
-
-                      const isResetRequestedUser = (u: any) => Boolean(
-                        u.appLockResetRequested === true ||
-                        u.appLockResetStatus === 'pending' ||
-                        u.forgotPinRequested === true ||
-                        u.pinResetRequested === true ||
-                        (u.isAppLocked && (u.appLockResetStatus === 'pending' || u.appLockResetRequested === true))
-                      );
-
-                      const totalSwitchOffRefundAmount = users
-                        .filter(isSwitchOffUser)
-                        .reduce((sum, u) => sum + (Number(u.savings) || 0) + (Number(u.samityBalance) || 0), 0);
-
-                      const fineMapByUid: Record<string, ReturnType<typeof computeLateFineForMember>> = {};
-                      let totalDueFineAll = 0;
-                      let totalPaidFineAll = 0;
-                      let dueFineCountAll = 0;
-                      let paidFineCountAll = 0;
-                      let allFineCountAll = 0;
-                      users.forEach((u) => {
-                        const fm = computeLateFineForMember(u);
-                        fineMapByUid[u.uid] = fm;
-                        if (fm.hasDueFine) {
-                          totalDueFineAll += fm.dueFine;
-                          dueFineCountAll += 1;
-                        }
-                        if (fm.hasPaidFine) {
-                          totalPaidFineAll += fm.paidFineTotal;
-                          paidFineCountAll += 1;
-                        }
-                        if (fm.hasDueFine || fm.hasPaidFine) {
-                          allFineCountAll += 1;
-                        }
-                      });
-
-                      const filtered = users
-                        .filter((u) => {
-                          if (
-                            u.uid === 'admin_master' ||
-                            u.phone === '+8801111222233' ||
-                            u.name === 'Bangladesh BNB Administrator' ||
-                            (u as any).isArchivedDuplicate === true ||
-                            (u as any).status === 'archived_duplicate'
-                          ) {
-                            return false;
-                          }
-                          const isSubAdmin = isSubAdminUser(u);
-                          const isOwner = isOwnerUser(u);
-                          const isShareholder = isShareholderUser(u);
-                          const isInvestor = isInvestorUser(u);
-                          const isSupporter = isSupporterUser(u);
-                          const isGeneral = isGeneralUser(u);
-                          const isSamity = isSamityMemberUser(u);
-                          const isSwOff = isSwitchOffUser(u);
-                          const isSwOn = isSwitchOnUser(u);
-                          const isPaidCur = isPaidCurrentMonthUser(u);
-                          const isDueCur = isDueCurrentMonthUser(u);
-                          const isResetReq = isResetRequestedUser(u);
-                          const fm = fineMapByUid[u.uid];
-
-                          if (generalMemberFilterTab === 'reset_requests' && !isResetReq) return false;
-                          if (generalMemberFilterTab === 'switch_off' && !isSwOff) return false;
-                          if (generalMemberFilterTab === 'switch_on' && !isSwOn) return false;
-                          if (generalMemberFilterTab === 'sub_admin' && !isSubAdmin) return false;
-                          if (generalMemberFilterTab === 'owner' && !isOwner) return false;
-                          if (generalMemberFilterTab === 'shareholder' && !isShareholder) return false;
-                          if (generalMemberFilterTab === 'investor' && !isInvestor) return false;
-                          if (generalMemberFilterTab === 'supporter' && !isSupporter) return false;
-                          if (generalMemberFilterTab === 'general' && !isGeneral) return false;
-                          if (generalMemberFilterTab === 'samity' && !isSamity) return false;
-                          if (generalMemberFilterTab === 'paid_current_month' && !isPaidCur) return false;
-                          if (generalMemberFilterTab === 'due_current_month' && !isDueCur) return false;
-                          if (generalMemberFilterTab === 'late_fines') {
-                            if (fineSubTab === 'due' && !fm?.hasDueFine) return false;
-                            if (fineSubTab === 'paid' && !fm?.hasPaidFine) return false;
-                            if (fineSubTab === 'all' && !(fm?.hasDueFine || fm?.hasPaidFine)) return false;
-                          }
-
-                          if (!generalMemberSearch.trim()) return true;
-                          const q = generalMemberSearch.toLowerCase();
-                          return (
-                            (u.name || '').toLowerCase().includes(q) ||
-                            (u.phone || '').includes(q) ||
-                            (u.email || '').toLowerCase().includes(q) ||
-                            (u.memberId || '').toLowerCase().includes(q)
-                          );
-                        })
-                        .sort((a, b) => {
-                          if (generalMemberFilterTab === 'late_fines') {
-                            const fa = fineMapByUid[a.uid];
-                            const fb = fineMapByUid[b.uid];
-                            const scoreA = fineSubTab === 'paid' ? (fa?.paidFineTotal || 0) : (fa?.dueFine || 0) + (fa?.paidFineTotal || 0);
-                            const scoreB = fineSubTab === 'paid' ? (fb?.paidFineTotal || 0) : (fb?.dueFine || 0) + (fb?.paidFineTotal || 0);
-                            if (scoreB !== scoreA) return scoreB - scoreA;
-                          }
-                          const isAdminA = isOfficialAdminEmail(a.email);
-                          const isAdminB = isOfficialAdminEmail(b.email);
-
-                          if (memberSortOrder === 'id_asc') {
-                            if (isAdminA && !isAdminB) return -1;
-                            if (!isAdminA && isAdminB) return 1;
-                            const numA = parseInt((a.memberId || '').replace(/\D/g, ''), 10) || 99999999;
-                            const numB = parseInt((b.memberId || '').replace(/\D/g, ''), 10) || 99999999;
-                            if (numA !== numB) return numA - numB;
-                            return getUserCreationTimestampMs(a, a.uid) - getUserCreationTimestampMs(b, b.uid);
-                          } else if (memberSortOrder === 'id_desc') {
-                            if (isAdminA && !isAdminB) return -1;
-                            if (!isAdminA && isAdminB) return 1;
-                            const numA = parseInt((a.memberId || '').replace(/\D/g, ''), 10) || 0;
-                            const numB = parseInt((b.memberId || '').replace(/\D/g, ''), 10) || 0;
-                            if (numA !== numB) return numB - numA;
-                            return getUserCreationTimestampMs(b, b.uid) - getUserCreationTimestampMs(a, a.uid);
-                          } else if (memberSortOrder === 'newest') {
-                            const timeA = getUserCreationTimestampMs(a, a.uid);
-                            const timeB = getUserCreationTimestampMs(b, b.uid);
-                            const safeA = timeA === Number.MAX_SAFE_INTEGER ? 0 : timeA;
-                            const safeB = timeB === Number.MAX_SAFE_INTEGER ? 0 : timeB;
-                            return safeB - safeA;
-                          } else {
-                            const valA = (Number(a.balance) || 0) + (Number(a.savings) || 0) + (Number(a.telecomBalance) || 0) + (Number(a.superShopBalance) || 0);
-                            const valB = (Number(b.balance) || 0) + (Number(b.savings) || 0) + (Number(b.telecomBalance) || 0) + (Number(b.superShopBalance) || 0);
-                            return valB - valA;
-                          }
-                        });
+                      const {
+                        totalSwitchOffRefundAmount,
+                        fineMapByUid,
+                        totalDueFineHub: totalDueFineAll,
+                        totalPaidFineHub: totalPaidFineAll,
+                        dueFineMembersCount: dueFineCountAll,
+                        paidFineMembersCount: paidFineCountAll,
+                        allFineCountAll
+                      } = samityMetrics;
+                      const filtered = filteredMembersList;
 
                       return (
                         <div className="space-y-3">
@@ -2975,8 +3066,8 @@ export function AdminSamitySection(props: any) {
                           )}
 
                           <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 sm:gap-3">
-                          {filtered.map((u, idx) => {
-                            const isAgentUser = Boolean(u.role === 'agent' || (u as any).isAgent || (u as any).agentApproved || adminAgentRequests.some(r => r.phone === u.phone && r.status === 'approved'));
+                          {filtered.slice(0, visibleMemberLimit).map((u, idx) => {
+                            const isAgentUser = Boolean(u.role === 'agent' || (u as any).isAgent || (u as any).agentApproved || (u.phone && approvedAgentPhoneSet.has(String(u.phone))));
                             const isSamityUser = isSamityMemberUser(u);
                             const isPendingUser = u.samityStatus === 'pending' || u.approved === false;
 
@@ -3001,11 +3092,11 @@ export function AdminSamitySection(props: any) {
                             return (
                               <div 
                                 key={`${u.uid}-${idx}`} 
-                                className={`rounded-2xl p-2.5 sm:p-3 transition-all duration-150 flex flex-col justify-between gap-2 ${cardTheme}`}
+                                className={`rounded-2xl p-2.5 sm:p-3 transition-all duration-150 flex flex-col justify-between gap-2 min-w-0 overflow-hidden ${cardTheme}`}
                               >
                                 {/* Top Header Info */}
-                                <div className="flex items-start justify-between gap-2">
-                                  <div className="flex items-center gap-2.5 min-w-0">
+                                <div className="flex items-start justify-between gap-2 min-w-0">
+                                  <div className="flex items-start gap-2 min-w-0 flex-1">
                                     {/* Avatar */}
                                     <div className={`w-8 h-8 sm:w-9 sm:h-9 rounded-xl border flex items-center justify-center font-black text-xs shrink-0 overflow-hidden ${avatarTheme}`}>
                                       {u.profilePic ? (
@@ -3014,9 +3105,9 @@ export function AdminSamitySection(props: any) {
                                         (u.name || 'M').charAt(0).toUpperCase()
                                       )}
                                     </div>
-                                    <div className="min-w-0 text-left">
-                                      <h4 className="font-black text-xs sm:text-sm text-slate-900 leading-tight truncate">{u.name || u.phone || u.memberId || 'সম্মানিত সদস্য'}</h4>
-                                      <span className="text-[10px] text-slate-600 font-extrabold font-mono block tracking-tight mt-0.5">{u.phone}</span>
+                                    <div className="min-w-0 flex-1 text-left">
+                                      <h4 className="font-black text-xs sm:text-sm text-slate-900 leading-tight break-words">{u.name || u.phone || u.memberId || 'সম্মানিত সদস্য'}</h4>
+                                      <span className="text-[10px] text-slate-600 font-extrabold font-mono block tracking-tight mt-0.5 break-all">{u.phone}</span>
                                       
                                       {/* Membership Type & GPS Badges */}
                                       <div className="mt-0.5 flex flex-wrap items-center gap-1">
@@ -3093,28 +3184,30 @@ export function AdminSamitySection(props: any) {
                                           const latNum = Number(u.latitude || (u as any).lat);
                                           const lngNum = Number(u.longitude || (u as any).lng);
                                           const isOldDefaultDhaka = Math.abs(latNum - 23.8103) < 0.0001 && Math.abs(lngNum - 90.4125) < 0.0001;
-                                          const locText = u.fullAddress || (u as any).lastLocation;
+                                          if (!Number.isFinite(latNum) || !Number.isFinite(lngNum) || isOldDefaultDhaka) {
+                                            return null;
+                                          }
+                                          const rawLoc = typeof (u as any).lastLocation === 'string'
+                                            ? (u as any).lastLocation
+                                            : (u as any).lastLocation?.address;
+                                          const locText = sanitizeLocationText(u.fullAddress || rawLoc || '');
 
                                           return (
-                                            <div className="flex flex-col gap-0.5">
-                                              <span className={`text-[8.5px] font-mono font-black px-1.5 py-0.5 rounded inline-flex items-center gap-1 border shadow-2xs ${
-                                                isOldDefaultDhaka 
-                                                  ? 'bg-amber-50 text-amber-800 border-amber-300' 
-                                                  : 'bg-emerald-50 text-emerald-850 border-emerald-300'
-                                              }`}>
-                                                <span>{isOldDefaultDhaka ? '📍' : '🟢'}</span> 
-                                                <span className="font-extrabold">{latNum.toFixed(6)}, {lngNum.toFixed(6)}</span>
+                                            <div className="flex flex-col gap-0.5 max-w-full min-w-0">
+                                              <span className="text-[8.5px] font-mono font-black px-1.5 py-0.5 rounded inline-flex flex-wrap items-center gap-x-1 gap-y-0.5 border shadow-2xs bg-emerald-50 text-emerald-900 border-emerald-300 max-w-full">
+                                                <span>🟢</span>
+                                                <span className="font-extrabold break-all">{latNum.toFixed(5)}, {lngNum.toFixed(5)}</span>
                                                 <a
-                                                  href={`https://www.google.com/maps/search/?api=1&query=${latNum},${lngNum}`}
+                                                  href={`https://www.google.com/maps?q=${latNum},${lngNum}`}
                                                   target="_blank"
                                                   rel="noopener noreferrer"
-                                                  className="text-teal-700 hover:underline font-black ml-0.5"
+                                                  className="text-teal-700 hover:underline font-black shrink-0"
                                                 >
-                                                  (গুগল ম্যাপে ↗)
+                                                  (ম্যাপে ↗)
                                                 </a>
                                               </span>
-                                              {locText && !isOldDefaultDhaka && (
-                                                <span className="text-[8px] font-bold text-slate-600 truncate max-w-[200px]">
+                                              {locText && (
+                                                <span className="text-[8.5px] font-bold text-slate-600 break-words leading-snug max-w-full">
                                                   📍 {locText}
                                                 </span>
                                               )}
@@ -3450,8 +3543,8 @@ export function AdminSamitySection(props: any) {
                                     </div>
                                   </div>
 
-                                  <div className="flex items-center justify-between gap-1 text-[10px] pt-1 border-t border-emerald-100">
-                                    <div className="flex items-center gap-1.5 min-w-0">
+                                  <div className="flex items-center justify-between flex-wrap gap-1.5 text-[10px] pt-1 border-t border-emerald-100 min-w-0">
+                                    <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
                                       <span className="text-slate-600 font-bold shrink-0">🔒 লাস্ট লক পাসওয়ার্ড:</span>
                                       {u.appLockCode ? (
                                         <span className="font-mono font-black text-emerald-900 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200 truncate">
@@ -3530,6 +3623,24 @@ export function AdminSamitySection(props: any) {
                             );
                           })}
                           </div>
+                          {filtered.length > visibleMemberLimit && (
+                            <div className="flex items-center justify-center gap-2 pt-3">
+                              <button
+                                type="button"
+                                onClick={() => setVisibleMemberLimit((prev) => prev + 40)}
+                                className="px-4 py-2 bg-[#007a5e] hover:bg-[#00664e] text-white text-xs font-black rounded-xl transition cursor-pointer shadow-xs"
+                              >
+                                আরও সদস্য দেখুন ({Math.min(40, filtered.length - visibleMemberLimit)} / বাকি {filtered.length - visibleMemberLimit} জন)
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setVisibleMemberLimit(filtered.length)}
+                                className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl border border-slate-200 transition cursor-pointer"
+                              >
+                                সব দেখুন ({filtered.length})
+                              </button>
+                            </div>
+                          )}
                             </>
                           )}
                         </div>

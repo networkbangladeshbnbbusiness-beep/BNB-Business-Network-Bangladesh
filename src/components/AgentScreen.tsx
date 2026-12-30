@@ -175,6 +175,7 @@ interface AgentScreenProps {
   };
   onBack: () => void;
   appConfig?: any;
+  publicMode?: boolean;
 }
 
 const AGENT_APPLICATION_FEE = 100;
@@ -222,7 +223,7 @@ interface Agent {
   approvalStatus?: 'approved' | 'pending' | 'rejected';
 }
 
-export default function AgentScreen({ user, onBack, appConfig }: AgentScreenProps) {
+export default function AgentScreen({ user, onBack, appConfig, publicMode = false }: AgentScreenProps) {
   const [lang, setLang] = useState<'bn' | 'en'>('bn');
   const [activeTab, setActiveTab] = useState<'map' | 'apply' | 'my-applications' | 'profile' | 'agent-dash'>('map');
   const [mapType, setMapType] = useState<'world' | 'bangladesh'>('world');
@@ -260,7 +261,7 @@ export default function AgentScreen({ user, onBack, appConfig }: AgentScreenProp
   }, [user.photoURL, user.photoUrl, user.profilePic, user.img, user.avatar]);
 
   useEffect(() => {
-    if (!user?.uid) return;
+    if (publicMode || !user?.uid) return;
     const unsubUser = onSnapshot(
       doc(db, 'users', user.uid),
       (snap) => {
@@ -1401,8 +1402,10 @@ const assignUniqueAgentCoordinates = (list: Agent[]): Agent[] => {
 
       setAgentsList(fetchedAgentsList);
 
-      // Match current logged in user
-      const matched = fetchedAgentsList.find((a) => a.phone === user.phone || a.id === user.uid);
+      // Match current logged in user (skip in public pre-login view)
+      const matched = !publicMode && (user?.phone || user?.uid)
+        ? fetchedAgentsList.find((a) => (user.phone && a.phone === user.phone) || (user.uid && a.id === user.uid))
+        : undefined;
       if (matched) {
         setMyAgentProfile(matched);
         setDashName(matched.name);
@@ -1448,10 +1451,14 @@ const assignUniqueAgentCoordinates = (list: Agent[]): Agent[] => {
 
   // Auto fetch address when applicant opens application tab
   useEffect(() => {
-    if (activeTab === 'apply' && (!district || !areaName)) {
+    if (publicMode && activeTab !== 'map') {
+      setActiveTab('map');
+      return;
+    }
+    if (!publicMode && activeTab === 'apply' && (!district || !areaName)) {
       handleAutoFetchAddress();
     }
-  }, [activeTab]);
+  }, [activeTab, publicMode]);
 
   // Fetch submitted applications for the current user
   const fetchMyApplications = async () => {
@@ -1777,10 +1784,10 @@ const assignUniqueAgentCoordinates = (list: Agent[]): Agent[] => {
   };
 
   useEffect(() => {
-    if (activeTab === 'my-applications') {
+    if (!publicMode && activeTab === 'my-applications') {
       fetchMyApplications();
     }
-  }, [activeTab]);
+  }, [activeTab, publicMode]);
 
   // Reverse Geocoding Coordinates to District & Area/Thana
   const fetchAddressFromCoords = async (latitude: number, longitude: number) => {
@@ -2869,7 +2876,7 @@ const assignUniqueAgentCoordinates = (list: Agent[]): Agent[] => {
       )}
 
       {/* ================= DEDICATED FULL-SCREEN AGENT APPLICATION PAGE ================= */}
-      {activeTab === 'apply' && (
+      {!publicMode && activeTab === 'apply' && (
         <div className="min-h-screen bg-[#F5F8F6] text-slate-800 flex flex-col animate-fade-in">
           {/* Sticky Top Navigation Bar */}
           <div className="sticky top-0 z-40 bg-gradient-to-r from-[#0b6623] via-[#005a36] to-[#004d1a] text-white px-4 pt-safe pb-3 shadow-md flex items-center justify-between gap-2">
@@ -3420,7 +3427,8 @@ const assignUniqueAgentCoordinates = (list: Agent[]): Agent[] => {
 
 
 
-            {/* ================= AGENT APPLICATION NAVIGATION BUTTON CARD (Opens Dedicated Full-Screen Page) ================= */}
+            {/* ================= AGENT APPLICATION NAVIGATION BUTTON CARD (Hidden in public pre-login view) ================= */}
+            {!publicMode && (
             <div className="bg-white border border-slate-150 rounded-3xl p-4 shadow-3xs transition-all duration-250">
               <button
                 type="button"
@@ -3450,6 +3458,7 @@ const assignUniqueAgentCoordinates = (list: Agent[]): Agent[] => {
                 </div>
               </button>
             </div>
+            )}
 
             {/* ================= SEARCH & FILTERS (Clean, Simple & Professional) ================= */}
             <div className="space-y-2.5">
@@ -3726,7 +3735,7 @@ const assignUniqueAgentCoordinates = (list: Agent[]): Agent[] => {
 
 
         {/* TAB 3: USER SUBMITTED APPLICATIONS */}
-        {activeTab === 'my-applications' && (
+        {!publicMode && activeTab === 'my-applications' && (
           <div className="space-y-4 animate-fade-in text-left">
             <div className="bg-white border border-slate-150 rounded-2.5xl p-4 shadow-3xs">
               <h2 className="text-xs font-black text-slate-800 uppercase tracking-wider mb-1 flex items-center gap-1.5 border-b pb-2">
@@ -3847,7 +3856,7 @@ const assignUniqueAgentCoordinates = (list: Agent[]): Agent[] => {
         )}
 
         {/* TAB 4: MOCK AGENT PROFILE */}
-        {activeTab === 'profile' && (
+        {!publicMode && activeTab === 'profile' && (
           <div className="space-y-4 animate-fade-in text-left">
             <div className="bg-white border border-slate-150 rounded-2.5xl p-5 shadow-3xs space-y-4">
               <h2 className="text-xs font-black text-slate-800 uppercase tracking-widest border-b pb-2 flex items-center gap-1.5">
@@ -4371,15 +4380,15 @@ const assignUniqueAgentCoordinates = (list: Agent[]): Agent[] => {
       {/* ================= STICKY BOTTOM TABS FOOTER (Hidden when dedicated Full-Screen Apply page is open) ================= */}
       {activeTab !== 'apply' && (
       <footer className="fixed bottom-0 left-0 right-0 bg-white border-t border-slate-150 py-1.5 z-40 max-w-lg mx-auto shadow-md">
-        <div className="grid grid-cols-4 gap-1 text-center">
-          {/* Tab 1: হোম */}
+        <div className={`grid ${publicMode ? 'grid-cols-2' : 'grid-cols-4'} gap-1 text-center`}>
+          {/* Tab 1: হোম / লগইন */}
           <button 
             type="button"
             onClick={onBack}
             className="flex flex-col items-center justify-center text-slate-450 hover:text-slate-800 cursor-pointer text-center"
           >
             <span className="text-lg">🏡</span>
-            <span className="text-[9px] font-bold font-sans tracking-tight mt-0.5">হোম</span>
+            <span className="text-[9px] font-bold font-sans tracking-tight mt-0.5">{publicMode ? 'লগইন পেজ' : 'হোম'}</span>
           </button>
 
           {/* Tab 2: এজেন্ট ম্যাপ (HIGHLIGHTED Tab) */}
@@ -4392,25 +4401,29 @@ const assignUniqueAgentCoordinates = (list: Agent[]): Agent[] => {
             <span className="text-[9px] font-bold font-sans tracking-tight mt-0.5">এজেন্ট ম্যাপ</span>
           </button>
 
-          {/* Tab 3: আমার আবেদন */}
-          <button 
-            type="button"
-            onClick={() => setActiveTab('my-applications')}
-            className={`flex flex-col items-center justify-center cursor-pointer text-center ${activeTab === 'my-applications' ? 'text-[#0D9488]' : 'text-slate-450 hover:text-slate-850'}`}
-          >
-            <FileText className={`w-4.5 h-4.5 ${activeTab === 'my-applications' ? 'text-[#0D9488]' : 'text-slate-450'}`} />
-            <span className="text-[9px] font-bold font-sans tracking-tight mt-0.5">আমার আবেদন</span>
-          </button>
+          {!publicMode && (
+            <>
+              {/* Tab 3: আমার আবেদন */}
+              <button 
+                type="button"
+                onClick={() => setActiveTab('my-applications')}
+                className={`flex flex-col items-center justify-center cursor-pointer text-center ${activeTab === 'my-applications' ? 'text-[#0D9488]' : 'text-slate-450 hover:text-slate-850'}`}
+              >
+                <FileText className={`w-4.5 h-4.5 ${activeTab === 'my-applications' ? 'text-[#0D9488]' : 'text-slate-450'}`} />
+                <span className="text-[9px] font-bold font-sans tracking-tight mt-0.5">আমার আবেদন</span>
+              </button>
 
-          {/* Tab 4: প্রোফাইল */}
-          <button 
-            type="button"
-            onClick={() => setActiveTab('profile')}
-            className={`flex flex-col items-center justify-center cursor-pointer text-center ${activeTab === 'profile' ? 'text-[#0D9488]' : 'text-slate-450 hover:text-slate-850'}`}
-          >
-            <User className={`w-4.5 h-4.5 ${activeTab === 'profile' ? 'text-[#0D9488]' : 'text-slate-450'}`} />
-            <span className="text-[9px] font-bold font-sans tracking-tight mt-0.5">প্রোফাইল</span>
-          </button>
+              {/* Tab 4: প্রোফাইল */}
+              <button 
+                type="button"
+                onClick={() => setActiveTab('profile')}
+                className={`flex flex-col items-center justify-center cursor-pointer text-center ${activeTab === 'profile' ? 'text-[#0D9488]' : 'text-slate-450 hover:text-slate-850'}`}
+              >
+                <User className={`w-4.5 h-4.5 ${activeTab === 'profile' ? 'text-[#0D9488]' : 'text-slate-450'}`} />
+                <span className="text-[9px] font-bold font-sans tracking-tight mt-0.5">প্রোফাইল</span>
+              </button>
+            </>
+          )}
         </div>
       </footer>
       )}

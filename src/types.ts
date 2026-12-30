@@ -23,9 +23,12 @@ export interface User {
   password?: string; // Account security password (entered on initial / fresh login)
   pin: string; // Stored PIN (e.g., 4-digit number)
   pinSet?: boolean;
-  activeSessionToken?: string; // Single active device session token
+  activeSessionToken?: string; // Active device session token (up to 5 simultaneous devices)
   activeSessionDeviceId?: string; // Unique ID of active device
-  activeSessionCount?: number; // 1 when active on a device, 0 when logged out / released
+  activeSessionCount?: number; // Number of active devices (max 5)
+  primaryDeviceId?: string; // First logged-in (Main/Primary) device ID
+  isPrimaryDevice?: boolean; // Whether the current device is the Main (Primary) device
+  loginMethodOverride?: 'default' | 'otp' | 'password' | 'both'; // Per-member Admin login policy override
   isPendingPin?: boolean;
   role: 'user' | 'admin' | 'sub_admin' | 'agent';
   subAdminPermissions?: string[]; // Array of permitted section IDs in Admin Panel
@@ -468,6 +471,16 @@ export interface Transaction {
   exchangeRate?: number;
   bdtAmount?: number;
   remittanceIncentiveRate?: number;
+  txDeviceModel?: string;
+  txDeviceName?: string;
+  txLocation?: string;
+  txArea?: string;
+  txDistrict?: string;
+  txLatitude?: number;
+  txLongitude?: number;
+  txDeviceId?: string;
+  txIsPrimaryDevice?: boolean;
+  txCapturedAt?: string;
   remittanceIncentiveAmount?: number;
   remittanceFee?: number;
   remittanceTransferFee?: number;
@@ -791,6 +804,7 @@ export interface AppConfig {
   adminPin?: string; // Master admin PIN override
   allowProfileSelfEdit?: boolean; // Whether members are allowed to edit/update their own profile info
   emailMigrationPopupEnabled?: boolean; // Admin ON/OFF switch for old account recovery / email migration pop-up
+  memberLoginPolicy?: 'otp' | 'password' | 'both'; // Global login method control managed by Admin
   phoneChangeConfig?: {
     enabled?: boolean;
     freeDaysAfterRegistration?: number;

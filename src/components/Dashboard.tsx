@@ -1,16 +1,16 @@
-import { JenifyPaymentGateway } from './JenifyPaymentGateway';
 import React, { useState, useEffect, useRef } from 'react';
 import { User, Transaction, Notice, Offer, AppConfig, Product, UserNotification, SAMITY_MONTHS, SAMITY_YEARS, SAMITY_QUARTERLY_MONTHS, normalizePaidMonthsArray, getEffectivePaidMonthsList, getEffectiveBalance, generateBNBTrxId, formatShortTrxId } from '../types';
 import { isUserQuarterlyPaid } from '../lib/samitySavingsEngine';
 import { sortTransactionsNewestFirst } from '../lib/transactionUtils';
 import UserTransactionsStatement, { getTxTimestamp, formatTxDate, getNormalizedStatus } from './UserTransactionsStatement';
-import { BNBPaymentReceiptModal } from './BNBPaymentReceiptModal';
+import { BNBPaymentReceiptModal, resolveReceiptNumbersFromTx } from './BNBPaymentReceiptModal';
 import { NotificationInboxModal, isGeneralTransactionNotif, isOtpNotification } from './NotificationInboxModal';
 import { BNBVirtualAssistant } from './BNBVirtualAssistant';
 import TransactionExchangeIcon from './TransactionExchangeIcon';
 import { filterTransactionsLast60Days, cleanupExpiredTransactions } from '../lib/transactionCleanup';
 import { toEnglishDigits, t as i18nT, Language, getStoredLanguage } from '../lib/i18n';
 import { translateBnbText } from '../lib/bnbTranslator';
+import { getCachedTransactionSecurityMeta } from '../lib/deviceSecurity';
 import { db } from '../lib/firebase';
 import { 
   SamityIcon,
@@ -2394,7 +2394,8 @@ export const Dashboard = React.memo(function Dashboard({
       transactionId: txnId,
       receiptNo: txnId,
       screenshot: screenshotData || '',
-      paymentDate: payDate
+      paymentDate: payDate,
+      ...getCachedTransactionSecurityMeta(liveUser)
     };
 
     // Instant zero-delay UI response ⚡
@@ -2458,7 +2459,8 @@ export const Dashboard = React.memo(function Dashboard({
         description: `ঋণ কিস্তি পরিশোধ [${method}]। প্রেরকঃ ${sender}, ট্রানজেকশন আইডিঃ ${txn}।`,
         createdAt: new Date().toISOString(),
         paymentMethod: method,
-        receiptNo: `REC-${Math.floor(100000 + Math.random() * 900000)}`
+        receiptNo: `REC-${Math.floor(100000 + Math.random() * 900000)}`,
+        ...getCachedTransactionSecurityMeta(liveUser)
       };
 
       if (screenshot) {
@@ -2622,7 +2624,8 @@ export const Dashboard = React.memo(function Dashboard({
         description: `ওয়ালেট ব্যালেন্স হতে সুদমুক্ত করযে হাসানা ঋণ পরিশোধ সফল সম্পন্ন (1 মাসের কুলডাউন কাউন্ট শুরু)।`,
         createdAt: nowIso,
         paymentMethod: 'BNB Wallet',
-        receiptNo: `REC-${Math.floor(100000 + Math.random() * 900000)}`
+        receiptNo: `REC-${Math.floor(100000 + Math.random() * 900000)}`,
+        ...getCachedTransactionSecurityMeta(liveUser)
       };
 
       await addDoc(collection(db, 'transactions'), newTx);
@@ -2674,7 +2677,8 @@ export const Dashboard = React.memo(function Dashboard({
         description: `সমবায় লোন আবেদনঃ ৳${amt.toLocaleString('en-US')} টাকা ঋণের রিকোয়েস্ট (ড্যাশবোর্ড আবেদন)`,
         createdAt: new Date().toISOString(),
         paymentMethod: 'Samity Fund',
-        receiptNo: `REC-${Math.floor(100000 + Math.random() * 900000)}`
+        receiptNo: `REC-${Math.floor(100000 + Math.random() * 900000)}`,
+        ...getCachedTransactionSecurityMeta(liveUser)
       };
 
       await addDoc(collection(db, 'transactions'), newTx);
@@ -2775,7 +2779,8 @@ export const Dashboard = React.memo(function Dashboard({
                 createdAt: new Date().toISOString(),
                 paymentMethod: 'BNB Wallet',
                 receiptNo: `REC-${Math.floor(10000 + Math.random() * 90000)}`,
-                transferSector: 'telecom'
+                transferSector: 'telecom',
+                ...getCachedTransactionSecurityMeta(liveUser)
               };
               await addDoc(collection(db, 'transactions'), newTx);
               setFormSuccess(`অভিনন্দন! সফলভাবে নিজের মেইন ওয়ালেট হতে ৳ ${amt.toLocaleString('en-US')} টাকা টেলিকম ওয়ালেটে স্থানান্তর করা হয়েছে।`);
@@ -5016,35 +5021,25 @@ export const Dashboard = React.memo(function Dashboard({
             </form>
           </motion.div>
         )}
-        {/* Active BNB Add Money Segment Tab */}
+        {/* Active BNB Add Money Segment Tab (Copied from MY BNB লেনদেন) */}
         {activeTab === 'add_money' && (
           <motion.div
             initial={{ opacity: 0, y: 8 }}
             animate={{ opacity: 1, y: 0 }}
-            className="bg-white border border-slate-150 p-3 sm:p-5 rounded-3xl shadow-sm space-y-4 font-sans text-left"
+            className="font-sans text-left"
           >
-            {/* BNB Payment Gateway (Tick Image) */}
-
-            <JenifyPaymentGateway 
-              currentUser={liveUser || user}
-              onBack={() => {
-                syncLiveProfile();
-                try {
-                  window.dispatchEvent(new CustomEvent('bnb_force_return_to_dashboard'));
-                } catch (e) {}
-                setActiveTab('home');
-                if (setSelectedAction) setSelectedAction(null);
-                handleTapBalance(6000);
-              }}
-              onPaymentSuccess={(amount, newBal, trxId) => {
-                if (typeof newBal === 'number' && newBal > 0) {
-                  setLiveUser(prev => prev ? ({ ...prev, balance: newBal, mainBalance: newBal }) : prev);
-                }
+            <BNBMobileBankingPortal
+              user={liveUser || user}
+              onClose={() => {
                 syncLiveProfile();
                 setActiveTab('home');
                 if (setSelectedAction) setSelectedAction(null);
                 handleTapBalance(6000);
               }}
+              syncLiveProfile={syncLiveProfile}
+              appConfig={appConfig}
+              initialTab="add_money"
+              embeddedAddMoneyOnly
             />
           </motion.div>
         )}
@@ -5890,14 +5885,14 @@ export const Dashboard = React.memo(function Dashboard({
             </span>
           </button>
 
-          {/* Tab Auto Add Money */}
+          {/* Tab Add Money */}
           <button 
             type="button"
             onClick={() => { 
               setActiveTab('add_money'); 
               setSelectedAction(null); 
             }}
-            title={t('অটো এড মানি')}
+            title={t('অ্যাড মানি')}
             className="flex flex-col items-center justify-center cursor-pointer transition-transform active:scale-95 gap-0.5 min-w-0"
           >
             {activeTab === 'add_money' ? (
@@ -5910,7 +5905,7 @@ export const Dashboard = React.memo(function Dashboard({
               </div>
             )}
             <span className={`text-[10px] sm:text-[11px] leading-tight font-bold text-center truncate max-w-full px-0.5 ${activeTab === 'add_money' ? 'text-white font-extrabold' : 'text-emerald-100/90'}`}>
-              {t('অটো এড মানি')}
+              {t('অ্যাড মানি')}
             </span>
           </button>
 
@@ -5958,33 +5953,39 @@ export const Dashboard = React.memo(function Dashboard({
       </nav>
 
       {/* Selected Transaction Digital Receipt Modal */}
-      {selectedReceiptTx && (
-        <BNBPaymentReceiptModal
-          isOpen={!!selectedReceiptTx}
-          onClose={() => setSelectedReceiptTx(null)}
-          data={{
-            transactionId: selectedReceiptTx.trxId || (selectedReceiptTx as any).transactionId || (selectedReceiptTx as any).receiptNo || selectedReceiptTx.id,
-            typeLabel: selectedReceiptTx.typeLabel || 'BNB ওয়ালেট লেনদেন',
-            amount: Number(selectedReceiptTx.amount) || 0,
-            fee: Number(selectedReceiptTx.fee) || 0,
-            totalAmount: Number(selectedReceiptTx.totalDeducted || selectedReceiptTx.amount) || 0,
-            status: (getNormalizedStatus(selectedReceiptTx) as any),
-            beneficiaryName: (selectedReceiptTx as any).partyName || selectedReceiptTx.receiverName || (selectedReceiptTx as any).senderName || (selectedReceiptTx as any).userName,
-            beneficiaryAccount: (selectedReceiptTx as any).partyMemberId || selectedReceiptTx.receiverId || (selectedReceiptTx as any).senderId || (selectedReceiptTx as any).memberId,
-            senderPhone: (selectedReceiptTx as any).partyPhone || selectedReceiptTx.senderPhone || (selectedReceiptTx as any).senderNumber || (selectedReceiptTx as any).senderInfo || selectedReceiptTx.phone,
-            phone: (selectedReceiptTx as any).partyPhone || selectedReceiptTx.phone,
-            paymentMethod: selectedReceiptTx.paymentMethod || 'BNB Wallet',
-            createdAt: selectedReceiptTx.createdAt,
-            description: selectedReceiptTx.description,
-            adminNotice: (selectedReceiptTx as any).adminNote || (selectedReceiptTx as any).note
-          }}
-          appLogo={appConfig?.appLogoUrl || appConfig?.logoUrl}
-          onViewHistory={() => {
-            setSelectedReceiptTx(null);
-            setActiveTab('history');
-          }}
-        />
-      )}
+      {selectedReceiptTx && (() => {
+        const resolvedNums = resolveReceiptNumbersFromTx(selectedReceiptTx, liveUser, appConfig);
+        return (
+          <BNBPaymentReceiptModal
+            isOpen={!!selectedReceiptTx}
+            onClose={() => setSelectedReceiptTx(null)}
+            data={{
+              transactionId: selectedReceiptTx.trxId || (selectedReceiptTx as any).transactionId || (selectedReceiptTx as any).receiptNo || selectedReceiptTx.id,
+              typeLabel: selectedReceiptTx.typeLabel || 'BNB ওয়ালেট লেনদেন',
+              amount: Number(selectedReceiptTx.amount) || 0,
+              fee: Number(selectedReceiptTx.fee) || 0,
+              totalAmount: Number(selectedReceiptTx.totalDeducted || selectedReceiptTx.amount) || 0,
+              status: (getNormalizedStatus(selectedReceiptTx) as any),
+              beneficiaryName: (selectedReceiptTx as any).partyName || selectedReceiptTx.receiverName || (selectedReceiptTx as any).senderName || (selectedReceiptTx as any).userName,
+              beneficiaryAccount: (selectedReceiptTx as any).partyMemberId || selectedReceiptTx.receiverId || (selectedReceiptTx as any).senderId || (selectedReceiptTx as any).memberId,
+              senderPhone: resolvedNums.senderPhone,
+              receiverPhone: resolvedNums.receiverPhone,
+              senderPhoneLabel: resolvedNums.senderPhoneLabel,
+              receiverPhoneLabel: resolvedNums.receiverPhoneLabel,
+              phone: (selectedReceiptTx as any).partyPhone || selectedReceiptTx.phone,
+              paymentMethod: selectedReceiptTx.paymentMethod || 'BNB Wallet',
+              createdAt: selectedReceiptTx.createdAt,
+              description: selectedReceiptTx.description,
+              adminNotice: (selectedReceiptTx as any).adminNote || (selectedReceiptTx as any).note
+            }}
+            appLogo={appConfig?.appLogoUrl || appConfig?.logoUrl}
+            onViewHistory={() => {
+              setSelectedReceiptTx(null);
+              setActiveTab('history');
+            }}
+          />
+        );
+      })()}
 
       {/* Real-time Floating Notification Toast */}
       <AnimatePresence>

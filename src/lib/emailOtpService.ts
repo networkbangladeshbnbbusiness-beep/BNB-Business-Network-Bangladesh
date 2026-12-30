@@ -66,7 +66,19 @@ export function buildOtpEmailHtml(otp: string, userName = 'সম্মানি
  * and persists the verification record in Firestore ('email_otps/{email}')
  * so verification works 100% reliably across multiple server instances.
  */
-export async function sendEmailOtpDirect(options: SendOtpOptions): Promise<{ success: boolean; deliveredTo: string; otp?: string; error?: string }> {
+export interface SendOtpResult {
+  success: boolean;
+  deliveredTo: string;
+  otp?: string;
+  error?: string;
+  rateLimited?: boolean;
+  retryAfterSeconds?: number;
+  nextAllowedAt?: number;
+  sendsUsed?: number;
+  freeSendsRemaining?: number;
+}
+
+export async function sendEmailOtpDirect(options: SendOtpOptions): Promise<SendOtpResult> {
   const { email, otp, userName = 'সম্মানিত সদস্য', phone = '', memberId = '', userId = '', reason = 'login' } = options;
   const targetEmail = String(email || '').trim().toLowerCase();
 
@@ -82,51 +94,6 @@ export async function sendEmailOtpDirect(options: SendOtpOptions): Promise<{ suc
       effectiveOtp = String(100000 + (rand[0] % 900000));
     } catch {
       effectiveOtp = String(Math.floor(100000 + Math.random() * 900000));
-    }
-  }
-
-  const now = Date.now();
-  const expiresAt = now + 5 * 60 * 1000;
-
-  // Persist to Firestore email_otps/{targetEmail} so multi-instance Cloud Run verification never loses state
-  try {
-    await setDoc(doc(db, 'email_otps', targetEmail), {
-      email: targetEmail,
-      otp: effectiveOtp,
-      purpose: reason,
-      userId: userId || '',
-      attempts: 0,
-      used: false,
-      expiresAt,
-      createdAt: new Date(now).toISOString()
-    });
-  } catch (e) {
-    if (import.meta.env.DEV) {
-      console.warn('[Firestore email_otps save warning]:', e);
-    }
-  }
-
-  // Also dispatch real-time user notification record so it appears immediately in bell & triggers backend listener
-  if (userId) {
-    try {
-      const notifRef = doc(collection(db, 'user_notifications'));
-      await setDoc(notifRef, {
-        id: notifRef.id,
-        userId: userId,
-        email: targetEmail,
-        otp: effectiveOtp,
-        title: '🔐 BNB লগইন সিকিউরিটি ওটিপি কোড',
-        message: `আপনার ৬-সংখ্যার ওটিপি কোড: ${effectiveOtp} (মেয়াদ ৫ মিনিট)।`,
-        body: `আপনার ৬-সংখ্যার ওটিপি কোড: ${effectiveOtp} (মেয়াদ ৫ মিনিট)।`,
-        category: 'email_otp',
-        channel: 'email',
-        read: false,
-        createdAt: new Date(now).toISOString()
-      });
-    } catch (notifErr) {
-      if (import.meta.env.DEV) {
-        console.warn('[Firestore user_notifications save warning]:', notifErr);
-      }
     }
   }
 
@@ -162,11 +129,28 @@ export async function sendEmailOtpDirect(options: SendOtpOptions): Promise<{ suc
           headers: { 'Content-Type': 'application/json' },
           data: payload
         });
-        if (res.status >= 200 && res.status < 300 && res.data?.success !== false) {
-          return { success: true, deliveredTo: targetEmail, otp: effectiveOtp };
-        }
         if (res.status === 429) {
-          return { success: false, deliveredTo: '', error: res.data?.error || 'অতিরিক্ত ওটিপি অনুরোধ করা হয়েছে।' };
+          return {
+            success: false,
+            deliveredTo: '',
+            rateLimited: true,
+            retryAfterSeconds: Number(res.data?.retryAfterSeconds) || 0,
+            nextAllowedAt: Number(res.data?.nextAllowedAt) || 0,
+            sendsUsed: Number(res.data?.sendsUsed) || 2,
+            freeSendsRemaining: 0,
+            error: res.data?.error || 'ওটিপি পাঠানোর সময়সীমা চলছে। অনুগ্রহ করে অপেক্ষা করুন অথবা পাসওয়ার্ড দিয়ে লগইন করুন।'
+          };
+        }
+        if (res.status >= 200 && res.status < 300 && res.data?.success !== false) {
+          return {
+            success: true,
+            deliveredTo: targetEmail,
+            sendsUsed: Number(res.data?.sendsUsed) || undefined,
+            freeSendsRemaining: typeof res.data?.freeSendsRemaining === 'number' ? res.data.freeSendsRemaining : undefined,
+            rateLimited: Boolean(res.data?.rateLimited),
+            retryAfterSeconds: Number(res.data?.retryAfterSeconds) || 0,
+            nextAllowedAt: Number(res.data?.nextAllowedAt) || 0
+          };
         }
       }
     } catch (capErr) {
@@ -182,11 +166,28 @@ export async function sendEmailOtpDirect(options: SendOtpOptions): Promise<{ suc
         body: JSON.stringify(payload)
       });
       const data = await res.json().catch(() => null);
-      if (res.ok && data?.success) {
-        return { success: true, deliveredTo: targetEmail, otp: effectiveOtp };
-      }
       if (res.status === 429) {
-        return { success: false, deliveredTo: '', error: data?.error || 'অতিরিক্ত ওটিপি অনুরোধ করা হয়েছে।' };
+        return {
+          success: false,
+          deliveredTo: '',
+          rateLimited: true,
+          retryAfterSeconds: Number(data?.retryAfterSeconds) || 0,
+          nextAllowedAt: Number(data?.nextAllowedAt) || 0,
+          sendsUsed: Number(data?.sendsUsed) || 2,
+          freeSendsRemaining: 0,
+          error: data?.error || 'ওটিপি পাঠানোর সময়সীমা চলছে। অনুগ্রহ করে অপেক্ষা করুন অথবা পাসওয়ার্ড দিয়ে লগইন করুন।'
+        };
+      }
+      if (res.ok && data?.success) {
+        return {
+          success: true,
+          deliveredTo: targetEmail,
+          sendsUsed: Number(data?.sendsUsed) || undefined,
+          freeSendsRemaining: typeof data?.freeSendsRemaining === 'number' ? data.freeSendsRemaining : undefined,
+          rateLimited: Boolean(data?.rateLimited),
+          retryAfterSeconds: Number(data?.retryAfterSeconds) || 0,
+          nextAllowedAt: Number(data?.nextAllowedAt) || 0
+        };
       }
     } catch (fetchErr) {
       if (import.meta.env.DEV) {

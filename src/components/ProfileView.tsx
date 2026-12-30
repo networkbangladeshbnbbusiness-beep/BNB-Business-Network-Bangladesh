@@ -6,6 +6,7 @@ import {
   hasCompletedSamityProfile, 
   getMembershipCategory 
 } from '../lib/memberUtils';
+import { getCachedTransactionSecurityMeta } from '../lib/deviceSecurity';
 import { 
   User as UserIcon, 
   Phone, 
@@ -393,7 +394,8 @@ export default function ProfileView({ user, onUpdate, appConfig }: ProfileViewPr
           title: 'মোবাইল নম্বর পরিবর্তন চার্জ',
           description: `নতুন মোবাইল নম্বর (${cleanPhone}) এর আবেদন চার্জ বাবদ ৳${PHONE_CHANGE_FEE} কাটা হয়েছে (${prevCount + 1}ম বার পরিবর্তন)।`,
           status: 'approved',
-          createdAt: new Date().toISOString()
+          createdAt: new Date().toISOString(),
+          ...getCachedTransactionSecurityMeta(user)
         });
 
         await addDoc(collection(db, 'user_notifications'), {

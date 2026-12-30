@@ -28,7 +28,7 @@ import {
   ShieldCheck
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { BNBPaymentReceiptModal, PaymentReceiptData } from './BNBPaymentReceiptModal';
+import { BNBPaymentReceiptModal, PaymentReceiptData, resolveReceiptNumbersFromTx } from './BNBPaymentReceiptModal';
 
 // Helper functions for operator-specific cashback rules matching
 const isOperatorMatch = (ruleOpRaw?: string, targetOpRaw?: string): boolean => {
@@ -172,6 +172,7 @@ export default function BNBAutoRechargeScreen({
 
   // Open receipt for transaction
   const openReceiptForTx = (tx: any) => {
+    const resolved = resolveReceiptNumbersFromTx(tx, user, appConfig);
     setReceiptModalData({
       typeLabel: tx.typeLabel || 'অটো মোবাইল রিচার্জ',
       transactionId: formatShortTrxId(tx.transactionId || tx.trxId || tx.id),
@@ -181,7 +182,10 @@ export default function BNBAutoRechargeScreen({
       status: tx.status || 'pending',
       beneficiaryName: tx.userName || user.name || 'BNB সদস্য',
       beneficiaryAccount: tx.memberId || user.memberId || user.phone,
-      senderPhone: tx.phone || tx.receiverPhone || user.phone || 'N/A',
+      senderPhone: resolved.senderPhone,
+      receiverPhone: resolved.receiverPhone,
+      senderPhoneLabel: resolved.senderPhoneLabel,
+      receiverPhoneLabel: resolved.receiverPhoneLabel,
       paymentMethod: tx.operator || tx.paymentMethod || 'BNB রিচার্জ',
       description: tx.description,
       transactionDate: tx.createdAt ? new Date(tx.createdAt).toLocaleString('bn-BD', {
@@ -421,7 +425,8 @@ export default function BNBAutoRechargeScreen({
         status: 'pending',
         beneficiaryName: user.name,
         beneficiaryAccount: user.memberId || user.phone,
-        senderPhone: cleanCashNumber,
+        senderPhone: user.phone,
+        receiverPhone: cleanCashNumber,
         paymentMethod: `${operator} (Success TopUp Gateway)`,
         description: `${operator} নম্বরে (${cleanCashNumber}) ৳${reloadAmt.toLocaleString('en-US')} ইনস্ট্যান্ট অটো রিচার্জ সফলভাবে সার্ভারে প্রেরণ করা হয়েছে।`,
         transactionDate: new Date().toLocaleString('bn-BD', {

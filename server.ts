@@ -4,10 +4,14 @@ import fs from 'fs';
 import zlib from 'zlib';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
+import { createRequire } from 'module';
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getFirestore, collection, onSnapshot, doc, getDocs, deleteDoc, updateDoc, addDoc, serverTimestamp, getDoc, runTransaction, setLogLevel, query, where, limit, setDoc, deleteField } from 'firebase/firestore';
 import { getAuth, signInWithEmailAndPassword } from 'firebase/auth';
 import * as admin from 'firebase-admin';
+import type webpushTypes from 'web-push';
+const nodeRequire = createRequire(import.meta.url);
+const webpush = nodeRequire('web-push') as typeof webpushTypes;
 import { GoogleGenAI } from '@google/genai';
 import {
   generateRegistrationOptions,
@@ -577,6 +581,502 @@ async function startServer() {
     res.status(200).json({ ok: true, port: PORT });
   });
 
+  // =========================================================================
+  // ZERO-FIRESTORE ADMIN DEAL MEMBER POSTS & CONFIRMATION HANDSHAKE API
+  // Stored strictly in local JSON (data/admin_deal_posts.json) so zero
+  // Firestore reads/writes/quota are consumed by browsing, posting, editing,
+  // or requesting/confirming Admin Deal exchange posts.
+  // =========================================================================
+  const ADMIN_DEAL_DATA_DIR = path.join(process.cwd(), 'data');
+  const ADMIN_DEAL_STORE_PATH = path.join(ADMIN_DEAL_DATA_DIR, 'admin_deal_posts.json');
+
+  const toEnglishDigitsServer = (val: string): string => {
+    const map: Record<string, string> = {
+      '০': '0', '১': '1', '২': '2', '৩': '3', '৪': '4',
+      '৫': '5', '৬': '6', '৭': '7', '৮': '8', '৯': '9'
+    };
+    return String(val || '').replace(/[০-৯]/g, (d) => map[d] ?? d);
+  };
+
+  const normalizeWhatsappServer = (raw: string): string => {
+    const digits = toEnglishDigitsServer(raw).replace(/\D/g, '');
+    if (!digits) return '';
+    if (digits.startsWith('880') && digits.length >= 13) return digits;
+    if (digits.startsWith('01') && digits.length === 11) return `88${digits}`;
+    if (digits.startsWith('1') && digits.length === 10) return `880${digits}`;
+    return digits;
+  };
+
+  type LocalAdminDealStore = {
+    posts: any[];
+    requests: any[];
+  };
+
+  let adminDealStoreCache: LocalAdminDealStore | null = null;
+
+  const readAdminDealStore = (): LocalAdminDealStore => {
+    if (adminDealStoreCache) return adminDealStoreCache;
+    try {
+      if (fs.existsSync(ADMIN_DEAL_STORE_PATH)) {
+        const raw = fs.readFileSync(ADMIN_DEAL_STORE_PATH, 'utf8');
+        const parsed = JSON.parse(raw);
+        if (parsed && Array.isArray(parsed.posts) && Array.isArray(parsed.requests)) {
+          adminDealStoreCache = parsed;
+          return adminDealStoreCache;
+        }
+      }
+    } catch (e) {
+      console.warn('[AdminDealStore] Failed to read store file, initializing empty store:', e);
+    }
+    adminDealStoreCache = { posts: [], requests: [] };
+    return adminDealStoreCache;
+  };
+
+  const writeAdminDealStore = (store: LocalAdminDealStore) => {
+    // Keep closed request history bounded so file stays tiny forever
+    const activeReqs = store.requests.filter((r: any) => r.status === 'pending' || r.status === 'confirmed');
+    const closedReqs = store.requests
+      .filter((r: any) => r.status !== 'pending' && r.status !== 'confirmed')
+      .sort((a: any, b: any) => new Date(b.respondedAt || b.completedAt || b.createdAt || 0).getTime() - new Date(a.respondedAt || a.completedAt || a.createdAt || 0).getTime())
+      .slice(0, 150);
+    store.requests = [...activeReqs, ...closedReqs];
+    adminDealStoreCache = store;
+    try {
+      if (!fs.existsSync(ADMIN_DEAL_DATA_DIR)) {
+        fs.mkdirSync(ADMIN_DEAL_DATA_DIR, { recursive: true });
+      }
+      const tmpPath = `${ADMIN_DEAL_STORE_PATH}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2), 'utf8');
+      fs.renameSync(tmpPath, ADMIN_DEAL_STORE_PATH);
+    } catch (e) {
+      console.error('[AdminDealStore] Failed to persist store:', e);
+    }
+  };
+
+  app.get('/api/admin-deal-posts', (req, res) => {
+    const uid = String(req.query.uid || '').trim();
+    const store = readAdminDealStore();
+    const posts = [...store.posts].sort((a: any, b: any) => {
+      const bMs = new Date(b.updatedAt || b.createdAt || 0).getTime();
+      const aMs = new Date(a.updatedAt || a.createdAt || 0).getTime();
+      return bMs - aMs;
+    });
+    const incomingRequests = uid
+      ? store.requests
+          .filter((r: any) => r.postOwnerId === uid && r.status === 'pending')
+          .sort((a: any, b: any) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime())
+      : [];
+    const myRequests = uid
+      ? store.requests
+          .filter((r: any) => r.requesterId === uid && (r.status === 'pending' || r.status === 'confirmed' || r.status === 'rejected'))
+          .sort((a: any, b: any) => new Date(b.respondedAt || b.createdAt || 0).getTime() - new Date(a.respondedAt || a.createdAt || 0).getTime())
+          .slice(0, 20)
+      : [];
+    const activeConfirmedRequests = uid
+      ? store.requests
+          .filter((r: any) => (r.postOwnerId === uid || r.requesterId === uid) && r.status === 'confirmed')
+          .sort((a: any, b: any) => new Date(b.respondedAt || b.createdAt || 0).getTime() - new Date(a.respondedAt || a.createdAt || 0).getTime())
+      : [];
+    return res.json({
+      ok: true,
+      posts,
+      incomingRequests,
+      myRequests,
+      activeConfirmedRequests,
+      serverNow: new Date().toISOString()
+    });
+  });
+
+  app.post('/api/admin-deal-posts/save', (req, res) => {
+    try {
+      const {
+        postId,
+        uid,
+        name,
+        phone,
+        memberId,
+        whatsappNumber,
+        giveMethod,
+        giveAmount,
+        receiveMethod,
+        receiveAmount,
+        note
+      } = req.body || {};
+
+      const cleanUid = String(uid || '').trim();
+      const giveM = String(giveMethod || '').trim().slice(0, 40);
+      const recvM = String(receiveMethod || '').trim().slice(0, 40);
+      const giveAmt = Number(toEnglishDigitsServer(String(giveAmount ?? '')));
+      const recvAmt = Number(toEnglishDigitsServer(String(receiveAmount ?? '')));
+      const waRaw = String(whatsappNumber || '').trim();
+      const waNormalized = normalizeWhatsappServer(waRaw);
+      const cleanNote = String(note || '').trim().slice(0, 250);
+
+      if (!cleanUid) {
+        return res.status(400).json({ ok: false, error: 'ব্যবহারকারীর পরিচয় পাওয়া যায়নি।' });
+      }
+      if (!giveM || !recvM) {
+        return res.status(400).json({ ok: false, error: 'দিবেন এবং নিবেন — দুটি পেমেন্ট মাধ্যমই সিলেক্ট করুন!' });
+      }
+      if (!Number.isFinite(giveAmt) || giveAmt <= 0 || !Number.isFinite(recvAmt) || recvAmt <= 0) {
+        return res.status(400).json({ ok: false, error: 'সঠিক টাকার পরিমাণ লিখুন!' });
+      }
+      if (!waNormalized || waNormalized.length < 10 || waNormalized.length > 16) {
+        return res.status(400).json({ ok: false, error: 'সঠিক হোয়াটসঅ্যাপ কন্টাক্ট নাম্বার দেওয়া বাধ্যতামূলক! (কমপক্ষে ১০ সংখ্যার নাম্বার দিন)' });
+      }
+
+      const store = readAdminDealStore();
+      const nowIso = new Date().toISOString();
+
+      if (postId) {
+        const idx = store.posts.findIndex((p: any) => p.id === String(postId));
+        if (idx === -1) {
+          return res.status(404).json({ ok: false, error: 'পোস্টটি খুঁজে পাওয়া যায়নি!' });
+        }
+        const existing = store.posts[idx];
+        if (existing.creatorId !== cleanUid) {
+          return res.status(403).json({ ok: false, error: 'শুধুমাত্র পোস্টদাতা এটি এডিট করতে পারবেন!' });
+        }
+        if (existing.isLocked || existing.dealStatus === 'active') {
+          return res.status(409).json({
+            ok: false,
+            error: 'এই পোস্টে কনফার্ম করা ডিল চলছে! লেনদেন সম্পূর্ণ না হওয়া পর্যন্ত এডিট করা যাবে না।'
+          });
+        }
+        const updated = {
+          ...existing,
+          giveMethod: giveM,
+          giveAmount: giveAmt,
+          receiveMethod: recvM,
+          receiveAmount: recvAmt,
+          whatsappNumber: waNormalized,
+          whatsappDisplay: toEnglishDigitsServer(waRaw).replace(/[^\d+]/g, '').slice(0, 20) || waNormalized,
+          note: cleanNote,
+          creatorName: String(name || existing.creatorName || 'সদস্য').trim().slice(0, 80),
+          creatorPhone: String(phone || existing.creatorPhone || '').trim().slice(0, 30),
+          creatorMemberId: String(memberId || existing.creatorMemberId || '').trim().slice(0, 40),
+          updatedAt: nowIso
+        };
+        store.posts[idx] = updated;
+        writeAdminDealStore(store);
+        return res.json({ ok: true, post: updated });
+      }
+
+      // Create new post — strict lifetime 2-post limit per member
+      const slot1Id = `${cleanUid}_slot_1`;
+      const slot2Id = `${cleanUid}_slot_2`;
+      const hasSlot1 = store.posts.some((p: any) => p.id === slot1Id);
+      const hasSlot2 = store.posts.some((p: any) => p.id === slot2Id);
+
+      if (hasSlot1 && hasSlot2) {
+        return res.status(409).json({
+          ok: false,
+          error: 'আপনার সারা জীবনের সর্বোচ্চ ২টি পোস্টের সীমা পূর্ণ হয়েছে! আগের পোস্ট এডিট করে ব্যবহার করুন।'
+        });
+      }
+
+      const slotNumber: 1 | 2 = !hasSlot1 ? 1 : 2;
+      const newPost = {
+        id: slotNumber === 1 ? slot1Id : slot2Id,
+        slotNumber,
+        creatorId: cleanUid,
+        creatorName: String(name || 'সদস্য').trim().slice(0, 80),
+        creatorPhone: String(phone || '').trim().slice(0, 30),
+        creatorMemberId: String(memberId || '').trim().slice(0, 40),
+        whatsappNumber: waNormalized,
+        whatsappDisplay: toEnglishDigitsServer(waRaw).replace(/[^\d+]/g, '').slice(0, 20) || waNormalized,
+        giveMethod: giveM,
+        giveAmount: giveAmt,
+        receiveMethod: recvM,
+        receiveAmount: recvAmt,
+        note: cleanNote,
+        isLocked: false,
+        dealStatus: 'available',
+        activeDealId: '',
+        confirmedRequestId: '',
+        confirmedAt: '',
+        createdAt: nowIso,
+        updatedAt: nowIso
+      };
+      store.posts.push(newPost);
+      writeAdminDealStore(store);
+      return res.json({ ok: true, post: newPost });
+    } catch (err: any) {
+      console.error('[AdminDealStore] Save error:', err);
+      return res.status(500).json({ ok: false, error: err?.message || 'পোস্ট সংরক্ষণ করা যায়নি।' });
+    }
+  });
+
+  app.post('/api/admin-deal-posts/request', (req, res) => {
+    try {
+      const { postId, uid, name, phone, memberId } = req.body || {};
+      const cleanPostId = String(postId || '').trim();
+      const cleanUid = String(uid || '').trim();
+      if (!cleanPostId || !cleanUid) {
+        return res.status(400).json({ ok: false, error: 'প্রয়োজনীয় তথ্য পাওয়া যায়নি।' });
+      }
+      const store = readAdminDealStore();
+      const post = store.posts.find((p: any) => p.id === cleanPostId);
+      if (!post) {
+        return res.status(404).json({ ok: false, error: 'পোস্টটি খুঁজে পাওয়া যায়নি!' });
+      }
+      if (post.creatorId === cleanUid) {
+        return res.status(400).json({ ok: false, error: 'নিজের পোস্টে ডিল অনুরোধ করা যাবে না।' });
+      }
+      if (post.isLocked || post.dealStatus === 'active') {
+        return res.status(409).json({ ok: false, error: 'এই পোস্টে ইতিমধ্যে একটি কনফার্মড ডিল চলছে!' });
+      }
+
+      const existingPending = store.requests.find(
+        (r: any) => r.postId === cleanPostId && r.requesterId === cleanUid && r.status === 'pending'
+      );
+      if (existingPending) {
+        return res.json({ ok: true, request: existingPending, alreadyPending: true });
+      }
+
+      const nowIso = new Date().toISOString();
+      const newReq = {
+        id: `ADR_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+        postId: cleanPostId,
+        postOwnerId: post.creatorId,
+        postOwnerName: post.creatorName,
+        postOwnerPhone: post.creatorPhone || '',
+        postOwnerMemberId: post.creatorMemberId || '',
+        postOwnerWhatsapp: post.whatsappNumber || '',
+        giveMethod: post.giveMethod,
+        giveAmount: post.giveAmount,
+        receiveMethod: post.receiveMethod,
+        receiveAmount: post.receiveAmount,
+        postSummary: `${post.giveMethod} ৳${Number(post.giveAmount).toLocaleString()} → ${post.receiveMethod} ৳${Number(post.receiveAmount).toLocaleString()}`,
+        requesterId: cleanUid,
+        requesterName: String(name || 'সদস্য').trim().slice(0, 80),
+        requesterPhone: String(phone || '').trim().slice(0, 30),
+        requesterMemberId: String(memberId || '').trim().slice(0, 40),
+        status: 'pending',
+        escrowDealId: '',
+        createdAt: nowIso
+      };
+      store.requests.push(newReq);
+      writeAdminDealStore(store);
+      return res.json({ ok: true, request: newReq });
+    } catch (err: any) {
+      console.error('[AdminDealStore] Request error:', err);
+      return res.status(500).json({ ok: false, error: err?.message || 'অনুরোধ পাঠানো যায়নি।' });
+    }
+  });
+
+  app.post('/api/admin-deal-posts/respond', (req, res) => {
+    try {
+      const { requestId, uid, decision } = req.body || {};
+      const cleanReqId = String(requestId || '').trim();
+      const cleanUid = String(uid || '').trim();
+      const cleanDecision = String(decision || '').trim();
+
+      if (!cleanReqId || !cleanUid || !['confirm', 'reject', 'cancel'].includes(cleanDecision)) {
+        return res.status(400).json({ ok: false, error: 'অবৈধ অনুরোধ।' });
+      }
+      const store = readAdminDealStore();
+      const rIdx = store.requests.findIndex((r: any) => r.id === cleanReqId);
+      if (rIdx === -1) {
+        return res.status(404).json({ ok: false, error: 'অনুরোধটি খুঁজে পাওয়া যায়নি।' });
+      }
+      const targetReq = store.requests[rIdx];
+      const pIdx = store.posts.findIndex((p: any) => p.id === targetReq.postId);
+      const post = pIdx !== -1 ? store.posts[pIdx] : null;
+      const nowIso = new Date().toISOString();
+
+      if (cleanDecision === 'confirm') {
+        if (targetReq.postOwnerId !== cleanUid) {
+          return res.status(403).json({ ok: false, error: 'শুধুমাত্র পোস্টদাতা এই ডিল কনফার্ম করতে পারবেন!' });
+        }
+        if (targetReq.status !== 'pending') {
+          return res.status(409).json({ ok: false, error: 'এই অনুরোধটি আর পেন্ডিং অবস্থায় নেই।' });
+        }
+        if (!post) {
+          return res.status(404).json({ ok: false, error: 'পোস্টটি খুঁজে পাওয়া যায়নি।' });
+        }
+        if (post.isLocked || post.dealStatus === 'active') {
+          return res.status(409).json({ ok: false, error: 'এই পোস্টে ইতিমধ্যে একটি ডিল কনফার্ম করা আছে!' });
+        }
+
+        store.requests[rIdx] = {
+          ...targetReq,
+          status: 'confirmed',
+          respondedAt: nowIso
+        };
+        // Reject other pending requests on the same post
+        store.requests = store.requests.map((r: any) => {
+          if (r.postId === targetReq.postId && r.id !== targetReq.id && r.status === 'pending') {
+            return { ...r, status: 'rejected', respondedAt: nowIso };
+          }
+          return r;
+        });
+
+        // Lock post from editing until escrow deal completes!
+        store.posts[pIdx] = {
+          ...post,
+          isLocked: true,
+          dealStatus: 'active',
+          confirmedRequestId: targetReq.id,
+          confirmedAt: nowIso,
+          confirmedByUid: cleanUid,
+          confirmedRequesterUid: targetReq.requesterId,
+          confirmedRequesterName: targetReq.requesterName,
+          confirmedRequesterPhone: targetReq.requesterPhone || '',
+          confirmedRequesterMemberId: targetReq.requesterMemberId || '',
+          lockedAt: nowIso
+        };
+        writeAdminDealStore(store);
+        return res.json({ ok: true, request: store.requests[rIdx], post: store.posts[pIdx] });
+      }
+
+      if (cleanDecision === 'reject') {
+        if (targetReq.postOwnerId !== cleanUid) {
+          return res.status(403).json({ ok: false, error: 'শুধুমাত্র পোস্টদাতা এটি বাতিল করতে পারবেন!' });
+        }
+        if (targetReq.status !== 'pending') {
+          return res.status(409).json({ ok: false, error: 'এটি আর পেন্ডিং নেই।' });
+        }
+        store.requests[rIdx] = {
+          ...targetReq,
+          status: 'rejected',
+          respondedAt: nowIso
+        };
+        writeAdminDealStore(store);
+        return res.json({ ok: true, request: store.requests[rIdx] });
+      }
+
+      // Cancel logic
+      if (targetReq.status === 'pending') {
+        if (targetReq.requesterId !== cleanUid && targetReq.postOwnerId !== cleanUid) {
+          return res.status(403).json({ ok: false, error: 'বাতিল করার অনুমতি নেই।' });
+        }
+        store.requests[rIdx] = { ...targetReq, status: 'cancelled', respondedAt: nowIso };
+        writeAdminDealStore(store);
+        return res.json({ ok: true, request: store.requests[rIdx] });
+      }
+
+      // Allow cancelling confirmed state ONLY before Firestore escrow money is locked
+      if (targetReq.status === 'confirmed') {
+        if (targetReq.requesterId !== cleanUid && targetReq.postOwnerId !== cleanUid) {
+          return res.status(403).json({ ok: false, error: 'বাতিল করার অনুমতি নেই।' });
+        }
+        if (targetReq.escrowDealId || (post && post.activeDealId)) {
+          return res.status(409).json({
+            ok: false,
+            error: 'টাকা ইতিমধ্যে এডমিন ডিল হোল্ডে জমা হয়েছে! সম্পন্ন না হওয়া পর্যন্ত বাতিল বা এডিট করা যাবে না।'
+          });
+        }
+        store.requests[rIdx] = { ...targetReq, status: 'cancelled', respondedAt: nowIso };
+        if (post) {
+          store.posts[pIdx] = {
+            ...post,
+            isLocked: false,
+            dealStatus: 'available',
+            activeDealId: '',
+            confirmedRequestId: '',
+            confirmedAt: '',
+            confirmedByUid: '',
+            confirmedRequesterUid: '',
+            confirmedRequesterName: '',
+            confirmedRequesterPhone: '',
+            confirmedRequesterMemberId: ''
+          };
+        }
+        writeAdminDealStore(store);
+        return res.json({ ok: true, request: store.requests[rIdx], post: post ? store.posts[pIdx] : null });
+      }
+
+      return res.json({ ok: true, request: targetReq });
+    } catch (err: any) {
+      console.error('[AdminDealStore] Respond error:', err);
+      return res.status(500).json({ ok: false, error: err?.message || 'সিদ্ধান্ত সংরক্ষণ করা যায়নি।' });
+    }
+  });
+
+  app.post('/api/admin-deal-posts/attach-escrow', (req, res) => {
+    try {
+      const { postId, requestId, dealId } = req.body || {};
+      const cleanPostId = String(postId || '').trim();
+      const cleanDealId = String(dealId || '').trim();
+      if (!cleanPostId || !cleanDealId) {
+        return res.status(400).json({ ok: false, error: 'postId এবং dealId প্রয়োজন।' });
+      }
+      const store = readAdminDealStore();
+      const pIdx = store.posts.findIndex((p: any) => p.id === cleanPostId);
+      if (pIdx !== -1) {
+        store.posts[pIdx] = {
+          ...store.posts[pIdx],
+          isLocked: true,
+          dealStatus: 'active',
+          activeDealId: cleanDealId,
+          lockedAt: store.posts[pIdx].lockedAt || new Date().toISOString()
+        };
+      }
+      if (requestId) {
+        const rIdx = store.requests.findIndex((r: any) => r.id === String(requestId));
+        if (rIdx !== -1) {
+          store.requests[rIdx] = {
+            ...store.requests[rIdx],
+            status: 'confirmed',
+            escrowDealId: cleanDealId
+          };
+        }
+      }
+      writeAdminDealStore(store);
+      return res.json({ ok: true });
+    } catch (err: any) {
+      console.error('[AdminDealStore] Attach escrow error:', err);
+      return res.status(500).json({ ok: false, error: err?.message || 'লিঙ্ক আপডেট হয়নি।' });
+    }
+  });
+
+  app.post('/api/admin-deal-posts/complete', (req, res) => {
+    try {
+      const { postId, dealId } = req.body || {};
+      const cleanPostId = String(postId || '').trim();
+      const cleanDealId = String(dealId || '').trim();
+      if (!cleanPostId && !cleanDealId) {
+        return res.status(400).json({ ok: false, error: 'postId বা dealId প্রয়োজন।' });
+      }
+      const store = readAdminDealStore();
+      const nowIso = new Date().toISOString();
+      const pIdx = store.posts.findIndex(
+        (p: any) => (cleanPostId && p.id === cleanPostId) || (cleanDealId && p.activeDealId === cleanDealId)
+      );
+      if (pIdx !== -1) {
+        const p = store.posts[pIdx];
+        store.posts[pIdx] = {
+          ...p,
+          isLocked: false,
+          dealStatus: 'available',
+          activeDealId: '',
+          confirmedRequestId: '',
+          confirmedAt: '',
+          confirmedByUid: '',
+          confirmedRequesterUid: '',
+          confirmedRequesterName: '',
+          confirmedRequesterPhone: '',
+          confirmedRequesterMemberId: '',
+          lastCompletedAt: nowIso
+        };
+      }
+      store.requests = store.requests.map((r: any) => {
+        const matchesPost = cleanPostId && r.postId === cleanPostId && r.status === 'confirmed';
+        const matchesDeal = cleanDealId && r.escrowDealId === cleanDealId && r.status === 'confirmed';
+        if (matchesPost || matchesDeal) {
+          return { ...r, status: 'completed', completedAt: nowIso };
+        }
+        return r;
+      });
+      writeAdminDealStore(store);
+      return res.json({ ok: true });
+    } catch (err: any) {
+      console.error('[AdminDealStore] Complete error:', err);
+      return res.status(500).json({ ok: false, error: err?.message || 'পোস্ট আনলক করা যায়নি।' });
+    }
+  });
+
   // Authoritative Target Firestore Database ID
   const TARGET_DATABASE_ID = process.env.FIRESTORE_DATABASE_ID || 'ai-studio-120ec6e1-2db5-45d2-b1b1-46493400c959';
   let firebaseApp: any = null;
@@ -781,23 +1281,34 @@ async function startServer() {
     return eng.startsWith('+') ? '+' + digits : '+88' + digits;
   }
 
-  function signEmailVerifiedToken(cleanEmail: string, timestampMs: number): string {
-    const mac = crypto.createHmac('sha256', PAYMENT_AUTH_SECRET).update(`otp_ok:${cleanEmail}:${timestampMs}`).digest('hex');
-    return `${timestampMs}.${mac}`;
+  function signEmailVerifiedToken(cleanEmail: string, timestampMs: number, twoStepPreVerified = false): string {
+    const prefix = twoStepPreVerified ? 'pw_' : '';
+    const mac = crypto
+      .createHmac('sha256', PAYMENT_AUTH_SECRET)
+      .update(`${twoStepPreVerified ? 'otp_pw_ok' : 'otp_ok'}:${cleanEmail}:${timestampMs}`)
+      .digest('hex');
+    return `${prefix}${timestampMs}.${mac}`;
   }
 
   function verifyEmailVerifiedToken(cleanEmail: string, token?: string): boolean {
     if (!cleanEmail || !token || typeof token !== 'string') return false;
-    const parts = token.split('.');
+    const isPw = token.startsWith('pw_');
+    const raw = isPw ? token.slice(3) : token;
+    const parts = raw.split('.');
     if (parts.length !== 2) return false;
     const ts = Number(parts[0]);
     if (!ts || isNaN(ts) || Date.now() - ts > 10 * 60 * 1000) return false;
-    const expected = signEmailVerifiedToken(cleanEmail, ts);
+    const expected = signEmailVerifiedToken(cleanEmail, ts, isPw);
     try {
       return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(token));
     } catch {
       return false;
     }
+  }
+
+  function isTwoStepPreVerifiedToken(cleanEmail: string, token?: string): boolean {
+    if (!cleanEmail || !token || typeof token !== 'string' || !token.startsWith('pw_')) return false;
+    return verifyEmailVerifiedToken(cleanEmail, token);
   }
 
   function signPinResetSessionToken(cleanEmail: string, timestampMs: number): string {
@@ -837,6 +1348,238 @@ async function startServer() {
     return hint || xff || xReal || sockIp || 'N/A';
   }
 
+  // ============================================================
+  // Official Google Play Supported Devices Catalog Resolver
+  // Maps real hardware model codes (e.g., V2239 -> Vivo Y100)
+  // Source: https://storage.googleapis.com/play_public/supported_devices.csv
+  // Zero demo data — uses Google Play's authoritative catalog.
+  // ============================================================
+  interface PlayCatalogEntry {
+    brand: string;
+    marketingName: string;
+    device: string;
+  }
+  const PLAY_CATALOG_URL = 'https://storage.googleapis.com/play_public/supported_devices.csv';
+  const PLAY_CATALOG_TTL_MS = 24 * 60 * 60 * 1000;
+  let playCatalogByModel: Map<string, PlayCatalogEntry[]> | null = null;
+  let playCatalogLoadedAt = 0;
+  let playCatalogLoadingPromise: Promise<void> | null = null;
+
+  function parseCsvRowLine(line: string): string[] {
+    const fields: string[] = [];
+    let current = '';
+    let inQuotes = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (ch === '"') {
+        if (inQuotes && line[i + 1] === '"') {
+          current += '"';
+          i++;
+        } else {
+          inQuotes = !inQuotes;
+        }
+      } else if (ch === ',' && !inQuotes) {
+        fields.push(current);
+        current = '';
+      } else {
+        current += ch;
+      }
+    }
+    fields.push(current);
+    return fields;
+  }
+
+  async function loadPlayDeviceCatalog(force = false): Promise<void> {
+    if (!force && playCatalogByModel && Date.now() - playCatalogLoadedAt < PLAY_CATALOG_TTL_MS) {
+      return;
+    }
+    if (playCatalogLoadingPromise) {
+      return playCatalogLoadingPromise;
+    }
+    playCatalogLoadingPromise = (async () => {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 12000);
+        const resp = await fetch(PLAY_CATALOG_URL, { signal: controller.signal });
+        clearTimeout(timer);
+        if (!resp.ok) return;
+        const buf = Buffer.from(await resp.arrayBuffer());
+        const text =
+          buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe
+            ? buf.toString('utf16le')
+            : buf.toString('utf8');
+        const lines = text.split(/\r?\n/);
+        const nextMap = new Map<string, PlayCatalogEntry[]>();
+        for (let i = 1; i < lines.length; i++) {
+          const line = lines[i];
+          if (!line || line.length < 3) continue;
+          const cols = parseCsvRowLine(line);
+          if (cols.length < 4) continue;
+          const brand = String(cols[0] || '').trim();
+          const marketingName = String(cols[1] || '').trim();
+          const device = String(cols[2] || '').trim();
+          const model = String(cols[3] || '').trim();
+          if (!model || !marketingName) continue;
+          const key = model.toUpperCase();
+          let list = nextMap.get(key);
+          if (!list) {
+            list = [];
+            nextMap.set(key, list);
+          }
+          list.push({ brand, marketingName, device });
+        }
+        if (nextMap.size > 1000) {
+          playCatalogByModel = nextMap;
+          playCatalogLoadedAt = Date.now();
+          console.log(`[DeviceCatalog] Loaded ${nextMap.size} official Google Play device models.`);
+        }
+      } catch (err: any) {
+        console.warn('[DeviceCatalog] Unable to refresh Google Play catalog:', err?.message || err);
+      } finally {
+        playCatalogLoadingPromise = null;
+      }
+    })();
+    return playCatalogLoadingPromise;
+  }
+
+  async function ensurePlayDeviceCatalogLoaded(timeoutMs = 3500): Promise<void> {
+    if (playCatalogByModel && Date.now() - playCatalogLoadedAt < PLAY_CATALOG_TTL_MS) return;
+    await Promise.race([
+      loadPlayDeviceCatalog(false),
+      new Promise<void>((resolve) => setTimeout(resolve, timeoutMs))
+    ]);
+  }
+
+  // Non-blocking background warm-up deferred slightly so port 3000 binds immediately
+  setTimeout(() => {
+    void loadPlayDeviceCatalog(false);
+  }, 4000);
+
+  function stripDeviceUiSuffix(raw: string): string {
+    return String(raw || '')
+      .replace(/\s*[•·]\s*(Chrome iOS|Chrome|Edge|Opera|Samsung Internet|Firefox|Safari|Browser)\s*$/i, '')
+      .replace(/\s*\(BNB App\)\s*$/i, '')
+      .trim();
+  }
+
+  function formatPlayDisplayName(brand: string, marketingName: string): string {
+    const cleanBrand = String(brand || '').trim();
+    const cleanName = String(marketingName || '').trim();
+    if (!cleanName) return cleanBrand;
+    if (!cleanBrand) return cleanName;
+    if (cleanName.toLowerCase().startsWith(cleanBrand.toLowerCase())) {
+      return cleanName;
+    }
+    const brandWords = cleanBrand.split(/\s+/)[0]?.toLowerCase() || '';
+    if (brandWords && cleanName.toLowerCase().startsWith(`${brandWords} `)) {
+      return cleanName;
+    }
+    return `${cleanBrand} ${cleanName}`.trim();
+  }
+
+  function resolveDeviceMarketingIdentity(input: {
+    phoneModel?: string;
+    deviceName?: string;
+    manufacturer?: string;
+    brand?: string;
+    deviceCode?: string;
+  }): {
+    deviceName: string;
+    phoneModel: string;
+    manufacturer: string;
+    resolvedFromCatalog: boolean;
+  } {
+    const rawModel = stripDeviceUiSuffix(String(input.phoneModel || '').trim());
+    const rawName = stripDeviceUiSuffix(String(input.deviceName || '').trim());
+    const rawManufacturer = String(input.manufacturer || input.brand || '').trim();
+    const rawDeviceCode = String(input.deviceCode || '').trim();
+
+    const lookupCandidates = [rawModel, rawName]
+      .map((s) => s.trim())
+      .filter((s) => s && s.toLowerCase() !== 'unknown model' && s.toLowerCase() !== 'unknown device' && s !== 'অজানা ডিভাইস');
+
+    if (playCatalogByModel) {
+      for (const candidate of lookupCandidates) {
+        const key = candidate.toUpperCase();
+        let hits = playCatalogByModel.get(key);
+        if (!hits && candidate.includes(' ')) {
+          // Try last token when stored string is like "Vivo V2239"
+          const tail = candidate.split(/\s+/).pop() || '';
+          if (tail && tail.length >= 3) {
+            hits = playCatalogByModel.get(tail.toUpperCase());
+          }
+        }
+        if (hits && hits.length > 0) {
+          let chosen = hits[0];
+          if (hits.length > 1) {
+            const mLower = rawManufacturer.toLowerCase();
+            const dLower = rawDeviceCode.toLowerCase();
+            const exact = hits.find(
+              (h) =>
+                (dLower && h.device.toLowerCase() === dLower) ||
+                (mLower && h.brand.toLowerCase() === mLower)
+            );
+            if (exact) {
+              chosen = exact;
+            } else {
+              const withBrand = hits.find((h) => mLower && h.brand.toLowerCase().includes(mLower));
+              if (withBrand) chosen = withBrand;
+            }
+          }
+          const displayName = formatPlayDisplayName(chosen.brand, chosen.marketingName);
+          const resolvedModel =
+            rawModel && rawModel.toLowerCase() !== 'unknown model' ? rawModel : candidate;
+          return {
+            deviceName: displayName,
+            phoneModel: resolvedModel,
+            manufacturer: chosen.brand || rawManufacturer,
+            resolvedFromCatalog: true
+          };
+        }
+      }
+    }
+
+    const fallbackModel = rawModel || rawName || 'Unknown Model';
+    const fallbackName = rawName || (
+      rawManufacturer && fallbackModel && !fallbackModel.toLowerCase().startsWith(rawManufacturer.toLowerCase())
+        ? `${rawManufacturer} ${fallbackModel}`
+        : fallbackModel
+    );
+    return {
+      deviceName: fallbackName || 'অজানা ডিভাইস',
+      phoneModel: fallbackModel,
+      manufacturer: rawManufacturer,
+      resolvedFromCatalog: false
+    };
+  }
+
+  app.get('/api/device/resolve-model', async (req, res) => {
+    try {
+      await ensurePlayDeviceCatalogLoaded(4000);
+      const model = String(req.query.model || '').trim().slice(0, 100);
+      const manufacturer = String(req.query.manufacturer || '').trim().slice(0, 80);
+      const brand = String(req.query.brand || '').trim().slice(0, 80);
+      const deviceCode = String(req.query.device || '').trim().slice(0, 80);
+      const deviceName = String(req.query.deviceName || '').trim().slice(0, 140);
+      const resolved = resolveDeviceMarketingIdentity({
+        phoneModel: model,
+        manufacturer,
+        brand,
+        deviceCode,
+        deviceName
+      });
+      return res.json({ success: true, ...resolved });
+    } catch {
+      return res.json({
+        success: false,
+        deviceName: String(req.query.deviceName || req.query.model || '').trim(),
+        phoneModel: String(req.query.model || '').trim(),
+        manufacturer: String(req.query.manufacturer || '').trim(),
+        resolvedFromCatalog: false
+      });
+    }
+  });
+
   async function persistSingleDeviceSession(
     targetUid: string,
     existingUserData: any,
@@ -849,6 +1592,7 @@ async function startServer() {
       providedSessionToken?: string;
     }
   ) {
+    await ensurePlayDeviceCatalogLoaded(2500);
     const now = Date.now();
     const nowIso = new Date(now).toISOString();
     const formattedBnTime = new Date(now).toLocaleString('bn-BD', {
@@ -871,51 +1615,267 @@ async function startServer() {
     const hasValidGps = Number.isFinite(gpsLat) && Number.isFinite(gpsLng);
     const gpsAccuracy = Number(gps.accuracy || loc.accuracy || 0) || 0;
 
+    const resolvedDevIdentity = resolveDeviceMarketingIdentity({
+      phoneModel: dev.phoneModel || dev.model,
+      deviceName: dev.deviceName,
+      manufacturer: dev.manufacturer,
+      brand: dev.brand,
+      deviceCode: dev.deviceCode || dev.device
+    });
+
     const cleanDeviceId = String(dev.deviceId || 'unknown').trim().slice(0, 120);
     const cleanFingerprint = String(dev.deviceFingerprint || '').trim().slice(0, 300);
-    const cleanDeviceName = String(dev.deviceName || 'অজানা ডিভাইস').trim().slice(0, 140);
-    const cleanPhoneModel = String(dev.phoneModel || 'Unknown Model').trim().slice(0, 100);
+    const cleanDeviceName = String(resolvedDevIdentity.deviceName || 'অজানা ডিভাইস').trim().slice(0, 140);
+    const cleanPhoneModel = String(resolvedDevIdentity.phoneModel || 'Unknown Model').trim().slice(0, 100);
+    const cleanManufacturer = String(resolvedDevIdentity.manufacturer || '').trim().slice(0, 80);
     const cleanAndroidVersion = String(dev.androidVersion || dev.osName || 'Unknown OS').trim().slice(0, 80);
     const cleanOsName = String(dev.osName || '').trim().slice(0, 60);
     const cleanPlatform = String(dev.platform || 'Web').trim().slice(0, 60);
     const resolvedIp = extractClientIpFromReq(telemetry.req, telemetry.ipAddress);
 
-    const cleanCountry = String(loc.country || 'অজানা দেশ').trim().slice(0, 80);
-    const cleanDivision = String(loc.division || 'পাওয়া যায়নি').trim().slice(0, 100);
-    const cleanDistrict = String(loc.district || 'পাওয়া যায়নি').trim().slice(0, 100);
-    const cleanUpazila = String(loc.upazila || 'পাওয়া যায়নি').trim().slice(0, 100);
-    const cleanVillage = String(
-      loc.village ||
-      loc.nearestArea ||
-      (hasValidGps ? `নিকটস্থ এলাকা (${gpsLat.toFixed(4)}, ${gpsLng.toFixed(4)})` : 'পাওয়া যায়নি')
-    ).trim().slice(0, 160);
-    const cleanNearestArea = String(loc.nearestArea || cleanVillage).trim().slice(0, 140);
-    const cleanFullAddress = String(
-      loc.fullAddress ||
-      [cleanVillage, cleanUpazila, cleanDistrict, cleanDivision, cleanCountry].filter(Boolean).join(', ') ||
-      (hasValidGps ? `GPS: ${gpsLat.toFixed(6)}, ${gpsLng.toFixed(6)}` : 'অজানা অবস্থান')
-    ).trim().slice(0, 300);
+    const stripLocPlaceholder = (val: any): string => {
+      const s = String(val || '').trim();
+      if (!s) return '';
+      const badRe = /^(পাওয়া যায়নি|পাওয়া যায়নি|অজানা দেশ|অজানা অবস্থান|নাই|নেই|n\/a|na|unknown|null|undefined|-|—)$/i;
+      const parts = s.split(',').map((p) => p.trim()).filter((p) => p && !badRe.test(p));
+      const out: string[] = [];
+      for (const p of parts) {
+        if (out.length === 0 || out[out.length - 1].toLowerCase() !== p.toLowerCase()) out.push(p);
+      }
+      return out.join(', ');
+    };
+
+    const cleanCountry = stripLocPlaceholder(loc.country).slice(0, 80);
+    const cleanDivision = stripLocPlaceholder(loc.division).slice(0, 100);
+    const cleanDistrict = stripLocPlaceholder(loc.district).slice(0, 100);
+    const cleanUpazila = stripLocPlaceholder(loc.upazila).slice(0, 100);
+    const cleanVillage = (
+      stripLocPlaceholder(loc.village || loc.nearestArea) ||
+      (hasValidGps ? `GPS (${gpsLat.toFixed(4)}, ${gpsLng.toFixed(4)})` : '')
+    ).slice(0, 160);
+    const cleanNearestArea = (stripLocPlaceholder(loc.nearestArea) || cleanVillage).slice(0, 140);
+    const cleanFullAddress = (
+      stripLocPlaceholder(loc.fullAddress) ||
+      stripLocPlaceholder([cleanVillage, cleanUpazila, cleanDistrict, cleanDivision, cleanCountry].filter(Boolean).join(', ')) ||
+      (hasValidGps ? `GPS: ${gpsLat.toFixed(6)}, ${gpsLng.toFixed(6)}` : '')
+    ).slice(0, 300);
 
     const newSessionToken = telemetry.providedSessionToken || `sess_${crypto.randomBytes(24).toString('hex')}`;
     const newSessionTokenHash = crypto.createHash('sha256').update(newSessionToken).digest('hex');
     const newSessionId = newSessionTokenHash.slice(0, 16);
-    const prevDeviceId = String(existingUserData?.currentDeviceId || existingUserData?.activeSessionDeviceId || '').trim();
-    const prevToken = String(existingUserData?.activeSessionToken || '').trim();
-    const kickedPreviousDevice = Boolean(
-      (prevToken && prevToken !== newSessionToken) ||
-      (prevDeviceId && cleanDeviceId && prevDeviceId !== cleanDeviceId)
-    );
-    const isNewDeviceLogin = Boolean(
-      (prevDeviceId && cleanDeviceId && prevDeviceId !== cleanDeviceId) ||
-      kickedPreviousDevice ||
-      (!prevDeviceId && cleanDeviceId)
-    );
+
+    const MAX_ACTIVE_DEVICES = 5;
+    let existingSessData: any = null;
+    if (db) {
+      let existingSessSnap: any = undefined;
+      try {
+        existingSessSnap = await getDoc(doc(db, 'user_sessions', targetUid));
+      } catch {
+        try {
+          existingSessSnap = await getDoc(doc(db, 'user_sessions', targetUid));
+        } catch {
+          existingSessSnap = undefined;
+        }
+      }
+      if (existingSessSnap === undefined) {
+        // Transient read failure — never overwrite user_sessions and kick active devices
+        return {
+          limitReached: false,
+          activeSessionToken: newSessionToken,
+          isPrimaryDevice: false,
+          primaryDeviceId: String(existingUserData?.primaryDeviceId || cleanDeviceId || ''),
+          activeSessionCount: Math.max(1, Number(existingUserData?.activeSessionCount) || 1),
+          loginSecurityInfo: existingUserData?.loginSecurityInfo || null,
+          kickedPreviousDevice: false,
+          lastLoginAt: nowIso,
+          lastLoginTime: formattedBnTime
+        };
+      }
+      existingSessData = existingSessSnap && existingSessSnap.exists() ? existingSessSnap.data() : null;
+    }
+
+    let existingSessions: any[] = Array.isArray(existingSessData?.activeSessions)
+      ? existingSessData.activeSessions.filter((s: any) => s && typeof s === 'object' && s.tokenHash)
+      : [];
+
+    // Normalize legacy single-session records into activeSessions array
+    if (existingSessions.length === 0 && existingSessData?.activeSessionToken) {
+      const legacyTok = String(existingSessData.activeSessionToken).trim();
+      const legacyHash = crypto.createHash('sha256').update(legacyTok).digest('hex');
+      existingSessions = [{
+        sessionId: String(existingSessData.sessionId || legacyHash.slice(0, 16)),
+        tokenHash: legacyHash,
+        deviceId: String(existingSessData.deviceId || existingUserData?.activeSessionDeviceId || existingUserData?.currentDeviceId || '').trim(),
+        deviceName: String(existingSessData.deviceName || existingUserData?.deviceName || 'অজানা ডিভাইস').trim(),
+        phoneModel: String(existingSessData.phoneModel || existingUserData?.deviceModel || 'Unknown Model').trim(),
+        androidVersion: String(existingSessData.androidVersion || existingUserData?.androidVersion || '').trim(),
+        osName: String(existingSessData.osName || '').trim(),
+        platform: String(existingSessData.platform || 'Mobile').trim(),
+        ipAddress: String(existingSessData.ipAddress || existingUserData?.lastLoginIP || '').trim(),
+        fullAddress: String(existingSessData.fullAddress || existingUserData?.fullAddress || existingUserData?.lastLocation || '').trim(),
+        loginAt: String(existingSessData.loginAt || existingUserData?.lastLoginAt || nowIso).trim(),
+        loginTimeFormatted: String(existingSessData.loginTimeFormatted || existingUserData?.lastLoginTime || formattedBnTime).trim(),
+        isPrimary: true
+      }];
+    }
+
+    // Ensure exactly one primary exists if list is non-empty
+    if (existingSessions.length > 0 && !existingSessions.some((s: any) => s.isPrimary === true)) {
+      const savedPrimaryId = String(existingSessData?.primaryDeviceId || existingUserData?.primaryDeviceId || '').trim();
+      const matchedIdx = savedPrimaryId ? existingSessions.findIndex((s: any) => s.deviceId === savedPrimaryId) : 0;
+      existingSessions = existingSessions.map((s: any, idx: number) => ({
+        ...s,
+        isPrimary: idx === (matchedIdx >= 0 ? matchedIdx : 0)
+      }));
+    }
+
+    const existingMatchIdx = cleanDeviceId
+      ? existingSessions.findIndex((s: any) => String(s.deviceId || '').trim() === cleanDeviceId)
+      : -1;
+
+    const replaceAll = Boolean((telemetry as any).replaceAll);
+    const approvedByPrimary = Boolean((telemetry as any).approvedByPrimary);
+
+    let isPrimaryDevice = false;
+    let nextSessions: any[] = [];
+    let isNewDeviceLogin = false;
+    let kickedPreviousDevice = false;
+
+    if (replaceAll || existingSessions.length === 0) {
+      isPrimaryDevice = true;
+      isNewDeviceLogin = existingSessions.length > 0 || Boolean(!existingUserData?.currentDeviceId && cleanDeviceId);
+      kickedPreviousDevice = replaceAll && existingSessions.length > 0;
+      nextSessions = [{
+        sessionId: newSessionId,
+        tokenHash: newSessionTokenHash,
+        deviceId: cleanDeviceId,
+        deviceName: cleanDeviceName,
+        phoneModel: cleanPhoneModel,
+        androidVersion: cleanAndroidVersion,
+        osName: cleanOsName,
+        platform: cleanPlatform,
+        ipAddress: resolvedIp,
+        fullAddress: cleanFullAddress,
+        ...(hasValidGps ? { latitude: gpsLat, longitude: gpsLng, accuracy: gpsAccuracy, isRealGPS: Boolean(gps.isRealGPS !== false) } : {}),
+        loginAt: nowIso,
+        loginTimeFormatted: formattedBnTime,
+        isPrimary: true
+      }];
+    } else if (existingMatchIdx >= 0) {
+      const matchedEntry = existingSessions[existingMatchIdx];
+      isPrimaryDevice = matchedEntry.isPrimary === true;
+      const prevHashes = Array.isArray(matchedEntry.previousTokenHashes)
+        ? matchedEntry.previousTokenHashes.filter((h: any) => typeof h === 'string' && h)
+        : [];
+      const mergedPrevHashes = matchedEntry.tokenHash && matchedEntry.tokenHash !== newSessionTokenHash
+        ? [matchedEntry.tokenHash, ...prevHashes.filter((h: string) => h !== matchedEntry.tokenHash)].slice(0, 4)
+        : prevHashes.slice(0, 4);
+      const updatedEntry = {
+        ...matchedEntry,
+        sessionId: newSessionId,
+        tokenHash: newSessionTokenHash,
+        previousTokenHashes: mergedPrevHashes,
+        deviceId: cleanDeviceId,
+        deviceName: cleanDeviceName,
+        phoneModel: cleanPhoneModel,
+        androidVersion: cleanAndroidVersion,
+        osName: cleanOsName,
+        platform: cleanPlatform,
+        ipAddress: resolvedIp,
+        fullAddress: cleanFullAddress,
+        ...(hasValidGps ? { latitude: gpsLat, longitude: gpsLng, accuracy: gpsAccuracy, isRealGPS: Boolean(gps.isRealGPS !== false) } : {}),
+        loginAt: nowIso,
+        loginTimeFormatted: formattedBnTime,
+        isPrimary: isPrimaryDevice
+      };
+      nextSessions = existingSessions.map((s: any, idx: number) => (idx === existingMatchIdx ? updatedEntry : s));
+    } else {
+      // Brand new device joining an existing active account
+      if (existingSessions.length >= MAX_ACTIVE_DEVICES) {
+        if (isOfficialAdminEmail(existingUserData?.email)) {
+          // Official Main Admin verified via OTP + 4-digit PIN: keep 4 newest active devices + this newly verified device
+          // so the Main Admin is never silently given an empty token and auto-logged out!
+          const sortedByRecency = [...existingSessions].sort((a: any, b: any) => {
+            const ta = new Date(a?.loginAt || 0).getTime() || 0;
+            const tb = new Date(b?.loginAt || 0).getTime() || 0;
+            return tb - ta;
+          });
+          const kept = sortedByRecency.slice(0, MAX_ACTIVE_DEVICES - 1);
+          const hasPrimary = kept.some((s: any) => s.isPrimary === true);
+          const normalizedKept = hasPrimary
+            ? kept
+            : kept.map((s: any, idx: number) => ({ ...s, isPrimary: idx === 0 }));
+          isPrimaryDevice = normalizedKept.length === 0;
+          isNewDeviceLogin = true;
+          nextSessions = [
+            ...normalizedKept,
+            {
+              sessionId: newSessionId,
+              tokenHash: newSessionTokenHash,
+              deviceId: cleanDeviceId,
+              deviceName: cleanDeviceName,
+              phoneModel: cleanPhoneModel,
+              androidVersion: cleanAndroidVersion,
+              osName: cleanOsName,
+              platform: cleanPlatform,
+              ipAddress: resolvedIp,
+              fullAddress: cleanFullAddress,
+              loginAt: nowIso,
+              loginTimeFormatted: formattedBnTime,
+              isPrimary: isPrimaryDevice
+            }
+          ];
+        } else {
+          return {
+            limitReached: true,
+            activeSessionToken: '',
+            isPrimaryDevice: false,
+            primaryDeviceId: String(existingSessions.find((s: any) => s.isPrimary)?.deviceId || ''),
+            activeSessionCount: existingSessions.length,
+            loginSecurityInfo: null,
+            kickedPreviousDevice: false,
+            lastLoginAt: nowIso,
+            lastLoginTime: formattedBnTime
+          };
+        }
+      } else {
+        isPrimaryDevice = false;
+        isNewDeviceLogin = true;
+        const newEntry = {
+          sessionId: newSessionId,
+          tokenHash: newSessionTokenHash,
+          deviceId: cleanDeviceId,
+          deviceName: cleanDeviceName,
+          phoneModel: cleanPhoneModel,
+          androidVersion: cleanAndroidVersion,
+          osName: cleanOsName,
+          platform: cleanPlatform,
+          ipAddress: resolvedIp,
+          fullAddress: cleanFullAddress,
+          ...(hasValidGps ? { latitude: gpsLat, longitude: gpsLng, accuracy: gpsAccuracy, isRealGPS: Boolean(gps.isRealGPS !== false) } : {}),
+          loginAt: nowIso,
+          loginTimeFormatted: formattedBnTime,
+          isPrimary: false,
+          approvedAt: approvedByPrimary ? nowIso : undefined
+        };
+        nextSessions = [...existingSessions, newEntry];
+      }
+    }
+
+    const primaryEntry = nextSessions.find((s: any) => s.isPrimary === true) || nextSessions[0];
+    const resolvedPrimaryDeviceId = String(primaryEntry?.deviceId || cleanDeviceId || '').trim();
+    const primaryAuthoritativeToken =
+      (existingMatchIdx >= 0 && !isPrimaryDevice && existingSessData?.activeSessionToken)
+        ? String(existingSessData.activeSessionToken)
+        : (isPrimaryDevice ? newSessionToken : String(existingSessData?.activeSessionToken || newSessionToken));
 
     const loginSecurityInfo = {
-      activeDeviceCount: 1,
+      activeDeviceCount: nextSessions.length,
+      primaryDeviceId: resolvedPrimaryDeviceId,
       sessionId: newSessionId,
       deviceName: cleanDeviceName,
       phoneModel: cleanPhoneModel,
+      ...(cleanManufacturer ? { manufacturer: cleanManufacturer } : {}),
       androidVersion: cleanAndroidVersion,
       osName: cleanOsName,
       platform: cleanPlatform,
@@ -937,34 +1897,21 @@ async function startServer() {
       loginTimeFormatted: formattedBnTime
     };
 
-    const primarySessionEntry = {
-      sessionId: newSessionId,
-      tokenHash: newSessionTokenHash,
-      deviceId: cleanDeviceId,
-      deviceName: cleanDeviceName,
-      phoneModel: cleanPhoneModel,
-      androidVersion: cleanAndroidVersion,
-      osName: cleanOsName,
-      platform: cleanPlatform,
-      ipAddress: resolvedIp,
-      fullAddress: cleanFullAddress,
-      loginAt: nowIso,
-      loginTimeFormatted: formattedBnTime
-    };
-
     if (db) {
-      // 1. Overwrite single compact document in user_sessions/{uid} (eliminates stale session & location bloat)
+      // 1. Update user_sessions/{uid} preserving Primary + up to 5 approved active sessions
       await setDoc(doc(db, 'user_sessions', targetUid), {
         uid: targetUid,
         memberId: existingUserData?.memberId || '',
-        sessionId: newSessionId,
-        activeSessionToken: newSessionToken,
-        activeSessionCount: 1,
-        activeSessions: [primarySessionEntry],
-        deviceId: cleanDeviceId,
+        sessionId: String(primaryEntry?.sessionId || newSessionId),
+        activeSessionToken: primaryAuthoritativeToken,
+        activeSessionCount: nextSessions.length,
+        primaryDeviceId: resolvedPrimaryDeviceId,
+        activeSessions: nextSessions,
+        deviceId: isPrimaryDevice ? cleanDeviceId : String(primaryEntry?.deviceId || cleanDeviceId),
         deviceFingerprint: cleanFingerprint,
         deviceName: cleanDeviceName,
         phoneModel: cleanPhoneModel,
+        ...(cleanManufacturer ? { manufacturer: cleanManufacturer } : {}),
         androidVersion: cleanAndroidVersion,
         osName: cleanOsName,
         platform: cleanPlatform,
@@ -984,16 +1931,17 @@ async function startServer() {
         loginAt: nowIso,
         loginTimeFormatted: formattedBnTime,
         updatedAt: nowIso
-      }).catch(() => {});
+      }, { merge: true }).catch(() => {});
 
-      // 2. Overwrite latest session & security fields on users/{uid} (strictly 1 active device)
+      // 2. Update latest session & security fields on users/{uid}
       const userUpdate: Record<string, any> = {
-        activeSessionToken: newSessionToken,
-        activeSessionDeviceId: cleanDeviceId,
-        activeSessionCount: 1,
-        currentDeviceId: cleanDeviceId,
+        activeSessionToken: primaryAuthoritativeToken,
+        activeSessionDeviceId: resolvedPrimaryDeviceId,
+        primaryDeviceId: resolvedPrimaryDeviceId,
+        activeSessionCount: nextSessions.length,
+        currentDeviceId: resolvedPrimaryDeviceId,
         deviceFingerprint: cleanFingerprint,
-        activeDeviceTokens: cleanDeviceId ? [cleanDeviceId] : [],
+        activeDeviceTokens: nextSessions.map((s: any) => String(s.deviceId || '')).filter(Boolean),
         isLoggedIn: true,
         deviceStatus: 'Online',
         deviceLockBypassed: false,
@@ -1001,6 +1949,7 @@ async function startServer() {
         requestedDeviceId: '',
         deviceName: cleanDeviceName,
         deviceModel: cleanPhoneModel,
+        ...(cleanManufacturer ? { deviceManufacturer: cleanManufacturer } : {}),
         androidVersion: cleanAndroidVersion,
         lastLoginIP: resolvedIp,
         fullAddress: cleanFullAddress,
@@ -1028,25 +1977,55 @@ async function startServer() {
 
       await updateDoc(doc(db, 'users', targetUid), userUpdate).catch(() => {});
 
-      // 3. Dispatch Security Alert Notifications to Member + Admin on new device / session takeover
+      // 3. Dispatch Security Alert Notifications to Member + Admin on new device login
       if (isNewDeviceLogin) {
         const memberName = String(existingUserData?.name || 'সদস্য').trim();
         const memberCode = String(existingUserData?.memberId || targetUid).trim();
+        const deviceSummary = `${cleanPhoneModel && cleanPhoneModel !== 'Unknown Model' ? cleanPhoneModel : cleanDeviceName}`;
+        const alertMsgMember = isPrimaryDevice
+          ? `আপনার অ্যাকাউন্টটি মেইন ডিভাইসে লগইন হয়েছে।\n📱 ফোন মডেল: ${deviceSummary} (${cleanDeviceName})\n📍 লোকেশন: ${cleanFullAddress}\n🕒 সময়: ${formattedBnTime}`
+          : `মেইন ডিভাইসের অনুমতিতে নতুন একটি ডিভাইস যুক্ত হয়েছে (${nextSessions.length}/${MAX_ACTIVE_DEVICES})।\n📱 ফোন মডেল: ${deviceSummary} (${cleanDeviceName})\n📍 লোকেশন: ${cleanFullAddress}\n🕒 সময়: ${formattedBnTime}`;
+        const alertMsgAdmin = `সদস্য ${memberName} (${memberCode}) ${isPrimaryDevice ? 'মেইন ডিভাইসে' : 'নতুন অনুমোদিত ডিভাইসে'} লগইন করেছেন (${nextSessions.length}/${MAX_ACTIVE_DEVICES})।\n📱 ফোন মডেল: ${cleanPhoneModel} (${cleanDeviceName}) | OS: ${cleanAndroidVersion}\n📍 লোকেশন: ${cleanFullAddress}\n🌐 IP: ${resolvedIp}\n🕒 সময়: ${formattedBnTime}`;
         await Promise.all([
           addDoc(collection(db, 'user_notifications'), {
             userId: targetUid,
-            title: '🔐 নতুন ডিভাইস থেকে লগইন সতর্কতা',
-            body: `আপনার অ্যাকাউন্টে নতুন ডিভাইস (${cleanDeviceName}, মডেল: ${cleanPhoneModel}) থেকে লগইন সম্পন্ন হয়েছে। লোকেশন: ${cleanFullAddress}। পূর্ববর্তী ফোনের সেশন স্বয়ংক্রিয়ভাবে বাতিল করা হয়েছে। আপনি না হলে অবিলম্বে ৪ সংখ্যার PIN পরিবর্তন করুন।`,
-            message: `আপনার অ্যাকাউন্টে নতুন ডিভাইস (${cleanDeviceName}, মডেল: ${cleanPhoneModel}) থেকে লগইন সম্পন্ন হয়েছে। লোকেশন: ${cleanFullAddress}। পূর্ববর্তী ফোনের সেশন স্বয়ংক্রিয়ভাবে বাতিল করা হয়েছে। আপনি না হলে অবিলম্বে ৪ সংখ্যার PIN পরিবর্তন করুন।`,
+            title: isPrimaryDevice ? '🔐 মেইন ডিভাইস লগইন সম্পন্ন' : '✅ নতুন ডিভাইস সংযুক্ত হয়েছে',
+            body: alertMsgMember,
+            message: alertMsgMember,
             category: 'security',
+            meta: {
+              deviceName: cleanDeviceName,
+              phoneModel: cleanPhoneModel,
+              androidVersion: cleanAndroidVersion,
+              location: cleanFullAddress,
+              district: cleanDistrict,
+              loginAt: nowIso,
+              loginTimeFormatted: formattedBnTime,
+              activeDeviceCount: nextSessions.length,
+              isPrimaryDevice
+            },
             read: false,
             createdAt: nowIso
           }).catch(() => {}),
           addDoc(collection(db, 'admin_notifications'), {
             userId: targetUid,
-            title: '🛡️ মেম্বার নতুন ডিভাইস লগইন এলার্ট',
-            message: `সদস্য ${memberName} (${memberCode}) নতুন ডিভাইসে লগইন করেছেন: ${cleanDeviceName} | মডেল: ${cleanPhoneModel} | OS: ${cleanAndroidVersion} | IP: ${resolvedIp} | লোকেশন: ${cleanFullAddress}। পূর্বের সেশন বাতিল হয়েছে।`,
+            title: '🛡️ মেম্বার ডিভাইস লগইন এলার্ট',
+            message: alertMsgAdmin,
             category: 'security_alert',
+            meta: {
+              memberName,
+              memberId: memberCode,
+              deviceName: cleanDeviceName,
+              phoneModel: cleanPhoneModel,
+              androidVersion: cleanAndroidVersion,
+              ipAddress: resolvedIp,
+              location: cleanFullAddress,
+              district: cleanDistrict,
+              loginAt: nowIso,
+              loginTimeFormatted: formattedBnTime,
+              activeDeviceCount: nextSessions.length,
+              isPrimaryDevice
+            },
             read: false,
             createdAt: nowIso
           }).catch(() => {})
@@ -1055,7 +2034,11 @@ async function startServer() {
     }
 
     return {
+      limitReached: false,
       activeSessionToken: newSessionToken,
+      isPrimaryDevice,
+      primaryDeviceId: resolvedPrimaryDeviceId,
+      activeSessionCount: nextSessions.length,
       loginSecurityInfo,
       kickedPreviousDevice,
       lastLoginAt: nowIso,
@@ -1065,23 +2048,29 @@ async function startServer() {
 
   async function validateUserSessionOnServer(
     targetUid: string,
-    providedToken?: string | null
-  ): Promise<{ valid: boolean; reason?: string; message?: string }> {
+    providedToken?: string | null,
+    providedDeviceId?: string | null,
+    providedAdminToken?: string | null
+  ): Promise<{ valid: boolean; reason?: string; message?: string; isPrimaryDevice?: boolean; matchedSession?: any; sessData?: any }> {
     if (!db || !targetUid) return { valid: true };
     const cleanUid = String(targetUid).trim();
     const cleanToken = String(providedToken || '').trim();
+    const cleanDeviceId = String(providedDeviceId || '').trim();
+    const cleanAdminToken = String(providedAdminToken || '').trim();
 
     try {
       const [sessSnap, userSnap] = await Promise.all([
-        getDoc(doc(db, 'user_sessions', cleanUid)).catch(() => null),
-        getDoc(doc(db, 'users', cleanUid)).catch(() => null)
+        getDoc(doc(db, 'user_sessions', cleanUid)).catch(() => undefined),
+        getDoc(doc(db, 'users', cleanUid)).catch(() => undefined)
       ]);
+
+      // Never auto-revoke on transient Firestore read failures
+      if (sessSnap === undefined || userSnap === undefined) {
+        return { valid: true };
+      }
 
       const sessData = sessSnap && sessSnap.exists() ? sessSnap.data() : null;
       const uData = userSnap && userSnap.exists() ? userSnap.data() : null;
-
-      const authoritativeToken = String(sessData?.activeSessionToken || uData?.activeSessionToken || '').trim();
-      const activeCount = sessData?.activeSessionCount ?? uData?.activeSessionCount;
 
       if (uData?.accountDeleted === true || uData?.status === 'deleted') {
         return {
@@ -1091,33 +2080,82 @@ async function startServer() {
         };
       }
 
-      if (uData?.isLoggedIn === false || activeCount === 0) {
+      const isAdminAccount = isOfficialAdminEmail(uData?.email);
+      if (isAdminAccount && uData?.isAdminBanned === true) {
         return {
           valid: false,
-          reason: 'logged_out',
-          message: 'আপনার সেশন লগআউট বা বাতিল করা হয়েছে। অনুগ্রহ করে পুনরায় লগইন করুন।'
+          reason: 'admin_banned',
+          message: 'এই এডমিন অ্যাকাউন্টটি বর্তমানে নিষ্ক্রিয় করা আছে।'
         };
       }
 
-      if (authoritativeToken) {
-        const cleanTokenHash = cleanToken
-          ? crypto.createHash('sha256').update(cleanToken).digest('hex')
-          : '';
-        const sessionList = Array.isArray(sessData?.activeSessions) ? sessData.activeSessions : [];
-        const matchesActiveArray = Boolean(
-          cleanTokenHash &&
-          sessionList.some((s: any) => s && typeof s.tokenHash === 'string' && s.tokenHash === cleanTokenHash)
-        );
-        if (!cleanToken || (cleanToken !== authoritativeToken && !matchesActiveArray)) {
-          return {
-            valid: false,
-            reason: 'session_invalidated',
-            message: 'অন্য একটি ডিভাইসে লগইন হওয়ার কারণে আপনার এই ফোনের সেশন বাতিল করা হয়েছে। অনুগ্রহ করে পুনরায় লগইন করুন।'
-          };
+      const sessionList = Array.isArray(sessData?.activeSessions)
+        ? sessData.activeSessions.filter((s: any) => s && typeof s === 'object' && s.tokenHash)
+        : [];
+      const authoritativeToken = String(sessData?.activeSessionToken || uData?.activeSessionToken || '').trim();
+      const activeCount = sessData?.activeSessionCount ?? uData?.activeSessionCount;
+
+      // If Official Main Admin holds a live, server-signed adminToken verified via OTP + 4-digit PIN,
+      // never auto-logout due to a stale/desynced amb_active_session_token
+      if (isAdminAccount && cleanAdminToken) {
+        const verifiedAdmin = verifyAdminToken(cleanAdminToken);
+        if (verifiedAdmin && verifiedAdmin.pinVerified === true && String(verifiedAdmin.adminUid) === cleanUid) {
+          return { valid: true, isPrimaryDevice: true, sessData };
         }
       }
 
-      return { valid: true };
+      // Only treat as globally logged out / revoked when sessions were cleared or zero active sessions remain
+      if (sessionList.length === 0 && (uData?.isLoggedIn === false || activeCount === 0)) {
+        return {
+          valid: false,
+          reason: 'logged_out',
+          message: 'আপনার সেশনটি লগআউট করা হয়েছে। অনুগ্রহ করে পুনরায় লগইন করুন।'
+        };
+      }
+
+      if (sessionList.length > 0 || authoritativeToken) {
+        const cleanTokenHash = cleanToken
+          ? crypto.createHash('sha256').update(cleanToken).digest('hex')
+          : '';
+        const matchedByToken = cleanTokenHash
+          ? sessionList.find(
+              (s: any) =>
+                s.tokenHash === cleanTokenHash ||
+                (Array.isArray(s.previousTokenHashes) && s.previousTokenHashes.includes(cleanTokenHash))
+            )
+          : null;
+        const matchedByDevice = !matchedByToken && cleanToken && cleanDeviceId
+          ? sessionList.find((s: any) => String(s.deviceId || '').trim() === cleanDeviceId)
+          : null;
+        const matchedSession = matchedByToken || matchedByDevice || null;
+        const matchesAuthoritative = Boolean(cleanToken && cleanToken === authoritativeToken);
+        const matchesLegacyDevice = Boolean(
+          sessionList.length === 0 &&
+          cleanToken &&
+          cleanDeviceId &&
+          String(uData?.currentDeviceId || uData?.activeSessionDeviceId || '').trim() === cleanDeviceId
+        );
+
+        // Do NOT auto-revoke when active sessions have room (< 5) and this device wasn't explicitly removed
+        if (!matchesAuthoritative && !matchedSession && !matchesLegacyDevice) {
+          const wasExplicitAdminRevoke = Boolean(uData?.sessionRevokedAt || uData?.forceLogoutAt);
+          return {
+            valid: false,
+            reason: 'session_invalidated',
+            message: wasExplicitAdminRevoke && !isAdminAccount
+              ? 'আপনার এই ডিভাইসের সেশন এডমিন কর্তৃক বাতিল বা লগআউট করা হয়েছে। অনুগ্রহ করে পুনরায় লগইন করুন।'
+              : 'এই ডিভাইসের সেশনটি আর সক্রিয় নেই। অনুগ্রহ করে পুনরায় লগইন করুন।'
+          };
+        }
+
+        const isPrimaryDevice = matchedSession
+          ? Boolean(matchedSession.isPrimary === true)
+          : matchesAuthoritative && sessionList.length <= 1;
+
+        return { valid: true, isPrimaryDevice, matchedSession, sessData };
+      }
+
+      return { valid: true, isPrimaryDevice: true, sessData };
     } catch {
       return { valid: true };
     }
@@ -1178,8 +2216,601 @@ async function startServer() {
     }
   }
 
-  // Server-generated OTP rate limiting (max 30 sends per hour per email) and in-memory OTP store fallback
-  const otpSendRateLimit = new Map<string, number[]>();
+  // =========================================================================
+  // PERSISTENT OTP RATE LIMITER (File-backed in data/otp_rate_limits.json)
+  // Policy (per account/email):
+  // - 1st OTP: Instant (0s wait) -> wait 2 min before 2nd
+  // - 2nd OTP: After 2 min -> wait 5 min before 3rd
+  // - 3rd OTP: After 5 min -> wait 24 hours before 4th
+  // - 4th+ OTP: Strictly 1 OTP every 24 hours
+  // - Full reset after 48 hours of inactivity
+  // =========================================================================
+  const OTP_RATE_STORE_PATH = path.join(ADMIN_DEAL_DATA_DIR, 'otp_rate_limits.json');
+  const OTP_DAILY_MAX_SENDS = 3;
+  const OTP_FREE_INITIAL_SENDS = OTP_DAILY_MAX_SENDS;
+  const OTP_SECOND_COOLDOWN_MS = 2 * 60 * 1000; // 2 minutes before 2nd OTP
+  const OTP_THIRD_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes before 3rd OTP
+  const OTP_DAILY_COOLDOWN_MS = 24 * 60 * 60 * 1000; // 24 hours after 3rd OTP (1 per 24h)
+  const OTP_WINDOW_RESET_MS = 48 * 60 * 60 * 1000; // 48 hours inactivity full reset
+
+  type OtpRateEntry = {
+    count: number;
+    lastSentAt: number;
+    nextAllowedAt: number;
+  };
+  let otpRateStoreCache: Record<string, OtpRateEntry> | null = null;
+
+  const readOtpRateStore = (): Record<string, OtpRateEntry> => {
+    if (otpRateStoreCache) return otpRateStoreCache;
+    try {
+      if (fs.existsSync(OTP_RATE_STORE_PATH)) {
+        const parsed = JSON.parse(fs.readFileSync(OTP_RATE_STORE_PATH, 'utf8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          otpRateStoreCache = parsed;
+          return otpRateStoreCache!;
+        }
+      }
+    } catch {
+      // initialize empty store
+    }
+    otpRateStoreCache = {};
+    return otpRateStoreCache!;
+  };
+
+  const writeOtpRateStore = (store: Record<string, OtpRateEntry>) => {
+    otpRateStoreCache = store;
+    try {
+      if (!fs.existsSync(ADMIN_DEAL_DATA_DIR)) {
+        fs.mkdirSync(ADMIN_DEAL_DATA_DIR, { recursive: true });
+      }
+      const tmpPath = `${OTP_RATE_STORE_PATH}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2), 'utf8');
+      fs.renameSync(tmpPath, OTP_RATE_STORE_PATH);
+    } catch (e) {
+      console.warn('[OtpRateStore] Failed to persist rate limit:', e);
+    }
+  };
+
+  const getOtpRateLimitStatus = (rawKey: string, now = Date.now()) => {
+    const key = String(rawKey || '').trim().toLowerCase();
+    if (!key) {
+      return {
+        allowed: true,
+        rateLimited: false,
+        sendsUsed: 0,
+        freeSendsRemaining: OTP_DAILY_MAX_SENDS,
+        retryAfterSeconds: 0,
+        nextAllowedAt: 0
+      };
+    }
+    const store = readOtpRateStore();
+    const entry = store[key];
+    if (!entry || (entry.lastSentAt > 0 && now - entry.lastSentAt > OTP_WINDOW_RESET_MS)) {
+      return {
+        allowed: true,
+        rateLimited: false,
+        sendsUsed: 0,
+        freeSendsRemaining: OTP_DAILY_MAX_SENDS,
+        retryAfterSeconds: 0,
+        nextAllowedAt: 0
+      };
+    }
+    const sendsUsed = Math.max(0, Number(entry.count) || 0);
+    const nextAllowedAt = Math.max(0, Number(entry.nextAllowedAt) || 0);
+    const isBlocked = sendsUsed >= 1 && now < nextAllowedAt;
+    const retryAfterSeconds = isBlocked ? Math.max(1, Math.ceil((nextAllowedAt - now) / 1000)) : 0;
+    return {
+      allowed: !isBlocked,
+      rateLimited: isBlocked,
+      sendsUsed,
+      freeSendsRemaining: Math.max(0, OTP_DAILY_MAX_SENDS - sendsUsed),
+      retryAfterSeconds,
+      nextAllowedAt: isBlocked ? nextAllowedAt : 0
+    };
+  };
+
+  const recordOtpSendSuccess = (rawKey: string, now = Date.now()) => {
+    const key = String(rawKey || '').trim().toLowerCase();
+    if (!key) return getOtpRateLimitStatus('', now);
+    const store = readOtpRateStore();
+    const prev = store[key];
+    const isExpired = !prev || (prev.lastSentAt > 0 && now - prev.lastSentAt > OTP_WINDOW_RESET_MS);
+    const nextCount = isExpired ? 1 : (Math.max(0, Number(prev.count) || 0) + 1);
+    const cooldownMs =
+      nextCount === 1
+        ? OTP_SECOND_COOLDOWN_MS
+        : nextCount === 2
+        ? OTP_THIRD_COOLDOWN_MS
+        : OTP_DAILY_COOLDOWN_MS;
+    const nextAllowedAt = now + cooldownMs;
+    store[key] = {
+      count: nextCount,
+      lastSentAt: now,
+      nextAllowedAt
+    };
+    writeOtpRateStore(store);
+    return getOtpRateLimitStatus(key, now);
+  };
+
+  const formatCooldownBn = (secs: number): string => {
+    const total = Math.max(0, Math.floor(secs));
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    if (h > 0) {
+      return m > 0 ? `${h} ঘণ্টা ${m} মিনিট` : `${h} ঘণ্টা`;
+    }
+    if (m > 0) {
+      return s > 0 ? `${m} মিনিট ${s} সেকেন্ড` : `${m} মিনিট`;
+    }
+    return `${s} সেকেন্ড`;
+  };
+
+  const formatOtpLimitMessageBn = (sendsUsed: number, retryAfterSeconds: number): string => {
+    const waitText = formatCooldownBn(retryAfterSeconds);
+    if (sendsUsed >= OTP_DAILY_MAX_SENDS) {
+      return `দিনে সর্বোচ্চ ৩টি ওটিপি পাঠানো হয়েছে। পরবর্তী ওটিপি পাঠাতে ${waitText} অপেক্ষা করুন অথবা পাসওয়ার্ড দিয়ে লগইন করুন।`;
+    }
+    if (sendsUsed === 2) {
+      return `৩য় ওটিপি পাঠাতে অনুগ্রহ করে ${waitText} অপেক্ষা করুন অথবা পাসওয়ার্ড দিয়ে লগইন করুন।`;
+    }
+    return `২য় ওটিপি পাঠাতে অনুগ্রহ করে ${waitText} অপেক্ষা করুন অথবা পাসওয়ার্ড দিয়ে লগইন করুন।`;
+  };
+
+  type MemberLoginPolicy = 'otp' | 'password' | 'both';
+  type MemberLoginOverride = 'default' | MemberLoginPolicy;
+
+  const normalizeMemberLoginPolicy = (raw: any): MemberLoginPolicy => {
+    const val = String(raw || '').trim().toLowerCase();
+    if (val === 'otp' || val === 'password' || val === 'both') return val;
+    return 'both';
+  };
+
+  const normalizeMemberLoginOverride = (raw: any): MemberLoginOverride => {
+    const val = String(raw || '').trim().toLowerCase();
+    if (val === 'otp' || val === 'password' || val === 'both') return val;
+    return 'default';
+  };
+
+  const resolveEffectiveLoginPolicy = (
+    globalPolicy: MemberLoginPolicy,
+    userOverride: MemberLoginOverride
+  ): { policy: MemberLoginPolicy; allowOtp: boolean; allowPassword: boolean } => {
+    const policy: MemberLoginPolicy = userOverride !== 'default' ? userOverride : globalPolicy;
+    return {
+      policy,
+      allowOtp: policy === 'otp' || policy === 'both',
+      allowPassword: policy === 'password' || policy === 'both'
+    };
+  };
+
+  const getGlobalMemberLoginPolicyFromDb = async (): Promise<MemberLoginPolicy> => {
+    if (!db) return 'both';
+    try {
+      const cfgSnap = await getDoc(doc(db, 'system_settings', 'app_config')).catch(() => null);
+      if (cfgSnap && cfgSnap.exists()) {
+        return normalizeMemberLoginPolicy(cfgSnap.data()?.memberLoginPolicy);
+      }
+    } catch {
+      // default to both
+    }
+    return 'both';
+  };
+
+  const isValidTwoStepVerifyCode = (code: string): boolean => {
+    const trimmed = String(code || '').trim();
+    return trimmed.length >= 6 && trimmed.length <= 64;
+  };
+  const isValidNewTwoStepCode = (code: string): boolean => {
+    const trimmed = String(code || '').trim();
+    return trimmed.length >= 6 && trimmed.length <= 64;
+  };
+  const verifyTwoStepSecretFlexible = (rawInput: string, storedHash: string): boolean => {
+    const trimmed = String(rawInput || '').trim();
+    if (!trimmed || !storedHash) return false;
+    if (verifySecret(trimmed, storedHash)) return true;
+    const normalizedDigits = trimmed.replace(/[০-৯]/g, (d) => String('০১২৩৪৫৬৭৮৯'.indexOf(d)));
+    if (normalizedDigits !== trimmed && verifySecret(normalizedDigits, storedHash)) return true;
+    return false;
+  };
+
+  // ============================================================================
+  // MULTI-DEVICE LOGIN APPROVAL QUEUE (Max 5 devices, Primary approves new ones)
+  // File-backed in data/device_login_requests.json (zero extra Firestore rules/bloat)
+  // ============================================================================
+  const MAX_ALLOWED_ACTIVE_DEVICES = 5;
+  const DEVICE_APPROVAL_TTL_MS = 5 * 60 * 1000;
+  const DEVICE_APPROVAL_STORE_PATH = path.join(ADMIN_DEAL_DATA_DIR, 'device_login_requests.json');
+
+  interface DeviceLoginRequestRecord {
+    requestId: string;
+    uid: string;
+    email: string;
+    device: any;
+    gps: any;
+    location: any;
+    ipAddress: string;
+    phoneModel: string;
+    deviceName: string;
+    locationSummary: string;
+    loginTimeFormatted: string;
+    status: 'pending' | 'approved' | 'rejected' | 'expired' | 'cancelled';
+    createdAtMs: number;
+    createdAt: string;
+    expiresAtMs: number;
+    expiresAt: string;
+    issuedSessionToken?: string;
+    issuedUser?: any;
+    tokenDelivered?: boolean;
+  }
+
+  let deviceApprovalCache: Record<string, DeviceLoginRequestRecord> | null = null;
+
+  const loadDeviceApprovals = (): Record<string, DeviceLoginRequestRecord> => {
+    if (deviceApprovalCache) return deviceApprovalCache;
+    try {
+      if (fs.existsSync(DEVICE_APPROVAL_STORE_PATH)) {
+        const raw = JSON.parse(fs.readFileSync(DEVICE_APPROVAL_STORE_PATH, 'utf8'));
+        if (raw && typeof raw === 'object') {
+          deviceApprovalCache = raw;
+          return deviceApprovalCache!;
+        }
+      }
+    } catch {}
+    deviceApprovalCache = {};
+    return deviceApprovalCache;
+  };
+
+  const saveDeviceApprovals = (store: Record<string, DeviceLoginRequestRecord>) => {
+    deviceApprovalCache = store;
+    try {
+      if (!fs.existsSync(ADMIN_DEAL_DATA_DIR)) {
+        fs.mkdirSync(ADMIN_DEAL_DATA_DIR, { recursive: true });
+      }
+      const now = Date.now();
+      for (const key of Object.keys(store)) {
+        const item = store[key];
+        if (!item || (now - Number(item.createdAtMs || 0) > 60 * 60 * 1000)) {
+          delete store[key];
+        }
+      }
+      const tmpPath = `${DEVICE_APPROVAL_STORE_PATH}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2), 'utf8');
+      fs.renameSync(tmpPath, DEVICE_APPROVAL_STORE_PATH);
+    } catch (err) {
+      console.error('[Device Approval Store Save Error]:', err);
+    }
+  };
+
+  async function maybeRequirePrimaryDeviceApproval(
+    targetUid: string,
+    userData: any,
+    telemetry: { gps?: any; location?: any; device?: any; ipAddress?: string; req?: any }
+  ): Promise<{
+    requiresApproval: boolean;
+    limitReached?: boolean;
+    approvalRequestId?: string;
+    expiresAt?: string;
+    deviceSummary?: string;
+  }> {
+    if (!db || !targetUid) return { requiresApproval: false };
+    const cleanDeviceId = String(telemetry.device?.deviceId || '').trim().slice(0, 120);
+    const sessSnap = await getDoc(doc(db, 'user_sessions', targetUid)).catch(() => null);
+    const sessData: any = sessSnap && sessSnap.exists() ? sessSnap.data() : null;
+
+    if (!sessData || userData?.isLoggedIn === false || sessData?.activeSessionCount === 0) {
+      return { requiresApproval: false };
+    }
+
+    let existingSessions: any[] = Array.isArray(sessData?.activeSessions)
+      ? sessData.activeSessions.filter((s: any) => s && typeof s === 'object' && s.tokenHash)
+      : [];
+    if (existingSessions.length === 0 && sessData?.activeSessionToken) {
+      existingSessions = [{
+        deviceId: String(sessData.deviceId || userData?.currentDeviceId || '').trim(),
+        isPrimary: true
+      }];
+    }
+
+    if (existingSessions.length === 0) {
+      return { requiresApproval: false };
+    }
+
+    // Same already-approved device (including Primary itself) refreshes directly
+    if (cleanDeviceId && existingSessions.some((s: any) => String(s.deviceId || '').trim() === cleanDeviceId)) {
+      return { requiresApproval: false };
+    }
+
+    // Hard cap: max 5 simultaneous active devices
+    if (existingSessions.length >= MAX_ALLOWED_ACTIVE_DEVICES) {
+      return { requiresApproval: false, limitReached: true };
+    }
+
+    // Create pending approval request for Primary device
+    const now = Date.now();
+    const nowIso = new Date(now).toISOString();
+    const expiresAtMs = now + DEVICE_APPROVAL_TTL_MS;
+    const expiresAt = new Date(expiresAtMs).toISOString();
+    const formattedBnTime = new Date(now).toLocaleString('bn-BD', {
+      timeZone: 'Asia/Dhaka',
+      year: 'numeric',
+      month: 'long',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true
+    });
+
+    await ensurePlayDeviceCatalogLoaded(2000);
+    const dev = telemetry.device || {};
+    const loc = telemetry.location || {};
+    const resolvedApprovalDev = resolveDeviceMarketingIdentity({
+      phoneModel: dev.phoneModel || dev.model,
+      deviceName: dev.deviceName,
+      manufacturer: dev.manufacturer,
+      brand: dev.brand,
+      deviceCode: dev.deviceCode || dev.device
+    });
+    const phoneModel = String(resolvedApprovalDev.phoneModel || 'Unknown Model').trim().slice(0, 100);
+    const deviceName = String(resolvedApprovalDev.deviceName || 'অজানা ডিভাইস').trim().slice(0, 140);
+    const locationSummary = String(
+      loc.fullAddress ||
+      [loc.village || loc.nearestArea, loc.upazila, loc.district, loc.division, loc.country].filter(Boolean).join(', ') ||
+      'অজানা অবস্থান'
+    ).trim().slice(0, 260);
+    const resolvedIp = extractClientIpFromReq(telemetry.req, telemetry.ipAddress);
+
+    const requestId = `dreq_${crypto.randomBytes(12).toString('hex')}`;
+    const store = loadDeviceApprovals();
+    // Cancel any older pending request from same device for same user
+    for (const k of Object.keys(store)) {
+      const prev = store[k];
+      if (prev && prev.uid === targetUid && prev.status === 'pending' && prev.device?.deviceId === cleanDeviceId) {
+        prev.status = 'cancelled';
+      }
+    }
+
+    store[requestId] = {
+      requestId,
+      uid: targetUid,
+      email: String(userData?.email || '').trim().toLowerCase(),
+      device: telemetry.device || {},
+      gps: telemetry.gps || {},
+      location: telemetry.location || {},
+      ipAddress: resolvedIp,
+      phoneModel,
+      deviceName,
+      locationSummary,
+      loginTimeFormatted: formattedBnTime,
+      status: 'pending',
+      createdAtMs: now,
+      createdAt: nowIso,
+      expiresAtMs,
+      expiresAt
+    };
+    saveDeviceApprovals(store);
+
+    const deviceSummary = phoneModel && phoneModel !== 'Unknown Model' && phoneModel !== deviceName
+      ? `${deviceName} (${phoneModel})`
+      : deviceName;
+
+    // Push real-time notification so Primary device wakes up immediately
+    await addDoc(collection(db, 'user_notifications'), {
+      userId: targetUid,
+      title: '🔔 নতুন ডিভাইস লগইন অনুমোদন অনুরোধ',
+      body: `একটি নতুন ডিভাইস আপনার অ্যাকাউন্টে প্রবেশ করতে চাইছে।\n📱 ডিভাইস: ${deviceSummary}\n📍 লোকেশন: ${locationSummary}\nঅনুমতি দিলে যুক্ত হবে, না হলে বাতিল করুন।`,
+      message: `নতুন ডিভাইস অনুমোদন অনুরোধ: ${deviceSummary} (${locationSummary})`,
+      category: 'device_approval_request',
+      meta: {
+        requestId,
+        phoneModel,
+        deviceName,
+        location: locationSummary,
+        loginTimeFormatted: formattedBnTime,
+        expiresAt
+      },
+      read: false,
+      createdAt: nowIso
+    }).catch(() => {});
+
+    return {
+      requiresApproval: true,
+      approvalRequestId: requestId,
+      expiresAt,
+      deviceSummary
+    };
+  }
+
+  // Poll status of pending login approval request (single-use session token delivery upon approval)
+  app.get('/api/auth/device-approval-status', (req, res) => {
+    const requestId = String(req.query?.requestId || '').trim();
+    if (!requestId) {
+      return res.status(400).json({ success: false, error: 'requestId required' });
+    }
+    const store = loadDeviceApprovals();
+    const record = store[requestId];
+    if (!record) {
+      return res.status(404).json({ success: false, status: 'expired', error: 'অনুরোধটি পাওয়া যায়নি বা মেয়াদ শেষ হয়েছে।' });
+    }
+    const now = Date.now();
+    if (record.status === 'pending' && now > record.expiresAtMs) {
+      record.status = 'expired';
+      saveDeviceApprovals(store);
+    }
+    if (record.status === 'approved' && record.issuedSessionToken && !record.tokenDelivered) {
+      const tok = record.issuedSessionToken;
+      const usr = record.issuedUser;
+      record.tokenDelivered = true;
+      delete record.issuedSessionToken;
+      delete record.issuedUser;
+      saveDeviceApprovals(store);
+      return res.json({
+        success: true,
+        status: 'approved',
+        activeSessionToken: tok,
+        user: usr
+      });
+    }
+    return res.json({
+      success: true,
+      status: record.status,
+      expiresAt: record.expiresAt
+    });
+  });
+
+  // Cancel a pending login approval request from requester screen
+  app.post('/api/auth/cancel-device-approval', (req, res) => {
+    const requestId = String(req.body?.requestId || '').trim();
+    if (!requestId) return res.json({ success: true });
+    const store = loadDeviceApprovals();
+    if (store[requestId] && store[requestId].status === 'pending') {
+      store[requestId].status = 'cancelled';
+      saveDeviceApprovals(store);
+    }
+    return res.json({ success: true });
+  });
+
+  // Primary Device fetches pending login requests waiting for approval
+  app.get('/api/auth/pending-device-approvals', async (req, res) => {
+    try {
+      await ensureServerFirestoreAuth();
+      const targetUid = String(req.query?.uid || '').trim();
+      const providedToken = String(req.headers['x-session-token'] || req.query?.token || '').trim();
+      if (!targetUid || !providedToken) {
+        return res.json({ success: true, isPrimaryDevice: false, requests: [] });
+      }
+      const sessCheck = await validateUserSessionOnServer(targetUid, providedToken);
+      if (!sessCheck.valid || !sessCheck.isPrimaryDevice) {
+        return res.json({ success: true, isPrimaryDevice: false, requests: [] });
+      }
+      const now = Date.now();
+      const store = loadDeviceApprovals();
+      let changed = false;
+      const pending: any[] = [];
+      for (const key of Object.keys(store)) {
+        const rec = store[key];
+        if (!rec || rec.uid !== targetUid) continue;
+        if (rec.status === 'pending' && now > rec.expiresAtMs) {
+          rec.status = 'expired';
+          changed = true;
+          continue;
+        }
+        if (rec.status === 'pending') {
+          const recLat = Number(rec.gps?.latitude ?? rec.gps?.lat ?? rec.location?.latitude);
+          const recLng = Number(rec.gps?.longitude ?? rec.gps?.lng ?? rec.location?.longitude);
+          const hasRecCoords = Number.isFinite(recLat) && Number.isFinite(recLng) && (Math.abs(recLat) > 0.01 || Math.abs(recLng) > 0.01);
+          pending.push({
+            requestId: rec.requestId,
+            phoneModel: rec.phoneModel,
+            deviceName: rec.deviceName,
+            location: rec.locationSummary,
+            ...(hasRecCoords ? { latitude: recLat, longitude: recLng, isRealGPS: Boolean(rec.gps?.isRealGPS !== false) } : {}),
+            loginTimeFormatted: rec.loginTimeFormatted,
+            createdAt: rec.createdAt,
+            expiresAt: rec.expiresAt
+          });
+        }
+      }
+      if (changed) saveDeviceApprovals(store);
+      pending.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+      return res.json({ success: true, isPrimaryDevice: true, requests: pending });
+    } catch {
+      return res.json({ success: true, isPrimaryDevice: false, requests: [] });
+    }
+  });
+
+  // Primary Device approves or rejects a pending new-device login request
+  app.post('/api/auth/respond-device-approval', async (req, res) => {
+    try {
+      await ensureServerFirestoreAuth();
+      if (!db) return res.status(503).json({ success: false, error: 'Database unavailable' });
+      const targetUid = String(req.body?.uid || '').trim();
+      const requestId = String(req.body?.requestId || '').trim();
+      const decision = String(req.body?.decision || '').trim();
+      const providedToken = String(req.headers['x-session-token'] || req.body?.activeSessionToken || '').trim();
+
+      if (!targetUid || !requestId || !['approve', 'reject'].includes(decision)) {
+        return res.status(400).json({ success: false, error: 'অবৈধ অনুরোধ।' });
+      }
+
+      const sessCheck = await validateUserSessionOnServer(targetUid, providedToken);
+      if (!sessCheck.valid) {
+        return res.status(401).json({ success: false, error: sessCheck.message || 'সেশন বৈধ নয়।' });
+      }
+      if (!sessCheck.isPrimaryDevice) {
+        return res.status(403).json({ success: false, error: 'শুধুমাত্র মেইন ডিভাইস থেকে নতুন ডিভাইসের অনুমতি দেওয়া যাবে।' });
+      }
+
+      const store = loadDeviceApprovals();
+      const record = store[requestId];
+      if (!record || record.uid !== targetUid) {
+        return res.status(404).json({ success: false, error: 'অনুরোধটি পাওয়া যায়নি।' });
+      }
+      if (record.status !== 'pending' || Date.now() > record.expiresAtMs) {
+        record.status = 'expired';
+        saveDeviceApprovals(store);
+        return res.status(410).json({ success: false, error: 'অনুরোধটির মেয়াদ শেষ হয়ে গেছে।' });
+      }
+
+      if (decision === 'reject') {
+        record.status = 'rejected';
+        saveDeviceApprovals(store);
+        return res.json({ success: true, status: 'rejected' });
+      }
+
+      const uSnap = await getDoc(doc(db, 'users', targetUid));
+      if (!uSnap.exists()) {
+        return res.status(404).json({ success: false, error: 'অ্যাকাউন্ট পাওয়া যায়নি।' });
+      }
+      const userData = uSnap.data() as any;
+
+      const sessionResult = await persistSingleDeviceSession(targetUid, userData, {
+        gps: record.gps,
+        location: record.location,
+        device: record.device,
+        ipAddress: record.ipAddress,
+        approvedByPrimary: true
+      } as any);
+
+      if ((sessionResult as any).limitReached) {
+        record.status = 'rejected';
+        saveDeviceApprovals(store);
+        return res.status(403).json({
+          success: false,
+          error: `সর্বোচ্চ ${MAX_ALLOWED_ACTIVE_DEVICES}টি ডিভাইস একসাথে সক্রিয় রাখা যায়। নতুন ডিভাইস যুক্ত করতে আগে একটি পুরোনো ডিভাইস সরিয়ে দিন।`
+        });
+      }
+
+      const safeUser = buildSafeUserPayload({
+        ...userData,
+        uid: targetUid,
+        pinSet: Boolean(userData.pinHash || userData.pin || userData.pinSet)
+      });
+
+      record.status = 'approved';
+      record.issuedSessionToken = sessionResult.activeSessionToken;
+      record.issuedUser = {
+        ...safeUser,
+        activeSessionToken: sessionResult.activeSessionToken,
+        activeSessionDeviceId: String(record.device?.deviceId || ''),
+        activeSessionCount: sessionResult.activeSessionCount,
+        currentDeviceId: String(record.device?.deviceId || ''),
+        primaryDeviceId: sessionResult.primaryDeviceId,
+        isPrimaryDevice: false
+      };
+      saveDeviceApprovals(store);
+
+      return res.json({
+        success: true,
+        status: 'approved',
+        activeSessionCount: sessionResult.activeSessionCount
+      });
+    } catch (err: any) {
+      console.error('[Respond Device Approval Error]:', err);
+      return res.status(500).json({ success: false, error: 'অনুমতি প্রক্রিয়াকরণে সমস্যা হয়েছে।' });
+    }
+  });
+
   const inMemoryOtpStore = new Map<string, {
     email: string;
     uid?: string;
@@ -1192,9 +2823,93 @@ async function startServer() {
     createdAtMs?: number;
     createdAt: string;
     verifiedAtMs?: number;
+    passwordVerified?: boolean;
+    passwordVerifiedAtMs?: number;
   }>();
 
+  // Check current OTP cooldown status so countdown timer survives page refresh
+  app.get('/api/auth/otp-status', (req, res) => {
+    const cleanEmail = String(req.query?.email || '').trim().toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      return res.json({
+        success: true,
+        allowed: true,
+        rateLimited: false,
+        sendsUsed: 0,
+        freeSendsRemaining: OTP_FREE_INITIAL_SENDS,
+        retryAfterSeconds: 0,
+        nextAllowedAt: 0
+      });
+    }
+    const status = getOtpRateLimitStatus(cleanEmail);
+    return res.json({ success: true, ...status });
+  });
+
+  // Public non-sensitive login extras: live Agent Locations + Helpline contact info
+  app.get('/api/public/login-extras', async (_req, res) => {
+    try {
+      await ensureServerFirestoreAuth();
+      const agents: any[] = [];
+      let helpline = {
+        phone: '01865911728',
+        facebook: '',
+        notice: 'যেকোনো সহায়তা বা তথ্যের জন্য আমাদের হেল্পলাইনে কল বা WhatsApp করুন।'
+      };
+
+      if (db) {
+        const [configSnap, agentLocSnap] = await Promise.all([
+          getDoc(doc(db, 'system_settings', 'app_config')).catch(() => null),
+          getDocs(collection(db, 'agentLocations')).catch(() => null)
+        ]);
+
+        if (configSnap && configSnap.exists()) {
+          const cfg = configSnap.data() || {};
+          const rawPhone = String(cfg.telecomHelplinePhone || cfg.supportPhone || cfg.helpline || '01865911728').trim();
+          helpline = {
+            phone: rawPhone || '01865911728',
+            facebook: String(cfg.telecomHelplineFacebook || '').trim(),
+            notice: String(
+              cfg.telecomHelplineNotice ||
+              'যেকোনো সহায়তা বা তথ্যের জন্য আমাদের হেল্পলাইনে কল বা WhatsApp করুন।'
+            ).trim()
+          };
+        }
+
+        if (agentLocSnap && !agentLocSnap.empty) {
+          agentLocSnap.forEach((d: any) => {
+            const data = d.data() || {};
+            if (data.isActive === false || data.active === false) return;
+            const lat = Number(data.latitude ?? data.lat);
+            const lng = Number(data.longitude ?? data.lng);
+            const hasCoords = Number.isFinite(lat) && Number.isFinite(lng) && (Math.abs(lat) > 0.01 || Math.abs(lng) > 0.01);
+            const fullAddress = String(data.address || data.fullAddress || data.location || '').trim();
+            const district = String(data.district || data.city || '').trim();
+            const area = String(data.upazila || data.thana || data.area || data.village || '').trim();
+            agents.push({
+              id: d.id,
+              name: String(data.agentName || data.name || data.shopName || 'BNB এজেন্ট').trim(),
+              area,
+              district,
+              address: fullAddress || [area, district].filter(Boolean).join(', ') || 'বাংলাদেশ',
+              phone: String(data.phone || '').trim(),
+              latitude: hasCoords ? lat : null,
+              longitude: hasCoords ? lng : null,
+              isOnline: Boolean(data.isOnline !== false)
+            });
+          });
+        }
+      }
+
+      return res.json({ success: true, helpline, agents });
+    } catch (err: any) {
+      console.warn('[Public Login Extras Error]:', err?.message || err);
+      return res.status(500).json({ success: false, error: 'তথ্য লোড করা যায়নি।' });
+    }
+  });
+
   // Endpoint to dispatch real Email OTP (6 digits, stored hashed, 5m expiry, max 5 attempts, single-use)
+  // Enforces strict backend progressive rate limit:
+  // 1st instant, 2nd after 2m, 3rd after 5m, 4th+ every 24h (max 3/day).
   app.post(['/api/send-otp', '/api/send-email-otp'], async (req, res) => {
     try {
       await ensureServerFirestoreAuth();
@@ -1204,17 +2919,41 @@ async function startServer() {
         return res.status(400).json({ success: false, error: 'বৈধ ইমেইল ঠিকানা প্রদান করুন।' });
       }
 
+      // Enforce Admin-configured login policy when requesting a LOGIN OTP for non-admin accounts
+      const cleanPurpose = String(purpose || '').trim().toLowerCase();
+      if ((cleanPurpose === 'login' || cleanPurpose === 'member_login') && !isOfficialAdminEmail(cleanEmail) && db) {
+        const resolvedLoginUser = await resolveExistingUserByEmailStrict(cleanEmail).catch(() => null);
+        if (resolvedLoginUser?.uid) {
+          const [globalPolicy, uPolicySnap] = await Promise.all([
+            getGlobalMemberLoginPolicyFromDb(),
+            getDoc(doc(db, 'users', resolvedLoginUser.uid)).catch(() => null)
+          ]);
+          const userOverride = normalizeMemberLoginOverride(uPolicySnap && uPolicySnap.exists() ? uPolicySnap.data()?.loginMethodOverride : 'default');
+          const eff = resolveEffectiveLoginPolicy(globalPolicy, userOverride);
+          if (!eff.allowOtp) {
+            return res.status(403).json({
+              success: false,
+              code: 'otp_login_disabled',
+              error: 'এডমিন প্যানেল থেকে এই অ্যাকাউন্টের জন্য শুধু পাসওয়ার্ড লগইন চালু রাখা হয়েছে। অনুগ্রহ করে পাসওয়ার্ড ও পিন দিয়ে লগইন করুন।'
+            });
+          }
+        }
+      }
+
       const now = Date.now();
-      const history = (otpSendRateLimit.get(cleanEmail) || []).filter(t => now - t < 3600000);
-      if (history.length >= 30) {
+      const rateStatus = getOtpRateLimitStatus(cleanEmail, now);
+      if (rateStatus.rateLimited) {
         return res.status(429).json({
           success: false,
           code: 'otp_rate_limit',
-          error: 'অতিরিক্ত ওটিপি অনুরোধ করা হয়েছে। অনুগ্রহ করে কিছুক্ষণ পর চেষ্টা করুন।'
+          rateLimited: true,
+          sendsUsed: rateStatus.sendsUsed,
+          freeSendsRemaining: rateStatus.freeSendsRemaining,
+          retryAfterSeconds: rateStatus.retryAfterSeconds,
+          nextAllowedAt: rateStatus.nextAllowedAt,
+          error: formatOtpLimitMessageBn(rateStatus.sendsUsed, rateStatus.retryAfterSeconds)
         });
       }
-      history.push(now);
-      otpSendRateLimit.set(cleanEmail, history);
 
       const cleanClientOtp = String(clientOtp || '').trim().replace(/[০-৯]/g, d => String('০১২৩৪৫৬৭৮৯'.indexOf(d)));
       const generatedOtp = /^\d{6}$/.test(cleanClientOtp)
@@ -1253,14 +2992,22 @@ async function startServer() {
         }
       }
 
+      // Record successful send strictly on backend
+      const updatedRate = recordOtpSendSuccess(cleanEmail, now);
+
       const deliveredTarget = isPhoneLogin ? (phone || 'মোবাইল নম্বর') : cleanEmail;
-      console.log(`[OTP Gateway] Dispatched 6-digit OTP to ${deliveredTarget}`);
+      console.log(`[OTP Gateway] Dispatched 6-digit OTP to ${deliveredTarget} (sendsUsed=${updatedRate.sendsUsed})`);
       return res.json({
         success: true,
         message: 'ইমেইলে ৬ সংখ্যার ভেরিফিকেশন ওটিপি পাঠানো হয়েছে (মেয়াদ ৫ মিনিট)।',
         deliveredTo: deliveredTarget,
         channel: 'email',
         expiresInSeconds: 300,
+        sendsUsed: updatedRate.sendsUsed,
+        freeSendsRemaining: updatedRate.freeSendsRemaining,
+        rateLimited: updatedRate.rateLimited,
+        retryAfterSeconds: updatedRate.retryAfterSeconds,
+        nextAllowedAt: updatedRate.nextAllowedAt,
         ...(result ? { isOwnerFallback: result.isOwnerFallback } : {})
       });
     } catch (err: any) {
@@ -1383,7 +3130,8 @@ async function startServer() {
         });
       }
 
-      const otpVerificationToken = signEmailVerifiedToken(cleanEmail, now);
+      const twoStepAlreadyVerified = Boolean(otpData.passwordVerified === true || memEntry?.passwordVerified === true);
+      const otpVerificationToken = signEmailVerifiedToken(cleanEmail, now, twoStepAlreadyVerified);
       otpData.used = true;
       otpData.verifiedAtMs = now;
       if (!isPlainEmailOtpsFallback) {
@@ -1588,56 +3336,56 @@ async function startServer() {
           isRealGPS: false,
           source: 'network_ip',
           ipAddress: parsed.ip || rawIp,
-          country: parsed.country || 'Bangladesh',
-          division: parsed.division || 'পাওয়া যায়নি',
-          district: parsed.district || parsed.city || 'পাওয়া যায়নি',
-          upazila: parsed.city || 'পাওয়া যায়নি',
-          village: parsed.city || parsed.division || 'নেটওয়ার্ক অবস্থান',
-          nearestArea: parsed.city || parsed.division || parsed.country || 'Bangladesh',
-          fullAddress: addressParts.join(', ') || `${parsed.lat.toFixed(5)}, ${parsed.lng.toFixed(5)}`
+          country: parsed.country || '',
+          division: parsed.division || '',
+          district: parsed.district || parsed.city || '',
+          upazila: parsed.city || '',
+          village: parsed.city || parsed.division || '',
+          nearestArea: parsed.city || parsed.division || parsed.country || '',
+          fullAddress: addressParts.join(', ') || ''
         };
       }
     }
 
     return {
-      success: true,
-      latitude: 23.8103,
-      longitude: 90.4125,
-      accuracy: 50000,
+      success: false,
+      latitude: null,
+      longitude: null,
+      accuracy: null,
       isRealGPS: false,
-      source: 'network_fallback',
+      source: 'unavailable',
       ipAddress: rawIp,
-      country: 'Bangladesh',
-      division: 'Dhaka',
-      district: 'Dhaka',
-      upazila: 'Dhaka',
-      village: 'নেটওয়ার্ক অবস্থান',
-      nearestArea: 'Dhaka, Bangladesh',
-      fullAddress: 'Dhaka, Bangladesh'
+      country: '',
+      division: '',
+      district: '',
+      upazila: '',
+      village: '',
+      nearestArea: '',
+      fullAddress: ''
     };
   }
 
-  // Server-side Real Network / IP Geolocation API (works cleanly inside iframes, WebViews & browsers when hardware GPS is restricted)
+  // Server-side Real Network / IP Geolocation API (never emits fake coordinates or placeholder text)
   app.get('/api/location/resolve', async (req, res) => {
     try {
       const resolved = await resolveRealIpLocationOnServer(req);
       return res.json(resolved);
     } catch {
       return res.json({
-        success: true,
-        latitude: 23.8103,
-        longitude: 90.4125,
-        accuracy: 50000,
+        success: false,
+        latitude: null,
+        longitude: null,
+        accuracy: null,
         isRealGPS: false,
-        source: 'network_fallback',
+        source: 'unavailable',
         ipAddress: extractClientIpFromReq(req),
-        country: 'Bangladesh',
-        division: 'Dhaka',
-        district: 'Dhaka',
-        upazila: 'Dhaka',
-        village: 'নেটওয়ার্ক অবস্থান',
-        nearestArea: 'Dhaka, Bangladesh',
-        fullAddress: 'Dhaka, Bangladesh'
+        country: '',
+        division: '',
+        district: '',
+        upazila: '',
+        village: '',
+        nearestArea: '',
+        fullAddress: ''
       });
     }
   });
@@ -1786,6 +3534,187 @@ async function startServer() {
     } catch (err: any) {
       console.error('[Update GPS Error]:', err);
       return res.status(500).json({ success: false, error: 'Failed to sync GPS' });
+    }
+  });
+
+  // Member OTP-only direct login (used from "Forgot PIN?" recovery sheet when member already verified Gmail OTP)
+  // Strictly forbidden for Official Admin Gmail (Admin always requires OTP + 4-digit PIN).
+  // Enforces max 5 simultaneous devices & Primary-device approval handshake.
+  app.post('/api/auth/complete-member-otp-login', async (req, res) => {
+    try {
+      await ensureServerFirestoreAuth();
+      if (!db) {
+        return res.status(503).json({ success: false, error: 'database_unavailable' });
+      }
+
+      const {
+        uid,
+        email,
+        otpVerificationToken,
+        gps: rawGps,
+        location: rawLocation,
+        device,
+        ipAddress
+      } = req.body || {};
+
+      let targetUid = String(uid || '').trim();
+      if (targetUid) {
+        const mapSnap = await getDoc(doc(db, 'uid_mappings', targetUid)).catch(() => null);
+        if (mapSnap && mapSnap.exists() && mapSnap.data()?.primary_uid) {
+          targetUid = String(mapSnap.data().primary_uid);
+        }
+      }
+
+      let userData: any = null;
+      if (targetUid) {
+        const uSnap = await getDoc(doc(db, 'users', targetUid)).catch(() => null);
+        if (uSnap && uSnap.exists() && !uSnap.data()?.isArchivedDuplicate) {
+          userData = uSnap.data();
+        }
+      }
+      if (!userData && email) {
+        const resolved = await resolveExistingUserByEmailStrict(String(email).trim());
+        if (resolved) {
+          targetUid = resolved.uid;
+          userData = resolved;
+        }
+      }
+
+      if (!targetUid || !userData) {
+        return res.status(404).json({
+          success: false,
+          code: 'user_not_found',
+          error: 'সদস্যের অ্যাকাউন্ট পাওয়া যায়নি।'
+        });
+      }
+
+      const cleanEmail = String(userData.email || email || '').trim().toLowerCase();
+      if (isOfficialAdminEmail(cleanEmail)) {
+        return res.status(403).json({
+          success: false,
+          code: 'admin_requires_otp_pin',
+          error: 'মেইন এডমিন অ্যাকাউন্টে অবশ্যই Gmail OTP ও ৪ সংখ্যার পিন দিয়ে লগইন করতে হবে।'
+        });
+      }
+
+      if (userData.accountDeleted === true || userData.status === 'deleted') {
+        return res.status(403).json({
+          success: false,
+          code: 'account_deleted',
+          error: 'এই অ্যাকাউন্টটি স্থায়ীভাবে মুছে ফেলা হয়েছে এবং আর লগইন করা যাবে না।'
+        });
+      }
+
+      const hasValidOtpToken =
+        verifyEmailVerifiedToken(cleanEmail, otpVerificationToken) ||
+        verifyPinResetSessionToken(cleanEmail, otpVerificationToken);
+
+      if (!hasValidOtpToken) {
+        return res.status(401).json({
+          success: false,
+          code: 'invalid_or_expired_otp_token',
+          error: 'Gmail ওটিপি যাচাইয়ের মেয়াদ শেষ হয়েছে। অনুগ্রহ করে পুনরায় Gmail ওটিপি নিয়ে চেষ্টা করুন।'
+        });
+      }
+
+      let gps = rawGps;
+      let location = rawLocation;
+      const gpsLat = Number(gps?.latitude ?? gps?.lat);
+      const gpsLng = Number(gps?.longitude ?? gps?.lng);
+      if (!Number.isFinite(gpsLat) || !Number.isFinite(gpsLng)) {
+        const resolved = await resolveRealIpLocationOnServer(req, ipAddress);
+        gps = {
+          latitude: resolved.latitude,
+          longitude: resolved.longitude,
+          accuracy: resolved.accuracy,
+          isRealGPS: false,
+          source: resolved.source
+        };
+        if (!location || !location.fullAddress) {
+          location = {
+            latitude: resolved.latitude,
+            longitude: resolved.longitude,
+            accuracy: resolved.accuracy,
+            isRealGPS: false,
+            country: resolved.country,
+            division: resolved.division,
+            district: resolved.district,
+            upazila: resolved.upazila,
+            village: resolved.village,
+            nearestArea: resolved.nearestArea,
+            fullAddress: resolved.fullAddress
+          };
+        }
+      }
+
+      const approvalCheck = await maybeRequirePrimaryDeviceApproval(targetUid, userData, {
+        gps,
+        location,
+        device,
+        ipAddress,
+        req
+      });
+      if (approvalCheck.limitReached) {
+        return res.status(403).json({
+          success: false,
+          code: 'max_devices_reached',
+          error: `একটি অ্যাকাউন্টে সর্বোচ্চ ${MAX_ALLOWED_ACTIVE_DEVICES}টি ডিভাইস একসাথে চালানো যাবে। নতুন ডিভাইস যুক্ত করতে মেইন ডিভাইস থেকে একটি পুরোনো ডিভাইস সরিয়ে দিন।`
+        });
+      }
+      if (approvalCheck.requiresApproval) {
+        return res.status(200).json({
+          success: false,
+          requiresPrimaryApproval: true,
+          approvalRequestId: approvalCheck.approvalRequestId,
+          expiresAt: approvalCheck.expiresAt,
+          deviceSummary: approvalCheck.deviceSummary,
+          message: 'মেইন ডিভাইসে অনুমতির অনুরোধ পাঠানো হয়েছে। অনুগ্রহ করে মেইন ডিভাইস থেকে অনুমতি দিন।'
+        });
+      }
+
+      const sessionResult = await persistSingleDeviceSession(targetUid, userData, {
+        gps,
+        location,
+        device,
+        ipAddress,
+        req
+      });
+
+      if ((sessionResult as any).limitReached) {
+        return res.status(403).json({
+          success: false,
+          code: 'max_devices_reached',
+          error: `একটি অ্যাকাউন্টে সর্বোচ্চ ${MAX_ALLOWED_ACTIVE_DEVICES}টি ডিভাইস একসাথে চালানো যাবে।`
+        });
+      }
+
+      userEmailCache.delete(cleanEmail);
+      const safeUser = buildSafeUserPayload({
+        ...userData,
+        uid: targetUid,
+        pinSet: Boolean(userData.pinHash || userData.pin || userData.pinSet)
+      });
+
+      return res.json({
+        success: true,
+        uid: targetUid,
+        activeSessionToken: sessionResult.activeSessionToken,
+        kickedPreviousDevice: sessionResult.kickedPreviousDevice,
+        isPrimaryDevice: sessionResult.isPrimaryDevice,
+        primaryDeviceId: sessionResult.primaryDeviceId,
+        user: {
+          ...safeUser,
+          activeSessionToken: sessionResult.activeSessionToken,
+          activeSessionDeviceId: String(device?.deviceId || ''),
+          activeSessionCount: sessionResult.activeSessionCount,
+          currentDeviceId: String(device?.deviceId || ''),
+          primaryDeviceId: sessionResult.primaryDeviceId,
+          isPrimaryDevice: sessionResult.isPrimaryDevice
+        }
+      });
+    } catch (err: any) {
+      console.error('[Complete Member OTP Login Error]:', err);
+      return res.status(500).json({ success: false, error: 'Gmail ওটিপি লগইনে সার্ভার সমস্যা হয়েছে।' });
     }
   });
 
@@ -1973,25 +3902,31 @@ async function startServer() {
         });
       }
 
-      // Optional Two-Step Verification (6-digit extra passcode) enforced ONCE at Login
-      if (userData.twoStepEnabled === true && userData.twoStepPasscodeHash) {
-        const cleanTwoStep = String(twoStepCode || '')
-          .trim()
-          .replace(/[০-৯]/g, (d) => String('০১২৩৪৫৬৭৮৯'.indexOf(d)));
-        if (!cleanTwoStep) {
-          return res.status(200).json({
-            success: false,
-            requiresTwoStep: true,
-            uid: targetUid
-          });
-        }
-        if (!/^\d{6}$/.test(cleanTwoStep) || !verifySecret(cleanTwoStep, userData.twoStepPasscodeHash)) {
-          return res.status(401).json({
-            success: false,
-            requiresTwoStep: true,
-            code: 'invalid_two_step',
-            error: '6 সংখ্যার টু-স্টেপ ভেরিফিকেশন কোডটি সঠিক নয়। অনুগ্রহ করে সঠিক কোড দিন।'
-          });
+      // Two-Step Password is already verified on Page 1 (Gmail + Password -> auto OTP -> 4-digit PIN -> Home).
+      // Only check twoStepCode if explicitly supplied; never prompt a redundant second password screen
+      // when password was pre-verified in this login session or when Admin policy is OTP-only.
+      const twoStepPreVerified = isTwoStepPreVerifiedToken(cleanEmail, otpVerificationToken);
+      const cleanTwoStep = String(twoStepCode || '').trim();
+      if (userData.twoStepEnabled === true && userData.twoStepPasscodeHash && !twoStepPreVerified) {
+        if (cleanTwoStep) {
+          if (!isValidTwoStepVerifyCode(cleanTwoStep) || !verifyTwoStepSecretFlexible(cleanTwoStep, userData.twoStepPasscodeHash)) {
+            return res.status(401).json({
+              success: false,
+              code: 'invalid_two_step',
+              error: 'টু-স্টেপ ভেরিফিকেশন পাসওয়ার্ড সঠিক নয়। অনুগ্রহ করে সঠিক পাসওয়ার্ড দিন।'
+            });
+          }
+        } else {
+          const gPolicy = await getGlobalMemberLoginPolicyFromDb();
+          const uOverride = normalizeMemberLoginOverride(userData.loginMethodOverride);
+          const effPolicy = resolveEffectiveLoginPolicy(gPolicy, uOverride);
+          if (effPolicy.allowPassword) {
+            return res.status(403).json({
+              success: false,
+              code: 'password_step_required',
+              error: 'নিরাপত্তার জন্য প্রথমে জিমেইল ও পাসওয়ার্ড দিয়ে লগইন শুরু করুন।'
+            });
+          }
         }
       }
 
@@ -2006,6 +3941,32 @@ async function startServer() {
       }
       await updateDoc(userRef, pinResetUpdates).catch(() => {});
 
+      // Check multi-device limit (max 5) & Primary device approval handshake for NEW devices
+      const approvalCheck = await maybeRequirePrimaryDeviceApproval(targetUid, userData, {
+        gps,
+        location,
+        device,
+        ipAddress,
+        req
+      });
+      if (approvalCheck.limitReached) {
+        return res.status(403).json({
+          success: false,
+          code: 'max_devices_reached',
+          error: `একটি অ্যাকাউন্টে সর্বোচ্চ ${MAX_ALLOWED_ACTIVE_DEVICES}টি ডিভাইস একসাথে চালানো যাবে। নতুন ডিভাইস যুক্ত করতে মেইন ডিভাইস থেকে একটি পুরোনো ডিভাইস সরিয়ে দিন।`
+        });
+      }
+      if (approvalCheck.requiresApproval) {
+        return res.status(200).json({
+          success: false,
+          requiresPrimaryApproval: true,
+          approvalRequestId: approvalCheck.approvalRequestId,
+          expiresAt: approvalCheck.expiresAt,
+          deviceSummary: approvalCheck.deviceSummary,
+          message: 'মেইন ডিভাইসে অনুমতির অনুরোধ পাঠানো হয়েছে। অনুগ্রহ করে মেইন ডিভাইস থেকে অনুমতি দিন।'
+        });
+      }
+
       const sessionResult = await persistSingleDeviceSession(targetUid, userData, {
         gps,
         location,
@@ -2013,6 +3974,14 @@ async function startServer() {
         ipAddress,
         req
       });
+
+      if ((sessionResult as any).limitReached) {
+        return res.status(403).json({
+          success: false,
+          code: 'max_devices_reached',
+          error: `একটি অ্যাকাউন্টে সর্বোচ্চ ${MAX_ALLOWED_ACTIVE_DEVICES}টি ডিভাইস একসাথে চালানো যাবে।`
+        });
+      }
 
       userEmailCache.delete(cleanEmail);
       const safeUser = buildSafeUserPayload({
@@ -2027,17 +3996,738 @@ async function startServer() {
         uid: targetUid,
         activeSessionToken: sessionResult.activeSessionToken,
         kickedPreviousDevice: sessionResult.kickedPreviousDevice,
+        isPrimaryDevice: sessionResult.isPrimaryDevice,
+        primaryDeviceId: sessionResult.primaryDeviceId,
         user: {
           ...safeUser,
           activeSessionToken: sessionResult.activeSessionToken,
           activeSessionDeviceId: String(device?.deviceId || ''),
-          activeSessionCount: 1,
-          currentDeviceId: String(device?.deviceId || '')
+          activeSessionCount: sessionResult.activeSessionCount,
+          currentDeviceId: String(device?.deviceId || ''),
+          primaryDeviceId: sessionResult.primaryDeviceId,
+          isPrimaryDevice: sessionResult.isPrimaryDevice
         }
       });
     } catch (err: any) {
       console.error('[Complete Member Login Error]:', err);
       return res.status(500).json({ success: false, error: 'লগইন সম্পন্ন করতে সার্ভার সমস্যা হয়েছে।' });
+    }
+  });
+
+  // Detect effective login policy & recommended mode (global Admin setting + per-member override)
+  app.post('/api/auth/check-login-method', async (req, res) => {
+    try {
+      await ensureServerFirestoreAuth();
+      const globalPolicy = await getGlobalMemberLoginPolicyFromDb();
+      const fallbackEff = resolveEffectiveLoginPolicy(globalPolicy, 'default');
+      if (!db) {
+        return res.json({
+          success: true,
+          policy: fallbackEff.policy,
+          mode: fallbackEff.policy === 'password' ? 'password_pin' : 'otp',
+          allowOtp: fallbackEff.allowOtp,
+          allowPassword: fallbackEff.allowPassword,
+          hasPrimaryDevice: false,
+          hasPassword: false,
+          canUsePasswordPin: false
+        });
+      }
+      const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
+      if (!cleanEmail || !cleanEmail.includes('@') || !cleanEmail.includes('.')) {
+        return res.json({
+          success: true,
+          policy: fallbackEff.policy,
+          mode: fallbackEff.policy === 'password' ? 'password_pin' : 'otp',
+          allowOtp: fallbackEff.allowOtp,
+          allowPassword: fallbackEff.allowPassword,
+          hasPrimaryDevice: false,
+          hasPassword: false,
+          canUsePasswordPin: false
+        });
+      }
+
+      // Official Main Admin Gmail strictly requires Gmail OTP + 4-digit PIN every time
+      if (isOfficialAdminEmail(cleanEmail)) {
+        return res.json({
+          success: true,
+          policy: 'otp',
+          mode: 'otp',
+          allowOtp: true,
+          allowPassword: false,
+          hasPrimaryDevice: false,
+          hasPassword: false,
+          canUsePasswordPin: false,
+          isAdmin: true
+        });
+      }
+
+      const resolvedUser = await resolveExistingUserByEmailStrict(cleanEmail);
+      if (!resolvedUser || !resolvedUser.uid) {
+        return res.json({
+          success: true,
+          policy: fallbackEff.policy,
+          mode: fallbackEff.policy === 'password' ? 'password_pin' : 'otp',
+          allowOtp: fallbackEff.allowOtp,
+          allowPassword: fallbackEff.allowPassword,
+          hasPrimaryDevice: false,
+          hasPassword: false,
+          canUsePasswordPin: false
+        });
+      }
+
+      const targetUid = resolvedUser.uid;
+      const [uSnap, sSnap] = await Promise.all([
+        getDoc(doc(db, 'users', targetUid)).catch(() => null),
+        getDoc(doc(db, 'user_sessions', targetUid)).catch(() => null)
+      ]);
+      if (!uSnap || !uSnap.exists()) {
+        return res.json({
+          success: true,
+          policy: fallbackEff.policy,
+          mode: fallbackEff.policy === 'password' ? 'password_pin' : 'otp',
+          allowOtp: fallbackEff.allowOtp,
+          allowPassword: fallbackEff.allowPassword,
+          hasPrimaryDevice: false,
+          hasPassword: false,
+          canUsePasswordPin: false
+        });
+      }
+
+      const uData = uSnap.data() as any;
+      if (uData.accountDeleted === true || String(uData.status || '') === 'deleted') {
+        return res.json({
+          success: true,
+          policy: fallbackEff.policy,
+          mode: 'otp',
+          allowOtp: fallbackEff.allowOtp,
+          allowPassword: fallbackEff.allowPassword,
+          hasPrimaryDevice: false,
+          hasPassword: false,
+          canUsePasswordPin: false
+        });
+      }
+
+      const userOverride = normalizeMemberLoginOverride(uData.loginMethodOverride);
+      const eff = resolveEffectiveLoginPolicy(globalPolicy, userOverride);
+
+      const sData = sSnap && sSnap.exists() ? (sSnap.data() as any) : null;
+      const activeArr = Array.isArray(sData?.activeSessions)
+        ? sData.activeSessions.filter((s: any) => s && typeof s === 'object' && s.tokenHash)
+        : [];
+      const hasPrimaryDevice =
+        activeArr.length > 0 ||
+        Boolean(sData?.activeSessionToken) ||
+        (Number(sData?.activeSessionCount || 0) > 0);
+      const hasPassword = Boolean(uData.twoStepEnabled === true && uData.twoStepPasscodeHash);
+
+      const mode: 'otp' | 'password_pin' =
+        eff.policy === 'otp'
+          ? 'otp'
+          : eff.policy === 'password'
+          ? 'password_pin'
+          : (hasPrimaryDevice && hasPassword ? 'password_pin' : 'otp');
+
+      return res.json({
+        success: true,
+        policy: eff.policy,
+        userOverride,
+        mode,
+        allowOtp: eff.allowOtp,
+        allowPassword: eff.allowPassword,
+        hasPrimaryDevice,
+        hasPassword,
+        canUsePasswordPin: hasPassword && eff.allowPassword
+      });
+    } catch {
+      return res.json({
+        success: true,
+        policy: 'both',
+        mode: 'otp',
+        allowOtp: true,
+        allowPassword: true,
+        hasPrimaryDevice: false,
+        hasPassword: false,
+        canUsePasswordPin: false
+      });
+    }
+  });
+
+  // Step 1 of 3-Step Login: Verify Gmail + 6+ char Password FIRST, then auto-send 6-digit Gmail OTP (unless Admin set password-only policy).
+  app.post('/api/auth/verify-password-and-send-otp', async (req, res) => {
+    try {
+      await ensureServerFirestoreAuth();
+      if (!db) {
+        return res.status(503).json({ success: false, error: 'database_unavailable' });
+      }
+      const { email, twoStepPassword } = req.body || {};
+      const cleanEmail = String(email || '').trim().toLowerCase();
+      const cleanCode = String(twoStepPassword || '').trim();
+
+      if (!cleanEmail || !cleanEmail.includes('@') || !cleanEmail.includes('.')) {
+        return res.status(400).json({ success: false, error: 'সঠিক নিবন্ধিত Gmail ঠিকানা দিন।' });
+      }
+      if (isOfficialAdminEmail(cleanEmail)) {
+        return res.status(403).json({
+          success: false,
+          code: 'admin_requires_otp_pin',
+          error: 'মেইন এডমিন অ্যাকাউন্টে অবশ্যই Gmail OTP ও ৪ সংখ্যার পিন দিয়ে লগইন করতে হবে।'
+        });
+      }
+      if (!isValidTwoStepVerifyCode(cleanCode)) {
+        return res.status(400).json({ success: false, error: 'কমপক্ষে ৬ অক্ষরের সঠিক পাসওয়ার্ড দিন।' });
+      }
+
+      const resolvedUser = await resolveExistingUserByEmailStrict(String(email).trim());
+      if (!resolvedUser || !resolvedUser.uid) {
+        return res.status(404).json({
+          success: false,
+          code: 'user_not_found',
+          error: 'এই জিমেইলে রেজিস্ট্রেশন করা নেই।'
+        });
+      }
+
+      const targetUid = resolvedUser.uid;
+      const userRef = doc(db, 'users', targetUid);
+      const uSnap = await getDoc(userRef);
+      if (!uSnap.exists()) {
+        return res.status(404).json({ success: false, code: 'user_not_found', error: 'অ্যাকাউন্ট পাওয়া যায়নি।' });
+      }
+      const userData = uSnap.data() as any;
+
+      if (userData.accountDeleted === true || String(userData.status || '') === 'deleted') {
+        return res.status(403).json({
+          success: false,
+          code: 'account_deleted',
+          error: 'এই অ্যাকাউন্টটি স্থায়ীভাবে মুছে ফেলা হয়েছে।'
+        });
+      }
+
+      const globalPolicy = await getGlobalMemberLoginPolicyFromDb();
+      const userOverride = normalizeMemberLoginOverride(userData.loginMethodOverride);
+      const eff = resolveEffectiveLoginPolicy(globalPolicy, userOverride);
+
+      if (!eff.allowPassword) {
+        return res.status(403).json({
+          success: false,
+          code: 'password_login_disabled',
+          error: 'এডমিন প্যানেল থেকে এই অ্যাকাউন্টের পাসওয়ার্ড লগইন বন্ধ রাখা হয়েছে। অনুগ্রহ করে Gmail OTP দিয়ে লগইন করুন।'
+        });
+      }
+
+      if (!userData.twoStepEnabled || !userData.twoStepPasscodeHash) {
+        return res.status(400).json({
+          success: false,
+          code: 'two_step_not_enabled',
+          error: 'এই অ্যাকাউন্টে এখনো পাসওয়ার্ড সেট করা নেই। অনুগ্রহ করে Gmail OTP দিয়ে লগইন করুন অথবা এডমিনের সাথে যোগাযোগ করুন।'
+        });
+      }
+
+      const now = Date.now();
+      const lockedUntil = Number(userData.twoStepLockedUntil || 0);
+      if (lockedUntil > now) {
+        const waitSec = Math.max(1, Math.ceil((lockedUntil - now) / 1000));
+        return res.status(423).json({
+          success: false,
+          locked: true,
+          error: `অতিরিক্ত ভুল পাসওয়ার্ড দেওয়ার কারণে লগইন সাময়িকভাবে লক আছে। ${formatCooldownBn(waitSec)} পর আবার চেষ্টা করুন।`
+        });
+      }
+
+      const isMatch = verifyTwoStepSecretFlexible(cleanCode, userData.twoStepPasscodeHash);
+      if (!isMatch) {
+        const prevAttempts = (lockedUntil > 0 && lockedUntil <= now) ? 0 : (Number(userData.twoStepFailedAttempts) || 0);
+        const nextAttempts = prevAttempts + 1;
+        const maxAttempts = 5;
+        if (nextAttempts >= maxAttempts) {
+          await updateDoc(userRef, {
+            twoStepFailedAttempts: nextAttempts,
+            twoStepLockedUntil: now + 15 * 60 * 1000,
+            updatedAt: new Date(now).toISOString()
+          }).catch(() => {});
+          return res.status(423).json({
+            success: false,
+            locked: true,
+            remainingAttempts: 0,
+            error: '৫ বার ভুল পাসওয়ার্ড দেওয়া হয়েছে! নিরাপত্তার জন্য ১৫ মিনিটের জন্য লগইন লক করা হলো।'
+          });
+        }
+        const remaining = maxAttempts - nextAttempts;
+        await updateDoc(userRef, {
+          twoStepFailedAttempts: nextAttempts,
+          updatedAt: new Date(now).toISOString()
+        }).catch(() => {});
+        return res.status(401).json({
+          success: false,
+          code: 'invalid_password',
+          remainingAttempts: remaining,
+          error: `পাসওয়ার্ড সঠিক নয়। আর ${remaining} বার চেষ্টা করতে পারবেন।`
+        });
+      }
+
+      await updateDoc(userRef, {
+        twoStepFailedAttempts: 0,
+        twoStepLockedUntil: 0,
+        updatedAt: new Date(now).toISOString()
+      }).catch(() => {});
+
+      const [namePart, domainPart] = cleanEmail.split('@');
+      const maskedEmail =
+        namePart && domainPart
+          ? `${namePart.length > 3 ? `${namePart.slice(0, 2)}••••${namePart.slice(-2)}` : `${namePart.slice(0, 1)}•••`}@${domainPart}`
+          : cleanEmail;
+
+      // If Admin explicitly set password-only policy for this user/globally, skip OTP step cleanly.
+      if (!eff.allowOtp) {
+        return res.json({
+          success: true,
+          requiresOtp: false,
+          policy: eff.policy,
+          maskedEmail
+        });
+      }
+
+      // Enforce progressive 3/day OTP rate limit before sending OTP
+      const rateStatus = getOtpRateLimitStatus(cleanEmail, now);
+      if (rateStatus.rateLimited) {
+        return res.status(429).json({
+          success: false,
+          code: 'otp_rate_limit',
+          rateLimited: true,
+          sendsUsed: rateStatus.sendsUsed,
+          freeSendsRemaining: rateStatus.freeSendsRemaining,
+          retryAfterSeconds: rateStatus.retryAfterSeconds,
+          nextAllowedAt: rateStatus.nextAllowedAt,
+          error: formatOtpLimitMessageBn(rateStatus.sendsUsed, rateStatus.retryAfterSeconds)
+        });
+      }
+
+      const generatedOtp = String(crypto.randomInt(100000, 1000000));
+      const expiresAt = now + 5 * 60 * 1000;
+      const otpRecord = {
+        email: cleanEmail,
+        otpHash: hashSecret(generatedOtp),
+        purpose: 'login',
+        passwordVerified: true,
+        passwordVerifiedAtMs: now,
+        attempts: 0,
+        maxAttempts: 5,
+        used: false,
+        expiresAt,
+        createdAtMs: now,
+        createdAt: new Date(now).toISOString()
+      };
+
+      inMemoryOtpStore.set(`email_${cleanEmail}`, otpRecord);
+      await setDoc(doc(db, 'otp_verifications', `email_${cleanEmail}`), otpRecord).catch((dbErr) => {
+        console.warn('[OTP Firestore Save Warning]:', dbErr?.message || dbErr);
+      });
+      deleteDoc(doc(db, 'otp_codes', cleanEmail)).catch(() => {});
+
+      const sendResult = await sendEmailOtpUniversal(cleanEmail, generatedOtp);
+      if (!sendResult.success) {
+        return res.status(502).json({
+          success: false,
+          error: 'ইমেইলে ওটিপি পাঠাতে সমস্যা হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।'
+        });
+      }
+
+      const updatedRate = recordOtpSendSuccess(cleanEmail, now);
+      console.log(`[3-Step Login] Password verified; auto-sent 6-digit OTP to ${maskedEmail} (sendsUsed=${updatedRate.sendsUsed})`);
+
+      return res.json({
+        success: true,
+        requiresOtp: true,
+        policy: eff.policy,
+        maskedEmail,
+        expiresInSeconds: 300,
+        sendsUsed: updatedRate.sendsUsed,
+        freeSendsRemaining: updatedRate.freeSendsRemaining,
+        rateLimited: updatedRate.rateLimited,
+        retryAfterSeconds: updatedRate.retryAfterSeconds,
+        nextAllowedAt: updatedRate.nextAllowedAt,
+        user: {
+          uid: targetUid,
+          name: userData.name || 'সম্মানিত সদস্য',
+          email: userData.email || cleanEmail,
+          memberId: userData.memberId || '',
+          phone: userData.phone || '',
+          role: userData.role || 'user'
+        }
+      });
+    } catch (err: any) {
+      console.error('[Verify Password & Send OTP Error]:', err);
+      return res.status(500).json({ success: false, error: 'যাচাই করতে সার্ভার সমস্যা হয়েছে। আবার চেষ্টা করুন।' });
+    }
+  });
+
+  // Member Direct Login via 6+ char Two-Step Password + 4-digit PIN + Mandatory GPS
+  // Backward compatible with legacy 6-digit hashed passcodes. Strictly hashed via scrypt + timingSafeEqual.
+  app.post('/api/auth/login-with-two-step', async (req, res) => {
+    try {
+      await ensureServerFirestoreAuth();
+      if (!db) {
+        return res.status(503).json({ success: false, error: 'database_unavailable' });
+      }
+
+      const {
+        email,
+        twoStepPassword,
+        pin,
+        requirePin,
+        requireGps,
+        gps: rawGps,
+        location: rawLocation,
+        device,
+        ipAddress
+      } = req.body || {};
+
+      const cleanEmail = String(email || '').trim().toLowerCase();
+      const cleanCode = String(twoStepPassword || '').trim();
+      const cleanPin = String(pin ?? '')
+        .replace(/[০-৯]/g, (d) => String('০১২৩৪৫৬৭৮৯'.indexOf(d)))
+        .replace(/\D/g, '')
+        .trim();
+
+      if (!cleanEmail || !cleanEmail.includes('@')) {
+        return res.status(400).json({ success: false, error: 'সঠিক নিবন্ধিত Gmail ঠিকানা দিন।' });
+      }
+      if (!isValidTwoStepVerifyCode(cleanCode)) {
+        return res.status(400).json({ success: false, error: 'কমপক্ষে ৬ অক্ষরের সঠিক পাসওয়ার্ড দিন।' });
+      }
+      if (requirePin && !/^\d{4}$/.test(cleanPin)) {
+        return res.status(400).json({ success: false, code: 'pin_required', error: 'অনুগ্রহ করে আপনার ৪ সংখ্যার সঠিক পিন দিন।' });
+      }
+
+      if (isOfficialAdminEmail(cleanEmail)) {
+        return res.status(403).json({
+          success: false,
+          code: 'admin_requires_otp_pin',
+          error: 'মেইন এডমিন অ্যাকাউন্টে অবশ্যই Gmail OTP ও ৪ সংখ্যার পিন দিয়ে লগইন করতে হবে।'
+        });
+      }
+
+      const resolvedUser = await resolveExistingUserByEmailStrict(String(email).trim());
+      if (!resolvedUser || !resolvedUser.uid) {
+        return res.status(404).json({
+          success: false,
+          code: 'user_not_found',
+          error: 'এই জিমেইলে রেজিস্ট্রেশন করা নেই।'
+        });
+      }
+
+      const targetUid = resolvedUser.uid;
+      const userRef = doc(db, 'users', targetUid);
+      const uSnap = await getDoc(userRef);
+      if (!uSnap.exists()) {
+        return res.status(404).json({ success: false, code: 'user_not_found', error: 'অ্যাকাউন্ট পাওয়া যায়নি।' });
+      }
+      const userData = uSnap.data() as any;
+
+      if (userData.accountDeleted === true || String(userData.status || '') === 'deleted') {
+        return res.status(403).json({
+          success: false,
+          code: 'account_deleted',
+          error: 'এই অ্যাকাউন্টটি স্থায়ীভাবে মুছে ফেলা হয়েছে।'
+        });
+      }
+
+      const globalPolicy = await getGlobalMemberLoginPolicyFromDb();
+      const userOverride = normalizeMemberLoginOverride(userData.loginMethodOverride);
+      const eff = resolveEffectiveLoginPolicy(globalPolicy, userOverride);
+      if (!eff.allowPassword) {
+        return res.status(403).json({
+          success: false,
+          code: 'password_login_disabled',
+          error: 'এডমিন প্যানেল থেকে এই অ্যাকাউন্টের পাসওয়ার্ড লগইন বন্ধ রাখা হয়েছে। অনুগ্রহ করে Gmail OTP দিয়ে লগইন করুন।'
+        });
+      }
+
+      if (!userData.twoStepEnabled || !userData.twoStepPasscodeHash) {
+        return res.status(400).json({
+          success: false,
+          code: 'two_step_not_enabled',
+          error: 'এই অ্যাকাউন্টে এখনো পাসওয়ার্ড সেট করা নেই। অনুগ্রহ করে Gmail OTP দিয়ে লগইন করুন অথবা এডমিনের সাথে যোগাযোগ করুন।'
+        });
+      }
+
+      const now = Date.now();
+      const lockedUntil = Number(userData.twoStepLockedUntil || 0);
+      if (lockedUntil > now) {
+        const waitSec = Math.max(1, Math.ceil((lockedUntil - now) / 1000));
+        return res.status(423).json({
+          success: false,
+          locked: true,
+          error: `অতিরিক্ত ভুল পাসওয়ার্ড দেওয়ার কারণে লগইন সাময়িকভাবে লক আছে। ${formatCooldownBn(waitSec)} পর আবার চেষ্টা করুন।`
+        });
+      }
+
+      const isMatch = verifyTwoStepSecretFlexible(cleanCode, userData.twoStepPasscodeHash);
+      if (!isMatch) {
+        const prevAttempts = (lockedUntil > 0 && lockedUntil <= now) ? 0 : (Number(userData.twoStepFailedAttempts) || 0);
+        const nextAttempts = prevAttempts + 1;
+        const maxAttempts = 5;
+        if (nextAttempts >= maxAttempts) {
+          await updateDoc(userRef, {
+            twoStepFailedAttempts: nextAttempts,
+            twoStepLockedUntil: now + 15 * 60 * 1000,
+            updatedAt: new Date(now).toISOString()
+          }).catch(() => {});
+          return res.status(423).json({
+            success: false,
+            locked: true,
+            remainingAttempts: 0,
+            error: '৫ বার ভুল পাসওয়ার্ড দেওয়া হয়েছে! নিরাপত্তার জন্য ১৫ মিনিটের জন্য লগইন লক করা হলো।'
+          });
+        }
+        const remaining = maxAttempts - nextAttempts;
+        await updateDoc(userRef, {
+          twoStepFailedAttempts: nextAttempts,
+          updatedAt: new Date(now).toISOString()
+        }).catch(() => {});
+        return res.status(401).json({
+          success: false,
+          code: 'invalid_password',
+          remainingAttempts: remaining,
+          error: `পাসওয়ার্ড সঠিক নয়। আর ${remaining} বার চেষ্টা করতে পারবেন।`
+        });
+      }
+
+      // Strictly verify 4-digit PIN when required or provided (independent from Two-Step password)
+      if (requirePin || cleanPin.length > 0) {
+        if (!/^\d{4}$/.test(cleanPin)) {
+          return res.status(400).json({ success: false, code: 'pin_required', error: 'অনুগ্রহ করে আপনার ৪ সংখ্যার সঠিক পিন দিন।' });
+        }
+        const pinLockedUntil = Number(userData.pinLockedUntil || 0);
+        if (pinLockedUntil > now) {
+          const waitSec = Math.max(1, Math.ceil((pinLockedUntil - now) / 1000));
+          return res.status(423).json({
+            success: false,
+            locked: true,
+            code: 'pin_locked',
+            error: `অতিরিক্ত ভুল পিন দেওয়ার কারণে লগইন সাময়িকভাবে লক আছে। ${formatCooldownBn(waitSec)} পর আবার চেষ্টা করুন।`
+          });
+        }
+
+        let isPinMatch = false;
+        let matchedViaLegacyPlain = false;
+        if (userData.pinHash) {
+          isPinMatch = verifySecret(cleanPin, userData.pinHash);
+        }
+        if (!isPinMatch) {
+          const legacyPin = String(userData.pin || userData.appLockCode || userData.walletPin || userData.securityPin || '').trim();
+          if (legacyPin && /^\d{4}$/.test(legacyPin) && cleanPin === legacyPin) {
+            isPinMatch = true;
+            matchedViaLegacyPlain = true;
+          }
+        }
+        if (!isPinMatch) {
+          const prevPinAttempts = (pinLockedUntil > 0 && pinLockedUntil <= now) ? 0 : (Number(userData.pinFailedAttempts) || 0);
+          const nextPinAttempts = prevPinAttempts + 1;
+          const maxPinAttempts = 5;
+          if (nextPinAttempts >= maxPinAttempts) {
+            await updateDoc(userRef, {
+              pinFailedAttempts: nextPinAttempts,
+              pinLockedUntil: now + 15 * 60 * 1000,
+              updatedAt: new Date(now).toISOString()
+            }).catch(() => {});
+            return res.status(423).json({
+              success: false,
+              locked: true,
+              code: 'pin_locked',
+              remainingAttempts: 0,
+              error: '৫ বার ভুল পিন দেওয়া হয়েছে! নিরাপত্তার জন্য ১৫ মিনিটের জন্য লগইন লক করা হলো।'
+            });
+          }
+          const remPin = maxPinAttempts - nextPinAttempts;
+          await updateDoc(userRef, {
+            pinFailedAttempts: nextPinAttempts,
+            updatedAt: new Date(now).toISOString()
+          }).catch(() => {});
+          return res.status(401).json({
+            success: false,
+            code: 'invalid_pin',
+            remainingAttempts: remPin,
+            error: `ভুল পিন! আর ${remPin} বার চেষ্টা করতে পারবেন।`
+          });
+        }
+
+        const pinResetUpdates: Record<string, any> = {
+          twoStepFailedAttempts: 0,
+          twoStepLockedUntil: 0,
+          pinFailedAttempts: 0,
+          pinLockedUntil: 0,
+          updatedAt: new Date(now).toISOString()
+        };
+        if (!userData.pinHash && matchedViaLegacyPlain) {
+          pinResetUpdates.pinHash = hashSecret(cleanPin);
+        }
+        await updateDoc(userRef, pinResetUpdates).catch(() => {});
+      } else {
+        // Reset password failure counter on success
+        await updateDoc(userRef, {
+          twoStepFailedAttempts: 0,
+          twoStepLockedUntil: 0,
+          updatedAt: new Date(now).toISOString()
+        }).catch(() => {});
+      }
+
+      // Resolve location via hardware GPS or real Server IP Geolocation fallback
+      let gps = rawGps;
+      let location = rawLocation;
+      const gpsLat = Number(gps?.latitude ?? gps?.lat);
+      const gpsLng = Number(gps?.longitude ?? gps?.lng);
+      if (requireGps && (!Number.isFinite(gpsLat) || !Number.isFinite(gpsLng))) {
+        return res.status(400).json({
+          success: false,
+          code: 'gps_required',
+          error: 'অ্যাপে প্রবেশ করতে অবশ্যই Location Permission Allow করুন।'
+        });
+      }
+      if (!Number.isFinite(gpsLat) || !Number.isFinite(gpsLng)) {
+        const resolved = await resolveRealIpLocationOnServer(req, ipAddress);
+        gps = {
+          latitude: resolved.latitude,
+          longitude: resolved.longitude,
+          accuracy: resolved.accuracy,
+          isRealGPS: false,
+          source: resolved.source
+        };
+        if (!location || !location.fullAddress) {
+          location = {
+            latitude: resolved.latitude,
+            longitude: resolved.longitude,
+            accuracy: resolved.accuracy,
+            isRealGPS: false,
+            country: resolved.country,
+            division: resolved.division,
+            district: resolved.district,
+            upazila: resolved.upazila,
+            village: resolved.village,
+            nearestArea: resolved.nearestArea,
+            fullAddress: resolved.fullAddress
+          };
+        }
+      }
+
+      // Check multi-device limit (max 5) & Primary device approval handshake for NEW devices
+      const approvalCheck = await maybeRequirePrimaryDeviceApproval(targetUid, userData, {
+        gps,
+        location,
+        device,
+        ipAddress,
+        req
+      });
+      if (approvalCheck.limitReached) {
+        return res.status(403).json({
+          success: false,
+          code: 'max_devices_reached',
+          error: `একটি অ্যাকাউন্টে সর্বোচ্চ ${MAX_ALLOWED_ACTIVE_DEVICES}টি ডিভাইস একসাথে চালানো যাবে। নতুন ডিভাইস যুক্ত করতে মেইন ডিভাইস থেকে একটি পুরোনো ডিভাইস সরিয়ে দিন।`
+        });
+      }
+      if (approvalCheck.requiresApproval) {
+        return res.status(200).json({
+          success: false,
+          requiresPrimaryApproval: true,
+          approvalRequestId: approvalCheck.approvalRequestId,
+          expiresAt: approvalCheck.expiresAt,
+          deviceSummary: approvalCheck.deviceSummary,
+          message: 'মেইন ডিভাইসে অনুমতির অনুরোধ পাঠানো হয়েছে। অনুগ্রহ করে মেইন ডিভাইস থেকে অনুমতি দিন।'
+        });
+      }
+
+      const sessionResult = await persistSingleDeviceSession(targetUid, userData, {
+        gps,
+        location,
+        device,
+        ipAddress,
+        req
+      });
+
+      userEmailCache.delete(cleanEmail);
+      const safeUser = buildSafeUserPayload({
+        ...userData,
+        uid: targetUid
+      });
+
+      return res.json({
+        success: true,
+        uid: targetUid,
+        activeSessionToken: sessionResult.activeSessionToken,
+        kickedPreviousDevice: sessionResult.kickedPreviousDevice,
+        isPrimaryDevice: sessionResult.isPrimaryDevice,
+        primaryDeviceId: sessionResult.primaryDeviceId,
+        user: {
+          ...safeUser,
+          activeSessionToken: sessionResult.activeSessionToken,
+          activeSessionDeviceId: String(device?.deviceId || ''),
+          activeSessionCount: sessionResult.activeSessionCount,
+          currentDeviceId: String(device?.deviceId || ''),
+          primaryDeviceId: sessionResult.primaryDeviceId,
+          isPrimaryDevice: sessionResult.isPrimaryDevice
+        }
+      });
+    } catch (err: any) {
+      console.error('[Login With Two-Step Error]:', err);
+      return res.status(500).json({ success: false, error: 'পাসওয়ার্ড দিয়ে লগইনে সার্ভার সমস্যা হয়েছে।' });
+    }
+  });
+
+  // Reset / Set 8+ character flexible Two-Step Verification Password after verifying Gmail OTP token
+  app.post('/api/auth/reset-two-step-password', async (req, res) => {
+    try {
+      await ensureServerFirestoreAuth();
+      if (!db) {
+        return res.status(503).json({ success: false, error: 'database_unavailable' });
+      }
+      const { email, otpVerificationToken, newPassword } = req.body || {};
+      const cleanEmail = String(email || '').trim().toLowerCase();
+      const cleanPass = String(newPassword || '').trim();
+
+      if (!cleanEmail || !cleanEmail.includes('@')) {
+        return res.status(400).json({ success: false, error: 'বৈধ ইমেইল ঠিকানা দিন।' });
+      }
+      if (!isValidNewTwoStepCode(cleanPass)) {
+        return res.status(400).json({ success: false, error: 'নতুন পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে (নাম, সংখ্যা বা চিহ্ন ব্যবহার করা যাবে)।' });
+      }
+      if (!verifyEmailVerifiedToken(cleanEmail, otpVerificationToken)) {
+        return res.status(401).json({
+          success: false,
+          code: 'invalid_or_expired_otp_token',
+          error: 'ইমেইল ওটিপি যাচাইয়ের মেয়াদ শেষ হয়েছে। অনুগ্রহ করে পুনরায় ওটিপি যাচাই করুন।'
+        });
+      }
+
+      const resolvedUser = await resolveExistingUserByEmailStrict(cleanEmail);
+      if (!resolvedUser || !resolvedUser.uid) {
+        return res.status(404).json({ success: false, error: 'এই ইমেইলে কোনো অ্যাকাউন্ট পাওয়া যায়নি।' });
+      }
+
+      const nowIso = new Date().toISOString();
+      await updateDoc(doc(db, 'users', resolvedUser.uid), {
+        twoStepEnabled: true,
+        twoStepPasscodeHash: hashSecret(cleanPass),
+        twoStepLength: cleanPass.length,
+        twoStepFailedAttempts: 0,
+        twoStepLockedUntil: 0,
+        twoStepUpdatedAt: nowIso,
+        updatedAt: nowIso
+      });
+
+      await addDoc(collection(db, 'user_notifications'), {
+        userId: resolvedUser.uid,
+        title: '🔐 টু-স্টেপ পাসওয়ার্ড আপডেট হয়েছে',
+        body: 'আপনার অ্যাকাউন্টের টু-স্টেপ ভেরিফিকেশন পাসওয়ার্ড সফলভাবে রিসেট করা হয়েছে। (আপনার ৪ সংখ্যার পিন অপরিবর্তিত রয়েছে।)',
+        message: 'আপনার অ্যাকাউন্টের টু-স্টেপ ভেরিফিকেশন পাসওয়ার্ড সফলভাবে রিসেট করা হয়েছে।',
+        category: 'security',
+        read: false,
+        createdAt: nowIso
+      }).catch(() => {});
+
+      userEmailCache.delete(cleanEmail);
+      return res.json({ success: true, twoStepEnabled: true, message: 'নতুন টু-স্টেপ পাসওয়ার্ড সফলভাবে সেট করা হয়েছে।' });
+    } catch (err: any) {
+      console.error('[Reset Two-Step Error]:', err);
+      return res.status(500).json({ success: false, error: 'পাসওয়ার্ড রিসেট করতে সমস্যা হয়েছে।' });
     }
   });
 
@@ -2047,10 +4737,14 @@ async function startServer() {
       await ensureServerFirestoreAuth();
       const targetUid = String(req.body?.uid || req.body?.userId || '').trim();
       const providedToken = String(req.headers['x-session-token'] || req.body?.activeSessionToken || '').trim();
+      const providedDeviceId = String(req.headers['x-device-id'] || req.body?.deviceId || '').trim();
+      const authHeader = String(req.headers['authorization'] || '').trim();
+      const bearerAdminToken = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+      const providedAdminToken = String(req.headers['x-admin-token'] || bearerAdminToken || req.body?.adminToken || '').trim();
       if (!targetUid) {
         return res.status(400).json({ valid: false, reason: 'missing_uid' });
       }
-      const result = await validateUserSessionOnServer(targetUid, providedToken);
+      const result = await validateUserSessionOnServer(targetUid, providedToken, providedDeviceId, providedAdminToken);
       if (!result.valid) {
         return res.status(401).json({
           valid: false,
@@ -2059,35 +4753,98 @@ async function startServer() {
           message: result.message
         });
       }
-      return res.json({ valid: true });
+      return res.json({ valid: true, isPrimaryDevice: Boolean(result.isPrimaryDevice) });
     } catch (err: any) {
       return res.json({ valid: true });
     }
   });
 
-  // Authoritative Single-Session Logout (clears active session ONLY if token matches, so kicked phone cannot log out new phone)
+  // Authoritative Multi-Device Logout (removes ONLY this device; keeps remaining active devices signed in!)
   app.post('/api/auth/logout', async (req, res) => {
     try {
       await ensureServerFirestoreAuth();
       if (!db) return res.json({ success: true });
       const targetUid = String(req.body?.uid || req.body?.userId || '').trim();
       const providedToken = String(req.headers['x-session-token'] || req.body?.activeSessionToken || '').trim();
+      const providedDeviceId = String(req.headers['x-device-id'] || req.body?.deviceId || '').trim();
       if (!targetUid) return res.json({ success: true });
 
-      const userSnap = await getDoc(doc(db, 'users', targetUid)).catch(() => null);
+      const [sessSnap, userSnap] = await Promise.all([
+        getDoc(doc(db, 'user_sessions', targetUid)).catch(() => null),
+        getDoc(doc(db, 'users', targetUid)).catch(() => null)
+      ]);
       if (userSnap && userSnap.exists()) {
         const uData = userSnap.data() as any;
-        const currentToken = String(uData?.activeSessionToken || '').trim();
-        if (currentToken && providedToken && currentToken !== providedToken) {
+        const sessData = sessSnap && sessSnap.exists() ? (sessSnap.data() as any) : null;
+        const currentToken = String(sessData?.activeSessionToken || uData?.activeSessionToken || '').trim();
+        const existingSessions: any[] = Array.isArray(sessData?.activeSessions)
+          ? sessData.activeSessions.filter((s: any) => s && typeof s === 'object' && s.tokenHash)
+          : [];
+        const providedTokenHash = providedToken
+          ? crypto.createHash('sha256').update(providedToken).digest('hex')
+          : '';
+        const nowIso = new Date().toISOString();
+
+        if (existingSessions.length > 0) {
+          const remaining = existingSessions.filter((s: any) => {
+            const matchTok =
+              providedTokenHash &&
+              (s.tokenHash === providedTokenHash ||
+                (Array.isArray(s.previousTokenHashes) && s.previousTokenHashes.includes(providedTokenHash)));
+            const matchDev = providedDeviceId && String(s.deviceId || '').trim() === providedDeviceId;
+            return !(matchTok || matchDev);
+          });
+
+          if (remaining.length === existingSessions.length) {
+            // Stale/unrecognized device calling logout — never touch other active devices!
+            return res.json({ success: true, ignoredStaleDevice: true });
+          }
+
+          if (remaining.length > 0) {
+            // Promote next active device if Primary logged out, keeping all other active devices logged in
+            const hasPrimary = remaining.some((s: any) => s.isPrimary === true);
+            const normalizedRemaining = hasPrimary
+              ? remaining
+              : remaining.map((s: any, idx: number) => ({ ...s, isPrimary: idx === 0 }));
+            const nextPrimary = normalizedRemaining.find((s: any) => s.isPrimary === true) || normalizedRemaining[0];
+            const nextPrimaryDevId = String(nextPrimary?.deviceId || '').trim();
+            await Promise.all([
+              setDoc(
+                doc(db, 'user_sessions', targetUid),
+                {
+                  activeSessions: normalizedRemaining,
+                  activeSessionCount: normalizedRemaining.length,
+                  primaryDeviceId: nextPrimaryDevId,
+                  deviceId: nextPrimaryDevId,
+                  updatedAt: nowIso
+                },
+                { merge: true }
+              ).catch(() => {}),
+              updateDoc(doc(db, 'users', targetUid), {
+                isLoggedIn: true,
+                activeSessionCount: normalizedRemaining.length,
+                primaryDeviceId: nextPrimaryDevId,
+                activeSessionDeviceId: nextPrimaryDevId,
+                currentDeviceId: nextPrimaryDevId,
+                activeDeviceTokens: normalizedRemaining.map((s: any) => String(s.deviceId || '')).filter(Boolean),
+                updatedAt: nowIso
+              }).catch(() => {})
+            ]);
+            return res.json({ success: true, remainingActiveDevices: normalizedRemaining.length });
+          }
+        } else if (currentToken && providedToken && currentToken !== providedToken) {
           // Stale/kicked phone calling logout — do NOT disturb the active session on the new phone!
           return res.json({ success: true, ignoredStaleDevice: true });
         }
-        const nowIso = new Date().toISOString();
+
         await updateDoc(doc(db, 'users', targetUid), {
           isLoggedIn: false,
           deviceStatus: 'Offline',
           activeSessionCount: 0,
           activeSessionToken: '',
+          activeSessionDeviceId: '',
+          primaryDeviceId: '',
+          activeDeviceTokens: [],
           updatedAt: nowIso
         }).catch(() => {});
         await deleteDoc(doc(db, 'user_sessions', targetUid)).catch(() => {});
@@ -2115,7 +4872,7 @@ async function startServer() {
           if (uSnap.exists()) existingUserData = uSnap.data();
         } catch (e) {}
       }
-      if (gps || device || location) {
+      if (gps || device || location || deviceId || activeSessionToken) {
         const sessRes = await persistSingleDeviceSession(targetUid, existingUserData, {
           gps,
           location,
@@ -2124,17 +4881,12 @@ async function startServer() {
           req,
           providedSessionToken: activeSessionToken
         });
-        return res.json({ success: true, uid: targetUid, activeSessionToken: sessRes.activeSessionToken });
-      }
-      const loginPayload = {
-        activeSessionToken: activeSessionToken || ('sess_' + Date.now()),
-        activeSessionDeviceId: deviceId || 'unknown',
-        activeSessionCount: 1,
-        lastLoginAt: new Date().toISOString(),
-        isLoggedIn: true
-      };
-      if (db) {
-        await updateDoc(doc(db, 'users', targetUid), loginPayload).catch(() => {});
+        return res.json({
+          success: true,
+          uid: targetUid,
+          activeSessionToken: sessRes.activeSessionToken,
+          activeSessionCount: sessRes.activeSessionCount
+        });
       }
       return res.json({ success: true, uid: targetUid });
     } catch (err: any) {
@@ -3197,14 +5949,21 @@ async function startServer() {
         return res.status(400).json({ success: false, error: 'এই অ্যাকাউন্টে কোনো বৈধ ইমেইল যুক্ত নেই। অ্যাডমিন আনলক রিকোয়েস্ট পাঠান।' });
       }
 
-      // Rate limit: max 30 OTP requests per hour per email
+      // Persistent OTP rate limit: 1st instant, 2nd 2m, 3rd 5m, 4th+ 24h
       const now = Date.now();
-      const history = (pinResetRateLimit.get(targetEmail) || []).filter(t => now - t < 3600000);
-      if (history.length >= 30) {
-        return res.status(429).json({ success: false, error: 'অতিরিক্ত ওটিপি অনুরোধ করা হয়েছে। কিছুক্ষণ পর আবার চেষ্টা করুন।' });
+      const rateStatus = getOtpRateLimitStatus(targetEmail, now);
+      if (rateStatus.rateLimited) {
+        return res.status(429).json({
+          success: false,
+          code: 'otp_rate_limit',
+          rateLimited: true,
+          sendsUsed: rateStatus.sendsUsed,
+          freeSendsRemaining: rateStatus.freeSendsRemaining,
+          retryAfterSeconds: rateStatus.retryAfterSeconds,
+          nextAllowedAt: rateStatus.nextAllowedAt,
+          error: formatOtpLimitMessageBn(rateStatus.sendsUsed, rateStatus.retryAfterSeconds)
+        });
       }
-      history.push(now);
-      pinResetRateLimit.set(targetEmail, history);
 
       const generatedOtp = String(crypto.randomInt(100000, 1000000));
       const expiresAt = now + 5 * 60 * 1000; // 5 minutes strict expiry
@@ -3229,12 +5988,22 @@ async function startServer() {
           return res.status(502).json({ success: false, error: 'ইমেইলে ওটিপি পাঠাতে সমস্যা হয়েছে। পুনরায় চেষ্টা করুন।' });
         }
       }
+      const updatedRate = recordOtpSendSuccess(targetEmail, now);
       const [localPart, domainPart] = targetEmail.split('@');
       const maskedEmail = localPart.length > 2
         ? `${localPart.slice(0, 2)}***@${domainPart}`
         : `***@${domainPart}`;
 
-      return res.json({ success: true, maskedEmail, email: targetEmail, uid: targetUid });
+      return res.json({
+        success: true,
+        maskedEmail,
+        email: targetEmail,
+        uid: targetUid,
+        sendsUsed: updatedRate.sendsUsed,
+        rateLimited: updatedRate.rateLimited,
+        retryAfterSeconds: updatedRate.retryAfterSeconds,
+        nextAllowedAt: updatedRate.nextAllowedAt
+      });
     } catch (err: any) {
       console.error('Error in /api/auth/request-pin-reset-otp:', err);
       return res.status(500).json({ success: false, error: 'ওটিপি পাঠাতে সমস্যা হয়েছে।' });
@@ -3487,8 +6256,8 @@ async function startServer() {
       const providedToken = String(req.headers['x-session-token'] || req.body?.activeSessionToken || '').trim();
       const actionToken = String(req.body?.actionToken || '').trim();
       const pin = String(req.body?.pin || '').trim().replace(/[০-৯]/g, d => String('০১২৩৪৫৬৭৮৯'.indexOf(d)));
-      const passcode = String(req.body?.passcode || '').trim().replace(/[০-৯]/g, d => String('০১২৩৪৫৬৭৮৯'.indexOf(d)));
-      const currentCode = String(req.body?.currentCode || '').trim().replace(/[০-৯]/g, d => String('০১২৩৪৫৬৭৮৯'.indexOf(d)));
+      const passcode = String(req.body?.passcode || '').trim();
+      const currentCode = String(req.body?.currentCode || '').trim();
 
       if (!targetUid || !['enable', 'change', 'disable', 'verify'].includes(action)) {
         return res.status(400).json({ success: false, error: 'অবৈধ অনুরোধ।' });
@@ -3511,8 +6280,8 @@ async function startServer() {
         if (!userData.twoStepEnabled || !userData.twoStepPasscodeHash) {
           return res.json({ success: true, verified: true });
         }
-        if (!/^\d{6}$/.test(passcode) || !verifySecret(passcode, userData.twoStepPasscodeHash)) {
-          return res.status(401).json({ success: false, verified: false, error: '6 সংখ্যার টু-স্টেপ কোড সঠিক নয়।' });
+        if (!isValidTwoStepVerifyCode(passcode) || !verifyTwoStepSecretFlexible(passcode, userData.twoStepPasscodeHash)) {
+          return res.status(401).json({ success: false, verified: false, error: 'টু-স্টেপ পাসওয়ার্ড সঠিক নয়।' });
         }
         return res.json({ success: true, verified: true });
       }
@@ -3527,11 +6296,11 @@ async function startServer() {
           if (tokRes.ok) return { ok: true, status: 200 };
           return { ok: false, status: 401, error: tokRes.error || 'বায়োমেট্রিক যাচাই ব্যর্থ হয়েছে।' };
         }
-        if (expectedActionType !== 'two_step_enable' && userData.twoStepPasscodeHash && /^\d{6}$/.test(currentCode)) {
-          if (verifySecret(currentCode, userData.twoStepPasscodeHash)) {
+        if (expectedActionType !== 'two_step_enable' && userData.twoStepPasscodeHash && isValidTwoStepVerifyCode(currentCode)) {
+          if (verifyTwoStepSecretFlexible(currentCode, userData.twoStepPasscodeHash)) {
             return { ok: true, status: 200 };
           }
-          return { ok: false, status: 401, error: 'বর্তমান 6 সংখ্যার কোড সঠিক নয়।' };
+          return { ok: false, status: 401, error: 'বর্তমান পাসওয়ার্ড সঠিক নয়।' };
         }
         const pinCheck = await verifyMemberPinWithRateLimit(targetUid, userData, pin);
         if (!pinCheck.verified) {
@@ -3556,12 +6325,15 @@ async function startServer() {
             error: authRes.error || 'আপনার বর্তমান 4 সংখ্যার পিন সঠিক নয়।'
           });
         }
-        if (!/^\d{6}$/.test(passcode)) {
-          return res.status(400).json({ success: false, error: 'সঠিক 6 সংখ্যার পাসকোড প্রদান করুন।' });
+        if (!isValidNewTwoStepCode(passcode)) {
+          return res.status(400).json({ success: false, error: 'পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে (নাম, সংখ্যা বা চিহ্ন ব্যবহার করা যাবে)।' });
         }
         await updateDoc(userRef, {
           twoStepEnabled: true,
           twoStepPasscodeHash: hashSecret(passcode),
+          twoStepLength: passcode.length,
+          twoStepFailedAttempts: 0,
+          twoStepLockedUntil: 0,
           twoStepUpdatedAt: nowIso,
           updatedAt: nowIso
         });
@@ -3576,15 +6348,18 @@ async function startServer() {
             success: false,
             locked: Boolean(authRes.locked),
             remainingAttempts: authRes.remainingAttempts,
-            error: authRes.error || 'বর্তমান 6 সংখ্যার কোড সঠিক নয়।'
+            error: authRes.error || 'বর্তমান টু-স্টেপ পাসওয়ার্ড সঠিক নয়।'
           });
         }
-        if (!/^\d{6}$/.test(passcode)) {
-          return res.status(400).json({ success: false, error: 'সঠিক 6 সংখ্যার নতুন পাসকোড দিন।' });
+        if (!isValidNewTwoStepCode(passcode)) {
+          return res.status(400).json({ success: false, error: 'নতুন পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে (নাম, সংখ্যা বা চিহ্ন ব্যবহার করা যাবে)।' });
         }
         await updateDoc(userRef, {
           twoStepEnabled: true,
           twoStepPasscodeHash: hashSecret(passcode),
+          twoStepLength: passcode.length,
+          twoStepFailedAttempts: 0,
+          twoStepLockedUntil: 0,
           twoStepUpdatedAt: nowIso,
           updatedAt: nowIso
         });
@@ -3599,12 +6374,14 @@ async function startServer() {
             success: false,
             locked: Boolean(authRes.locked),
             remainingAttempts: authRes.remainingAttempts,
-            error: authRes.error || 'টু-স্টেপ বন্ধ করতে সঠিক 4 সংখ্যার পিন বা বর্তমান 6 সংখ্যার কোড দিন।'
+            error: authRes.error || 'টু-স্টেপ বন্ধ করতে সঠিক ৪ সংখ্যার পিন বা বর্তমান পাসওয়ার্ড দিন।'
           });
         }
         await updateDoc(userRef, {
           twoStepEnabled: false,
           twoStepPasscodeHash: '',
+          twoStepFailedAttempts: 0,
+          twoStepLockedUntil: 0,
           twoStepUpdatedAt: nowIso,
           updatedAt: nowIso
         });
@@ -4259,23 +7036,32 @@ async function startServer() {
         (rawEntries.length === 1 && Boolean(providedToken || clientDeviceId))
       );
 
+      const resolvedEntry = resolveDeviceMarketingIdentity({
+        phoneModel: entry.phoneModel,
+        deviceName: entry.deviceName,
+        manufacturer: entry.manufacturer || entry.brand,
+        deviceCode: entry.deviceCode
+      });
+
       return {
         sessionId: entrySessionId,
         deviceId: entryDeviceId,
-        deviceName: String(entry.deviceName || 'অজানা ডিভাইস').trim(),
-        phoneModel: String(entry.phoneModel || 'Unknown Model').trim(),
+        deviceName: String(resolvedEntry.deviceName || 'অজানা ডিভাইস').trim(),
+        phoneModel: String(resolvedEntry.phoneModel || 'Unknown Model').trim(),
+        manufacturer: String(resolvedEntry.manufacturer || '').trim(),
         androidVersion: String(entry.androidVersion || entry.osName || '').trim(),
         platform: String(entry.platform || 'Mobile').trim(),
         ipAddress: String(entry.ipAddress || '').trim(),
         location: String(entry.fullAddress || entry.location || '').trim(),
         loginAt: String(entry.loginAt || '').trim(),
         loginTimeFormatted: String(entry.loginTimeFormatted || '').trim(),
-        isCurrentDevice
+        isCurrentDevice,
+        isPrimary: Boolean(entry.isPrimary === true)
       };
     });
 
-    // Put current device first for immediate clarity
-    safeDevices.sort((a, b) => Number(b.isCurrentDevice) - Number(a.isCurrentDevice));
+    // Put Primary first, then current device
+    safeDevices.sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary) || Number(b.isCurrentDevice) - Number(a.isCurrentDevice));
     return { rawEntries, safeDevices };
   };
 
@@ -4305,12 +7091,23 @@ async function startServer() {
       const sessData: any = sessSnap && sessSnap.exists() ? sessSnap.data() : null;
       const uData: any = userSnap.data();
 
+      await ensurePlayDeviceCatalogLoaded(3500);
       const currDev = req.body?.currentDevice && typeof req.body.currentDevice === 'object'
         ? req.body.currentDevice
         : null;
       const clientDeviceId = String(currDev?.deviceId || req.body?.deviceId || '').trim().slice(0, 120);
-      const clientDeviceName = String(currDev?.deviceName || '').trim().slice(0, 120);
-      const clientPhoneModel = String(currDev?.phoneModel || currDev?.model || '').trim().slice(0, 120);
+      const clientResolved = currDev
+        ? resolveDeviceMarketingIdentity({
+            phoneModel: currDev?.phoneModel || currDev?.model,
+            deviceName: currDev?.deviceName,
+            manufacturer: currDev?.manufacturer,
+            brand: currDev?.brand,
+            deviceCode: currDev?.deviceCode || currDev?.device
+          })
+        : null;
+      const clientDeviceName = String(clientResolved?.deviceName || currDev?.deviceName || '').trim().slice(0, 120);
+      const clientPhoneModel = String(clientResolved?.phoneModel || currDev?.phoneModel || currDev?.model || '').trim().slice(0, 120);
+      const clientManufacturer = String(clientResolved?.manufacturer || currDev?.manufacturer || '').trim().slice(0, 80);
       const clientAndroidVersion = String(currDev?.androidVersion || '').trim().slice(0, 80);
       const clientPlatform = String(currDev?.platform || '').trim().slice(0, 60);
 
@@ -4322,45 +7119,83 @@ async function startServer() {
         clientDeviceId
       );
 
-      // Enrich legacy/placeholder phone name or model for the authenticated current device with real hardware info
-      if (currDev && rawEntries.length > 0 && (clientDeviceName || clientPhoneModel)) {
+      // Enrich legacy/placeholder/raw-model entries (e.g., "V2239 • Chrome" -> "Vivo Y100") directly in Firebase
+      if (rawEntries.length > 0) {
         const providedTokenHash = providedToken
           ? crypto.createHash('sha256').update(providedToken).digest('hex')
           : '';
         let enriched = false;
         const updatedRawEntries = rawEntries.map((entry: any) => {
           const matchesCurrent =
-            (providedTokenHash && entry.tokenHash === providedTokenHash) ||
-            (clientDeviceId && entry.deviceId && entry.deviceId === clientDeviceId) ||
-            rawEntries.length === 1;
-          if (!matchesCurrent) return entry;
+            currDev &&
+            ((providedTokenHash && entry.tokenHash === providedTokenHash) ||
+              (clientDeviceId && entry.deviceId && entry.deviceId === clientDeviceId) ||
+              rawEntries.length === 1);
 
-          const nextName =
-            !isPlaceholderDeviceValue(clientDeviceName) && isPlaceholderDeviceValue(entry.deviceName)
-              ? clientDeviceName
-              : !isPlaceholderDeviceValue(clientDeviceName) &&
-                entry.deviceName !== clientDeviceName &&
-                (entry.deviceName.includes('Android Device') || entry.deviceName.includes('Unknown'))
-              ? clientDeviceName
-              : entry.deviceName;
-          const nextModel =
-            !isPlaceholderDeviceValue(clientPhoneModel) && isPlaceholderDeviceValue(entry.phoneModel)
-              ? clientPhoneModel
-              : !isPlaceholderDeviceValue(clientPhoneModel) &&
-                entry.phoneModel !== clientPhoneModel &&
-                (entry.phoneModel === 'K' || entry.phoneModel.includes('Unknown'))
-              ? clientPhoneModel
-              : entry.phoneModel;
-          const nextAndroid =
-            clientAndroidVersion && (!entry.androidVersion || entry.androidVersion === 'Unknown')
-              ? clientAndroidVersion
-              : entry.androidVersion;
-          const nextPlatform = clientPlatform || entry.platform;
-          const nextDeviceId = entry.deviceId || clientDeviceId;
+          const entryResolved = resolveDeviceMarketingIdentity({
+            phoneModel: entry.phoneModel,
+            deviceName: entry.deviceName,
+            manufacturer: entry.manufacturer || entry.brand,
+            deviceCode: entry.deviceCode
+          });
+
+          let nextName = entry.deviceName;
+          let nextModel = entry.phoneModel;
+          let nextManufacturer = entry.manufacturer || '';
+
+          if (entryResolved.resolvedFromCatalog && entryResolved.deviceName !== entry.deviceName) {
+            nextName = entryResolved.deviceName;
+          }
+          if (entryResolved.resolvedFromCatalog && entryResolved.phoneModel && entryResolved.phoneModel !== entry.phoneModel) {
+            nextModel = entryResolved.phoneModel;
+          }
+          if (entryResolved.manufacturer && entryResolved.manufacturer !== nextManufacturer) {
+            nextManufacturer = entryResolved.manufacturer;
+          }
+
+          let nextAndroid = entry.androidVersion;
+          let nextPlatform = entry.platform;
+          let nextDeviceId = entry.deviceId;
+
+          if (matchesCurrent && currDev) {
+            if (
+              !isPlaceholderDeviceValue(clientDeviceName) &&
+              (isPlaceholderDeviceValue(nextName) ||
+                Boolean(clientResolved?.resolvedFromCatalog && nextName !== clientDeviceName) ||
+                String(nextName || '').includes(' • ') ||
+                String(nextName || '').includes('(BNB App)') ||
+                String(nextName || '').includes('Android Device'))
+            ) {
+              nextName = clientDeviceName;
+            }
+            if (
+              !isPlaceholderDeviceValue(clientPhoneModel) &&
+              (isPlaceholderDeviceValue(nextModel) ||
+                nextModel === 'K' ||
+                String(nextModel || '').includes('Unknown'))
+            ) {
+              nextModel = clientPhoneModel;
+            }
+            if (clientManufacturer && !nextManufacturer) {
+              nextManufacturer = clientManufacturer;
+            }
+            if (clientAndroidVersion && (!nextAndroid || nextAndroid === 'Unknown')) {
+              nextAndroid = clientAndroidVersion;
+            }
+            nextPlatform = clientPlatform || nextPlatform;
+            nextDeviceId = nextDeviceId || clientDeviceId;
+          }
+
+          // Strip legacy ugly "• Chrome" suffix even when not found in catalog
+          const strippedLegacy = stripDeviceUiSuffix(String(nextName || ''));
+          if (strippedLegacy && strippedLegacy !== nextName) {
+            nextName = strippedLegacy;
+          }
 
           if (
             nextName !== entry.deviceName ||
             nextModel !== entry.phoneModel ||
+            nextManufacturer !== (entry.manufacturer || '') ||
             nextAndroid !== entry.androidVersion ||
             nextDeviceId !== entry.deviceId
           ) {
@@ -4370,6 +7205,7 @@ async function startServer() {
               deviceId: nextDeviceId,
               deviceName: nextName,
               phoneModel: nextModel,
+              ...(nextManufacturer ? { manufacturer: nextManufacturer } : {}),
               androidVersion: nextAndroid,
               platform: nextPlatform
             };
@@ -4417,10 +7253,18 @@ async function startServer() {
         }
       }
 
+      const callerIsPrimary = Boolean(sessCheck.isPrimaryDevice);
+      const visibleDevices = callerIsPrimary
+        ? safeDevices
+        : safeDevices.filter((d: any) => d.isCurrentDevice);
+
       return res.json({
         success: true,
+        isPrimaryDevice: callerIsPrimary,
+        primaryOnly: !callerIsPrimary,
+        maxDevices: MAX_ALLOWED_ACTIVE_DEVICES,
         activeCount: safeDevices.length,
-        devices: safeDevices
+        devices: visibleDevices
       });
     } catch (err: any) {
       console.error('[List Active Devices Error]:', err);
@@ -4490,9 +7334,17 @@ async function startServer() {
       const revokedCurrentDevice = Boolean(
         remainingEntries.length === 0 ||
         (providedTokenHash && targetEntry.tokenHash && targetEntry.tokenHash === providedTokenHash) ||
-        (authTokenHash && targetEntry.tokenHash && targetEntry.tokenHash === authTokenHash) ||
+        (authTokenHash && targetEntry.tokenHash && targetEntry.tokenHash === authTokenHash && sessCheck.isPrimaryDevice) ||
         (clientDeviceId && targetEntry.deviceId && targetEntry.deviceId === clientDeviceId)
       );
+
+      // Secondary devices can only log themselves out — never kick Primary or other devices
+      if (!sessCheck.isPrimaryDevice && !revokedCurrentDevice) {
+        return res.status(403).json({
+          success: false,
+          error: 'শুধুমাত্র মেইন ডিভাইস থেকে অন্য ডিভাইস সরিয়ে দেওয়া যাবে।'
+        });
+      }
 
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
@@ -4500,31 +7352,46 @@ async function startServer() {
         targetEntry.phoneModel ? ` (${String(targetEntry.phoneModel).trim()})` : ''
       }`;
 
-      if (remainingEntries.length === 0 || revokedCurrentDevice) {
+      if (remainingEntries.length === 0) {
         await updateDoc(doc(db, 'users', targetUid), {
           isLoggedIn: false,
           deviceStatus: 'Offline',
           activeSessionCount: 0,
           activeSessionToken: '',
           activeSessionDeviceId: '',
+          primaryDeviceId: '',
+          activeDeviceTokens: [],
           sessionRevokedAt: nowMs,
           forceLogoutAt: nowIso,
           updatedAt: nowIso
         });
         await deleteDoc(doc(db, 'user_sessions', targetUid)).catch(() => {});
       } else {
+        const hasPrimary = remainingEntries.some((s: any) => s.isPrimary === true);
+        const normalizedRemaining = hasPrimary
+          ? remainingEntries
+          : remainingEntries.map((s: any, idx: number) => ({ ...s, isPrimary: idx === 0 }));
+        const nextPrimary = normalizedRemaining.find((s: any) => s.isPrimary === true) || normalizedRemaining[0];
+        const nextPrimaryDevId = String(nextPrimary?.deviceId || '').trim();
         await Promise.all([
           setDoc(
             doc(db, 'user_sessions', targetUid),
             {
-              activeSessions: remainingEntries,
-              activeSessionCount: remainingEntries.length,
+              activeSessions: normalizedRemaining,
+              activeSessionCount: normalizedRemaining.length,
+              primaryDeviceId: nextPrimaryDevId,
+              deviceId: nextPrimaryDevId,
               updatedAt: nowIso
             },
             { merge: true }
           ),
           updateDoc(doc(db, 'users', targetUid), {
-            activeSessionCount: remainingEntries.length,
+            isLoggedIn: true,
+            activeSessionCount: normalizedRemaining.length,
+            primaryDeviceId: nextPrimaryDevId,
+            activeSessionDeviceId: nextPrimaryDevId,
+            currentDeviceId: nextPrimaryDevId,
+            activeDeviceTokens: normalizedRemaining.map((s: any) => String(s.deviceId || '')).filter(Boolean),
             updatedAt: nowIso
           })
         ]);
@@ -5821,6 +8688,10 @@ async function startServer() {
             paymentMethod: 'BNB Wallet',
             phone: receiverData.phone || '',
             targetPhone: receiverData.phone || '',
+            senderPhone: senderData.phone || '',
+            senderNumber: senderData.phone || '',
+            receiverPhone: isVirtualSomitiAcc ? `${receiverData.phone || ''}0` : (receiverData.phone || ''),
+            receiverNumber: isVirtualSomitiAcc ? `${receiverData.phone || ''}0` : (receiverData.phone || ''),
             accountNumber: receiverData.memberId || receiverData.phone || '',
             receiverUid: resolvedReceiverUid,
             receiverId: receiverData.memberId || '',
@@ -5858,6 +8729,8 @@ async function startServer() {
             senderName: senderData.name || '',
             senderPhone: senderData.phone || '',
             senderNumber: senderData.phone || '',
+            receiverPhone: isVirtualSomitiAcc ? `${receiverData.phone || ''}0` : (receiverData.phone || ''),
+            receiverNumber: isVirtualSomitiAcc ? `${receiverData.phone || ''}0` : (receiverData.phone || ''),
             transactionId: `${finalTxId}-R`,
             trxId: finalTxId,
             requestId: cleanRequestId,
@@ -5922,7 +8795,10 @@ async function startServer() {
             paymentMethod: paymentMethodString,
             phone: cleanTargetPhone,
             targetPhone: cleanTargetPhone,
-            senderPhone: cleanTargetPhone,
+            senderPhone: senderData.phone || '',
+            senderNumber: senderData.phone || '',
+            receiverPhone: cleanTargetPhone,
+            receiverNumber: cleanTargetPhone,
             accountNumber: cleanTargetPhone,
             accountTitle: senderData.name || '',
             accountName: senderData.name || '',
@@ -6015,7 +8891,10 @@ async function startServer() {
             routingNo: cleanRouting,
             phone: cleanAccNo,
             targetPhone: cleanAccNo,
-            senderPhone: cleanAccNo,
+            senderPhone: senderData.phone || '',
+            senderNumber: senderData.phone || '',
+            receiverPhone: cleanAccNo,
+            receiverNumber: cleanAccNo,
             transactionId: finalTxId,
             trxId: finalTxId,
             requestId: cleanRequestId,
@@ -6095,7 +8974,10 @@ async function startServer() {
             routingNo: cleanRouting,
             phone: cleanAccNo,
             targetPhone: cleanAccNo,
-            senderPhone: cleanAccNo,
+            senderPhone: senderData.phone || '',
+            senderNumber: senderData.phone || '',
+            receiverPhone: cleanAccNo,
+            receiverNumber: cleanAccNo,
             transactionId: finalTxId,
             trxId: finalTxId,
             requestId: cleanRequestId,
@@ -6217,16 +9099,271 @@ async function startServer() {
     console.error("Failed to initialize Firebase on server-side:", err);
   }
 
+  // ==========================================
+  // 5-ADMIN REAL-TIME PUSH NOTIFICATION ENGINE (WEB PUSH VAPID + FCM)
+  // ==========================================
+  const MAX_ADMIN_PUSH_DEVICES = 5;
+  const ADMIN_PUSH_HMAC_SECRET =
+    process.env.ADMIN_SESSION_SECRET ||
+    crypto.createHash('sha256').update(`${PAYMENT_AUTH_SECRET}:bnb_admin_push_2026`).digest('hex');
+
+  function signNotifMarkReadToken(notifId: string): string {
+    return crypto.createHmac('sha256', ADMIN_PUSH_HMAC_SECRET).update(`read:${notifId}`).digest('base64url');
+  }
+
+  function verifyNotifMarkReadToken(notifId: string, token?: string | null): boolean {
+    if (!notifId || !token) return false;
+    try {
+      const expected = signNotifMarkReadToken(notifId);
+      const a = Buffer.from(String(token).trim());
+      const b = Buffer.from(expected);
+      return a.length === b.length && crypto.timingSafeEqual(a, b);
+    } catch {
+      return false;
+    }
+  }
+
+  let cachedVapidKeys: { publicKey: string; privateKey: string } | null = null;
+  let webPushConfigured = false;
+
+  async function ensureWebPushVapidKeys(): Promise<{ publicKey: string; privateKey: string } | null> {
+    if (cachedVapidKeys && webPushConfigured) return cachedVapidKeys;
+    const envPub = String(process.env.VAPID_PUBLIC_KEY || '').trim();
+    const envPriv = String(process.env.VAPID_PRIVATE_KEY || '').trim();
+    if (envPub && envPriv) {
+      cachedVapidKeys = { publicKey: envPub, privateKey: envPriv };
+      try {
+        webpush.setVapidDetails('mailto:networkbangladeshbnbbusiness@gmail.com', envPub, envPriv);
+        webPushConfigured = true;
+      } catch {}
+      return cachedVapidKeys;
+    }
+
+    try {
+      await ensureServerFirestoreAuth();
+      const targetDoc = adminDb
+        ? await adminDb.collection('admin_secrets').doc('webpush_keys').get().catch(() => null)
+        : db
+          ? await getDoc(doc(db, 'admin_secrets', 'webpush_keys')).catch(() => null)
+          : null;
+
+      const existingData = targetDoc && (typeof targetDoc.exists === 'function' ? targetDoc.exists() : targetDoc.exists)
+        ? targetDoc.data()
+        : null;
+
+      if (existingData?.publicKey && existingData?.privateKey) {
+        cachedVapidKeys = {
+          publicKey: String(existingData.publicKey),
+          privateKey: String(existingData.privateKey)
+        };
+      } else {
+        const generated = webpush.generateVAPIDKeys();
+        cachedVapidKeys = { publicKey: generated.publicKey, privateKey: generated.privateKey };
+        const payload = {
+          publicKey: generated.publicKey,
+          privateKey: generated.privateKey,
+          createdAt: new Date().toISOString()
+        };
+        if (adminDb) {
+          await adminDb.collection('admin_secrets').doc('webpush_keys').set(payload, { merge: true }).catch(() => {});
+        } else if (db) {
+          await setDoc(doc(db, 'admin_secrets', 'webpush_keys'), payload, { merge: true }).catch(() => {});
+        }
+      }
+
+      if (cachedVapidKeys) {
+        webpush.setVapidDetails(
+          'mailto:networkbangladeshbnbbusiness@gmail.com',
+          cachedVapidKeys.publicKey,
+          cachedVapidKeys.privateKey
+        );
+        webPushConfigured = true;
+      }
+      return cachedVapidKeys;
+    } catch (err) {
+      console.warn('[WebPush] Failed to initialize VAPID keys:', err);
+      return null;
+    }
+  }
+
+  function resolveAdminAlertTabServer(input: {
+    type?: string;
+    category?: string;
+    title?: string;
+    message?: string;
+    body?: string;
+    adminTab?: string;
+  }): string {
+    if (input.adminTab && input.adminTab !== 'general') return String(input.adminTab);
+    const t = String(input.type || input.category || '').toLowerCase();
+    const text = `${input.title || ''} ${input.message || ''} ${input.body || ''}`.toLowerCase();
+
+    if (
+      t.includes('add_money') || t.includes('withdraw') || t.includes('device_release') ||
+      t.includes('phone_change') || t.includes('app_lock') ||
+      text.includes('অ্যাড মানি') || text.includes('add money') || text.includes('উত্তোলন') ||
+      text.includes('ক্যাশ আউট') || text.includes('ডিভাইস রিলিজ')
+    ) return 'approvals';
+
+    if (
+      t.includes('samity') || t.includes('owner') || t.includes('share') || t.includes('investor') ||
+      text.includes('সমবায়') || text.includes('সমিতি') || text.includes('সঞ্চয়') || text.includes('শেয়ার')
+    ) return 'samity';
+
+    if (t.includes('qard') || text.includes('কর্জে হাসানা') || text.includes('সুদমুক্ত ঋণ')) return 'qard_admin';
+    if (t.includes('safi') || text.includes('safi') || text.includes('সাফি')) return 'safi_admin';
+    if (t.includes('shop') || t.includes('order') || text.includes('সুপার শপ') || text.includes('অর্ডার')) return 'shop_admin';
+    if (t.includes('telecom') || t.includes('recharge') || t.includes('drive') || text.includes('রিচার্জ')) return 'telecom';
+    if (t.includes('safedeal') || t.includes('escrow') || t.includes('exchange') || text.includes('এসক্রো')) return 'safedeals_admin';
+    if (t.includes('courier') || text.includes('কুরিয়ার') || text.includes('পার্সেল')) return 'courier_admin';
+    if (t.includes('ration') || text.includes('রেশন')) return 'ration_admin';
+    if (t.includes('agent') || text.includes('এজেন্ট')) return 'agent_admin';
+    if (t.includes('bill') || text.includes('বিল পে')) return 'bill_pay_admin';
+    if (t.includes('salary') || text.includes('স্যালারি')) return 'salary_admin';
+    return 'approvals';
+  }
+
+  async function getActiveAdminPushTargets(): Promise<Array<{ id: string; fcmToken?: string; webPushSubscription?: any; deviceName?: string }>> {
+    await ensureServerFirestoreAuth();
+    let rows: any[] = [];
+    if (adminDb && typeof adminDb.collection === 'function') {
+      const snap = await adminDb
+        .collection('admin_fcm_tokens')
+        .where('isAdmin', '==', true)
+        .where('active', '==', true)
+        .get()
+        .catch(() => null);
+      if (snap) {
+        rows = snap.docs.map((d: any) => ({ id: d.id, ...d.data() }));
+      }
+    } else if (db) {
+      const qTokens = query(collection(db, 'admin_fcm_tokens'), where('isAdmin', '==', true), limit(25));
+      const snap = await getDocs(qTokens).catch(() => null);
+      if (snap) {
+        rows = snap.docs.map((d: any) => ({ id: d.id, ...d.data() }));
+      }
+    }
+
+    return rows
+      .filter((r) => r.isAdmin === true && r.active !== false && String(r.email || '').trim().toLowerCase() === OFFICIAL_ADMIN_EMAIL)
+      .sort((a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime())
+      .slice(0, MAX_ADMIN_PUSH_DEVICES);
+  }
+
+  async function dispatchPushToAllAdmins(payload: {
+    notifId: string;
+    title: string;
+    body: string;
+    adminTab?: string;
+    senderName?: string;
+    senderPhoto?: string;
+    amount?: number;
+    category?: string;
+  }): Promise<{ webPushSent: number; fcmSent: number; targetDevices: number }> {
+    const targets = await getActiveAdminPushTargets();
+    if (!targets.length) {
+      return { webPushSent: 0, fcmSent: 0, targetDevices: 0 };
+    }
+
+    const adminTab = resolveAdminAlertTabServer({
+      adminTab: payload.adminTab,
+      category: payload.category,
+      title: payload.title,
+      body: payload.body
+    });
+    const deepUrl = `/?adminTab=${encodeURIComponent(adminTab)}&notifId=${encodeURIComponent(payload.notifId)}`;
+    const markReadToken = signNotifMarkReadToken(payload.notifId);
+
+    const pushData = {
+      notifId: String(payload.notifId),
+      adminTab,
+      title: String(payload.title || 'BNB Admin Alert'),
+      body: String(payload.body || ''),
+      senderName: String(payload.senderName || ''),
+      senderPhoto: String(payload.senderPhoto || ''),
+      amount: payload.amount ? String(payload.amount) : '',
+      category: String(payload.category || 'admin_alert'),
+      isAdminAlert: 'true',
+      url: deepUrl,
+      markReadToken
+    };
+
+    let webPushSent = 0;
+    let fcmSent = 0;
+
+    // 1. Dispatch Encrypted Web Push to all active subscribed browsers / PWAs (works when closed!)
+    const keys = await ensureWebPushVapidKeys();
+    if (keys && webPushConfigured) {
+      const webPushJson = JSON.stringify({
+        notification: {
+          title: pushData.title,
+          body: pushData.body,
+          icon: '/pwa-192x192.png'
+        },
+        data: pushData
+      });
+
+      await Promise.all(
+        targets.map(async (t) => {
+          if (!t.webPushSubscription?.endpoint) return;
+          try {
+            await webpush.sendNotification(t.webPushSubscription, webPushJson, {
+              TTL: 86400,
+              urgency: 'high'
+            });
+            webPushSent += 1;
+          } catch (err: any) {
+            const statusCode = Number(err?.statusCode || 0);
+            if (statusCode === 404 || statusCode === 410) {
+              if (adminDb) {
+                adminDb.collection('admin_fcm_tokens').doc(t.id).update({ active: false }).catch(() => {});
+              } else if (db) {
+                updateDoc(doc(db, 'admin_fcm_tokens', t.id), { active: false }).catch(() => {});
+              }
+            }
+          }
+        })
+      );
+    }
+
+    // 2. Dispatch Firebase Cloud Messaging (FCM) multicast to all active Admin FCM tokens
+    const fcmTokens = Array.from(new Set(targets.map((t) => String(t.fcmToken || '').trim()).filter(Boolean)));
+    if (fcmTokens.length > 0 && adminDb) {
+      try {
+        const res = await firebaseAdmin.messaging().sendEachForMulticast({
+          tokens: fcmTokens,
+          notification: {
+            title: pushData.title,
+            body: pushData.body
+          },
+          data: pushData,
+          android: {
+            priority: 'high',
+            notification: {
+              channelId: 'bnb_admin_alerts',
+              sound: 'default'
+            }
+          },
+          webpush: {
+            headers: { Urgency: 'high' },
+            fcmOptions: { link: deepUrl }
+          }
+        });
+        fcmSent = Number(res?.successCount || 0);
+      } catch {}
+    }
+
+    return { webPushSent, fcmSent, targetDevices: targets.length };
+  }
+
   // FCM Helper
   async function sendFcmPush(userId: string, title: string, message: string, deepLink?: string) {
     if (!adminDb) {
-      console.warn("Firebase Admin DB not initialized, skipping push notification");
       return;
     }
     try {
       const fcmTokensSnapshot = await adminDb.collection(`users/${userId}/fcmTokens`).get();
-      const tokens = fcmTokensSnapshot.docs.map(doc => doc.data().token);
-      
+      const tokens = fcmTokensSnapshot.docs.map((doc: any) => doc.data().token);
       if (tokens.length === 0) return;
 
       const messagePayload: any = {
@@ -6612,6 +9749,105 @@ async function startServer() {
     } catch (err) {}
   }
 
+  // Real-time 5-Admin Push Listeners (watches admin_notifications + pending transactions cleanly)
+  const processedAdminNotifIds = new Set<string>();
+  const recentAdminAlertFingerprints = new Map<string, number>();
+
+  function recordAlertFingerprint(userId?: string, amount?: number): void {
+    const key = `${String(userId || '')}_${Number(amount || 0)}`;
+    recentAdminAlertFingerprints.set(key, Date.now());
+    if (recentAdminAlertFingerprints.size > 400) {
+      const cutoff = Date.now() - 30000;
+      for (const [k, ts] of recentAdminAlertFingerprints.entries()) {
+        if (ts < cutoff) recentAdminAlertFingerprints.delete(k);
+      }
+    }
+  }
+
+  function hasRecentAlertFingerprint(userId?: string, amount?: number): boolean {
+    const key = `${String(userId || '')}_${Number(amount || 0)}`;
+    const ts = recentAdminAlertFingerprints.get(key);
+    return Boolean(ts && Date.now() - ts < 6000);
+  }
+
+  async function startAdminPushWatchers() {
+    await ensureServerFirestoreAuth();
+    await ensureWebPushVapidKeys();
+
+    let isAdminNotifInitial = true;
+    let isTxPendingInitial = true;
+
+    const handleAdminNotifSnap = (snapshot: any) => {
+      snapshot.docChanges().forEach(async (change: any) => {
+        if (change.type !== 'added') return;
+        const docId = change.doc.id;
+        if (processedAdminNotifIds.has(docId)) return;
+        processedAdminNotifIds.add(docId);
+        if (isAdminNotifInitial) return;
+
+        const d = change.doc.data() || {};
+        if (d.category === 'admin_msg' || d.skipAdminPush === true) return;
+
+        recordAlertFingerprint(d.userId, d.amount);
+        await dispatchPushToAllAdmins({
+          notifId: docId,
+          title: String(d.title || 'BNB নতুন এডমিন অ্যালার্ট'),
+          body: String(d.message || d.body || 'একজন সদস্য নতুন অনুরোধ পাঠিয়েছেন।'),
+          adminTab: d.adminTab,
+          senderName: d.userName || d.senderName || '',
+          senderPhoto: d.userPhoto || d.senderPhoto || '',
+          amount: d.amount ? Number(d.amount) : undefined,
+          category: String(d.type || d.category || 'admin_alert')
+        }).catch(() => {});
+      });
+      isAdminNotifInitial = false;
+    };
+
+    const handlePendingTxSnap = (snapshot: any) => {
+      snapshot.docChanges().forEach(async (change: any) => {
+        if (change.type !== 'added') return;
+        const txId = change.doc.id;
+        const txKey = `tx_${txId}`;
+        if (processedAdminNotifIds.has(txKey)) return;
+        processedAdminNotifIds.add(txKey);
+        if (isTxPendingInitial) return;
+
+        const tx = change.doc.data() || {};
+        if (String(tx.status || '').toLowerCase() !== 'pending') return;
+
+        // Wait briefly so if client also writes admin_notifications for this tx, we don't double-push
+        setTimeout(async () => {
+          if (hasRecentAlertFingerprint(tx.userId, tx.amount)) return;
+          recordAlertFingerprint(tx.userId, tx.amount);
+          const amtText = tx.amount ? `৳${Number(tx.amount).toLocaleString('bn-BD')} ` : '';
+          await dispatchPushToAllAdmins({
+            notifId: txId,
+            title: `🔔 নতুন ${tx.typeLabel || tx.type || 'পেন্ডিং রিকোয়েস্ট'}`,
+            body: `${tx.userName || 'সদস্য'} (${tx.memberId || 'N/A'}) ${amtText}- অনুমোদনের জন্য অপেক্ষমাণ।`,
+            senderName: tx.userName || '',
+            amount: tx.amount ? Number(tx.amount) : undefined,
+            category: String(tx.type || 'pending_tx')
+          }).catch(() => {});
+        }, 1800);
+      });
+      isTxPendingInitial = false;
+    };
+
+    try {
+      if (adminDb && typeof adminDb.collection === 'function') {
+        adminDb.collection('admin_notifications').onSnapshot(handleAdminNotifSnap, () => {});
+        adminDb.collection('transactions').where('status', '==', 'pending').onSnapshot(handlePendingTxSnap, () => {});
+      } else if (db) {
+        onSnapshot(collection(db, 'admin_notifications'), handleAdminNotifSnap, () => {});
+        onSnapshot(query(collection(db, 'transactions'), where('status', '==', 'pending')), handlePendingTxSnap, () => {});
+      }
+    } catch {}
+  }
+
+  setTimeout(() => {
+    void startAdminPushWatchers();
+  }, 1500);
+
   // ==========================================
   // SERVER-SIDE ADMIN AUTHENTICATION & ACCESS CONTROL
   // STRICT SINGLE OFFICIAL GMAIL POLICY: networkbangladeshbnbbusiness@gmail.com ONLY
@@ -6848,7 +10084,6 @@ async function startServer() {
         approved: true,
         status: 'active',
         isLoggedIn: true,
-        activeSessionCount: 1,
         deviceStatus: 'Online',
         lastLoginAt: new Date(now).toISOString(),
         updatedAt: new Date(now).toISOString()
@@ -6879,7 +10114,7 @@ async function startServer() {
       const exp = now + 12 * 60 * 60 * 1000;
       const cleanFirebaseAuthUid = String(firebaseAuthUid || '').trim();
       if (cleanFirebaseAuthUid && cleanFirebaseAuthUid.length >= 10) {
-        await setDoc(
+        setDoc(
           doc(db, 'admins', cleanFirebaseAuthUid),
           {
             adminUid: targetAdminUid,
@@ -6902,17 +10137,31 @@ async function startServer() {
         exp
       });
 
-      let adminActiveSessionToken = '';
-      if (req.body?.gps || req.body?.device || req.body?.location) {
-        const sessRes = await persistSingleDeviceSession(targetAdminUid, officialAdminDoc, {
+      const providedAdminSessToken = String(req.headers['x-session-token'] || req.body?.activeSessionToken || '').trim();
+      const providedAdminDeviceId = String(req.headers['x-device-id'] || req.body?.device?.deviceId || req.body?.deviceId || '').trim();
+      let adminActiveSessionToken = providedAdminSessToken;
+      let adminActiveSessionCount = Math.max(1, Number(officialAdminDoc?.activeSessionCount) || 1);
+      // Fast unlock path: avoid blocking PIN unlock on slow external reverse-geocode/device catalog lookups
+      if (req.body?.gps || req.body?.device || req.body?.location || (providedAdminDeviceId && !providedAdminSessToken)) {
+        const sessPromise = persistSingleDeviceSession(targetAdminUid, officialAdminDoc, {
           gps: req.body.gps,
           location: req.body.location,
-          device: req.body.device,
+          device: {
+            ...(req.body.device || {}),
+            ...(providedAdminDeviceId ? { deviceId: req.body.device?.deviceId || providedAdminDeviceId } : {})
+          },
           ipAddress: req.body.ipAddress,
+          providedSessionToken: providedAdminSessToken || undefined,
           req
         }).catch(() => null);
-        if (sessRes?.activeSessionToken) {
-          adminActiveSessionToken = sessRes.activeSessionToken;
+        if (!providedAdminSessToken) {
+          const sessRes = await Promise.race([sessPromise, new Promise<null>((r) => setTimeout(() => r(null), 1500))]);
+          if (sessRes?.activeSessionToken) {
+            adminActiveSessionToken = sessRes.activeSessionToken;
+            adminActiveSessionCount = Number(sessRes.activeSessionCount) || adminActiveSessionCount;
+          }
+        } else {
+          void sessPromise;
         }
       }
 
@@ -6934,10 +10183,11 @@ async function startServer() {
         email: OFFICIAL_ADMIN_EMAIL,
         role: resolvedRole,
         activeSessionToken: adminActiveSessionToken,
+        activeSessionCount: adminActiveSessionCount,
         ...(adminActionToken ? { actionToken: adminActionToken } : {}),
         user: {
           ...buildSafeUserPayload({ ...officialAdminDoc, role: 'admin', memberId: 'MAIN_ADMIN', approved: true, status: 'active' }),
-          ...(adminActiveSessionToken ? { activeSessionToken: adminActiveSessionToken, activeSessionCount: 1 } : {})
+          ...(adminActiveSessionToken ? { activeSessionToken: adminActiveSessionToken, activeSessionCount: adminActiveSessionCount } : {})
         },
         expiresAt: exp
       });
@@ -7306,7 +10556,6 @@ async function startServer() {
         approved: true,
         status: 'active',
         isLoggedIn: true,
-        activeSessionCount: 1,
         pinFailedAttempts: 0,
         pinLockedUntil: 0,
         updatedAt: new Date(now).toISOString()
@@ -7340,16 +10589,24 @@ async function startServer() {
       });
 
       let adminActiveSessionToken = '';
-      if (req.body?.gps || req.body?.device || req.body?.location) {
+      let adminActiveSessionCount = Math.max(1, Number(officialAdminDoc?.activeSessionCount) || 1);
+      const providedAdminSessToken = String(req.headers['x-session-token'] || req.body?.activeSessionToken || '').trim();
+      const providedAdminDeviceId = String(req.headers['x-device-id'] || req.body?.device?.deviceId || req.body?.deviceId || '').trim();
+      if (req.body?.gps || req.body?.device || req.body?.location || providedAdminDeviceId || providedAdminSessToken) {
         const sessRes = await persistSingleDeviceSession(targetAdminUid, officialAdminDoc, {
           gps: req.body.gps,
           location: req.body.location,
-          device: req.body.device,
+          device: {
+            ...(req.body.device || {}),
+            ...(providedAdminDeviceId ? { deviceId: req.body.device?.deviceId || providedAdminDeviceId } : {})
+          },
           ipAddress: req.body.ipAddress,
+          providedSessionToken: providedAdminSessToken || undefined,
           req
         }).catch(() => null);
         if (sessRes?.activeSessionToken) {
           adminActiveSessionToken = sessRes.activeSessionToken;
+          adminActiveSessionCount = Number(sessRes.activeSessionCount) || adminActiveSessionCount;
         }
       }
 
@@ -7360,9 +10617,10 @@ async function startServer() {
         email: OFFICIAL_ADMIN_EMAIL,
         role: resolvedRole,
         activeSessionToken: adminActiveSessionToken,
+        activeSessionCount: adminActiveSessionCount,
         user: {
           ...buildSafeUserPayload({ ...officialAdminDoc, role: 'admin', memberId: 'MAIN_ADMIN', approved: true, status: 'active' }),
-          ...(adminActiveSessionToken ? { activeSessionToken: adminActiveSessionToken, activeSessionCount: 1 } : {})
+          ...(adminActiveSessionToken ? { activeSessionToken: adminActiveSessionToken, activeSessionCount: adminActiveSessionCount } : {})
         },
         expiresAt: exp
       });
@@ -7632,6 +10890,230 @@ async function startServer() {
   });
 
   // ==========================================
+  // 5-ADMIN REAL-TIME PUSH REGISTRATION, SYNC & MARK-READ ROUTES
+  // ==========================================
+  app.get('/api/admin/push/vapid-public-key', requireAdminAuth, async (_req, res) => {
+    try {
+      const keys = await ensureWebPushVapidKeys();
+      if (!keys?.publicKey) {
+        return res.status(503).json({ success: false, error: 'vapid_unavailable' });
+      }
+      return res.json({ success: true, publicKey: keys.publicKey });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'vapid_error' });
+    }
+  });
+
+  app.post('/api/admin/push/register', requireAdminAuth, async (req, res) => {
+    try {
+      await ensureServerFirestoreAuth();
+      const adminSession = (req as any).adminSession;
+      const {
+        deviceId,
+        sessionId,
+        deviceName,
+        platform,
+        fcmToken,
+        webPushSubscription
+      } = req.body || {};
+
+      const cleanDeviceId = String(deviceId || sessionId || '').trim();
+      if (!cleanDeviceId) {
+        return res.status(400).json({ success: false, error: 'device_id_required' });
+      }
+
+      const tokenDocId = `adm_dev_${crypto.createHash('sha256').update(cleanDeviceId).digest('hex').slice(0, 24)}`;
+      const nowIso = new Date().toISOString();
+      const recordPayload: Record<string, any> = {
+        id: tokenDocId,
+        deviceId: cleanDeviceId,
+        sessionId: String(sessionId || ''),
+        deviceName: String(deviceName || 'Admin Device'),
+        platform: String(platform || 'Web'),
+        uid: String(adminSession.adminUid),
+        email: OFFICIAL_ADMIN_EMAIL,
+        isAdmin: true,
+        active: true,
+        updatedAt: nowIso
+      };
+      if (fcmToken && typeof fcmToken === 'string') {
+        recordPayload.fcmToken = fcmToken.trim();
+      }
+      if (webPushSubscription && typeof webPushSubscription === 'object' && webPushSubscription.endpoint) {
+        recordPayload.webPushSubscription = webPushSubscription;
+      }
+
+      if (adminDb && typeof adminDb.collection === 'function') {
+        await adminDb.collection('admin_fcm_tokens').doc(tokenDocId).set(recordPayload, { merge: true });
+      } else if (db) {
+        await setDoc(doc(db, 'admin_fcm_tokens', tokenDocId), recordPayload, { merge: true });
+      }
+
+      // Enforce max 5 concurrent active Admin devices (deactivate older slots beyond 5)
+      let allAdminDevs: any[] = [];
+      if (adminDb && typeof adminDb.collection === 'function') {
+        const snap = await adminDb.collection('admin_fcm_tokens').where('isAdmin', '==', true).where('active', '==', true).get().catch(() => null);
+        if (snap) allAdminDevs = snap.docs.map((d: any) => ({ id: d.id, ...d.data() }));
+      } else if (db) {
+        const snap = await getDocs(query(collection(db, 'admin_fcm_tokens'), where('isAdmin', '==', true))).catch(() => null);
+        if (snap) allAdminDevs = snap.docs.map((d: any) => ({ id: d.id, ...d.data() })).filter((r: any) => r.active !== false);
+      }
+
+      allAdminDevs.sort((a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime());
+      if (allAdminDevs.length > MAX_ADMIN_PUSH_DEVICES) {
+        const overflow = allAdminDevs.slice(MAX_ADMIN_PUSH_DEVICES);
+        for (const oldDev of overflow) {
+          if (oldDev.id === tokenDocId) continue;
+          if (adminDb) {
+            adminDb.collection('admin_fcm_tokens').doc(oldDev.id).update({ active: false }).catch(() => {});
+          } else if (db) {
+            updateDoc(doc(db, 'admin_fcm_tokens', oldDev.id), { active: false }).catch(() => {});
+          }
+        }
+      }
+
+      return res.json({
+        success: true,
+        tokenDocId,
+        activeDeviceCount: Math.min(allAdminDevs.length || 1, MAX_ADMIN_PUSH_DEVICES)
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'admin_push_register_error' });
+    }
+  });
+
+  app.post('/api/admin/push/unregister', requireAdminAuth, async (req, res) => {
+    try {
+      await ensureServerFirestoreAuth();
+      const cleanDeviceId = String(req.body?.deviceId || '').trim();
+      if (!cleanDeviceId) return res.json({ success: true });
+      const tokenDocId = `adm_dev_${crypto.createHash('sha256').update(cleanDeviceId).digest('hex').slice(0, 24)}`;
+      if (adminDb && typeof adminDb.collection === 'function') {
+        await adminDb.collection('admin_fcm_tokens').doc(tokenDocId).set({ active: false, updatedAt: new Date().toISOString() }, { merge: true });
+      } else if (db) {
+        await setDoc(doc(db, 'admin_fcm_tokens', tokenDocId), { active: false, updatedAt: new Date().toISOString() }, { merge: true });
+      }
+      return res.json({ success: true });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'unregister_error' });
+    }
+  });
+
+  app.get('/api/admin/push/devices', requireAdminAuth, async (_req, res) => {
+    try {
+      const targets = await getActiveAdminPushTargets();
+      return res.json({
+        success: true,
+        maxDevices: MAX_ADMIN_PUSH_DEVICES,
+        devices: targets.map((t: any) => ({
+          id: t.id,
+          deviceId: t.deviceId,
+          deviceName: t.deviceName || 'Admin Device',
+          platform: t.platform || 'Web',
+          hasWebPush: Boolean(t.webPushSubscription?.endpoint),
+          hasFcm: Boolean(t.fcmToken),
+          updatedAt: t.updatedAt
+        }))
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'devices_list_error' });
+    }
+  });
+
+  app.post('/api/admin/push/test', requireAdminAuth, async (req, res) => {
+    try {
+      await ensureServerFirestoreAuth();
+      const adminName = String(req.body?.adminName || 'Admin').trim();
+      const nowIso = new Date().toISOString();
+      const testNotifData = {
+        title: '✅ ৫-এডমিন রিয়েল-টাইম পুশ টেস্ট',
+        message: `${adminName} সকল সক্রিয় এডমিন ডিভাইসে টেস্ট নোটিফিকেশন পাঠিয়েছেন।`,
+        userName: adminName,
+        type: 'approvals',
+        adminTab: 'approvals',
+        read: false,
+        isRead: false,
+        createdAt: nowIso
+      };
+      let notifId = `test_${Date.now()}`;
+      if (adminDb && typeof adminDb.collection === 'function') {
+        const ref = await adminDb.collection('admin_notifications').add(testNotifData);
+        notifId = ref.id;
+      } else if (db) {
+        const ref = await addDoc(collection(db, 'admin_notifications'), testNotifData);
+        notifId = ref.id;
+      }
+      const dispatchStats = await dispatchPushToAllAdmins({
+        notifId,
+        title: testNotifData.title,
+        body: testNotifData.message,
+        adminTab: 'approvals',
+        senderName: adminName,
+        category: 'test'
+      });
+      return res.json({ success: true, notifId, ...dispatchStats });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'test_push_error' });
+    }
+  });
+
+  app.post('/api/admin/notifications/mark-read', async (req, res) => {
+    try {
+      await ensureServerFirestoreAuth();
+      const { notifId, markAll, markReadToken, handledByName, actionNote } = req.body || {};
+      const authHeader = String(req.headers['authorization'] || '').trim();
+      const rawToken = authHeader.toLowerCase().startsWith('bearer ')
+        ? authHeader.slice(7).trim()
+        : String(req.headers['x-admin-token'] || '').trim();
+      const adminPayload = verifyAdminToken(rawToken);
+      const validHmacForDoc = Boolean(notifId && verifyNotifMarkReadToken(String(notifId), markReadToken));
+
+      if (!adminPayload && !validHmacForDoc) {
+        return res.status(401).json({ success: false, error: 'admin_unauthorized' });
+      }
+
+      const nowIso = new Date().toISOString();
+      const updateFields: Record<string, any> = {
+        read: true,
+        isRead: true,
+        handledAt: nowIso,
+        handledByName: String(handledByName || 'Admin'),
+        ...(actionNote ? { actionNote: String(actionNote) } : {})
+      };
+
+      if (markAll && adminPayload) {
+        if (adminDb && typeof adminDb.collection === 'function') {
+          const unreadSnap = await adminDb.collection('admin_notifications').where('read', '==', false).get().catch(() => null);
+          if (unreadSnap && !unreadSnap.empty) {
+            const batch = adminDb.batch();
+            unreadSnap.docs.slice(0, 200).forEach((d: any) => batch.update(d.ref, updateFields));
+            await batch.commit().catch(() => {});
+          }
+        } else if (db) {
+          const unreadSnap = await getDocs(query(collection(db, 'admin_notifications'), where('read', '==', false), limit(200))).catch(() => null);
+          if (unreadSnap && !unreadSnap.empty) {
+            await Promise.all(unreadSnap.docs.map((d: any) => updateDoc(doc(db, 'admin_notifications', d.id), updateFields).catch(() => {})));
+          }
+        }
+        return res.json({ success: true, markAll: true });
+      }
+
+      if (!notifId) {
+        return res.status(400).json({ success: false, error: 'notif_id_required' });
+      }
+
+      if (adminDb && typeof adminDb.collection === 'function') {
+        await adminDb.collection('admin_notifications').doc(String(notifId)).set(updateFields, { merge: true }).catch(() => {});
+      } else if (db) {
+        await setDoc(doc(db, 'admin_notifications', String(notifId)), updateFields, { merge: true }).catch(() => {});
+      }
+      return res.json({ success: true, notifId: String(notifId) });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'mark_read_error' });
+    }
+  });
+
+  // ==========================================
   // SERVER-SIDE DEVICE LOCK & ZERO DEVICE API
   // ==========================================
 
@@ -7757,6 +11239,117 @@ async function startServer() {
     }
   });
 
+  // Admin-Only: Remotely log out a SINGLE selected device from any member account (leaves remaining devices active)
+  app.post('/api/admin/revoke-user-device', requireAdminAuth, async (req, res) => {
+    try {
+      await ensureServerFirestoreAuth();
+      if (!db) return res.status(503).json({ success: false, error: 'Database unavailable' });
+
+      const targetUid = String(req.body?.userId || req.body?.uid || '').trim();
+      const targetSessionId = String(req.body?.sessionId || '').trim();
+      const targetDeviceId = String(req.body?.deviceId || '').trim();
+      if (!targetUid || (!targetSessionId && !targetDeviceId)) {
+        return res.status(400).json({ success: false, error: 'সদস্য ও ডিভাইসের তথ্য দিন।' });
+      }
+
+      const [sessSnap, userSnap] = await Promise.all([
+        getDoc(doc(db, 'user_sessions', targetUid)).catch(() => null),
+        getDoc(doc(db, 'users', targetUid)).catch(() => null)
+      ]);
+      if (!userSnap || !userSnap.exists()) {
+        return res.status(404).json({ success: false, error: 'সদস্যের অ্যাকাউন্ট পাওয়া যায়নি।' });
+      }
+
+      const sessData: any = sessSnap && sessSnap.exists() ? sessSnap.data() : null;
+      const uData: any = userSnap.data();
+      const currentEntries: any[] = Array.isArray(sessData?.activeSessions)
+        ? sessData.activeSessions.filter((s: any) => s && typeof s === 'object')
+        : [];
+
+      const targetIndex = currentEntries.findIndex((entry: any) => {
+        const sid = String(entry.sessionId || (entry.tokenHash ? String(entry.tokenHash).slice(0, 16) : '')).trim();
+        const did = String(entry.deviceId || '').trim();
+        return (targetSessionId && sid === targetSessionId) || (targetDeviceId && did && did === targetDeviceId);
+      });
+
+      if (targetIndex === -1) {
+        return res.status(404).json({ success: false, error: 'ডিভাইসটি ইতিমধ্যে লগআউট হয়ে গেছে।' });
+      }
+
+      const targetEntry = currentEntries[targetIndex];
+      const remainingEntries = currentEntries.filter((_: any, i: number) => i !== targetIndex);
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const deviceLabel = `${String(targetEntry.deviceName || 'ডিভাইস').trim()}${
+        targetEntry.phoneModel ? ` (${String(targetEntry.phoneModel).trim()})` : ''
+      }`;
+
+      if (remainingEntries.length === 0) {
+        await updateDoc(doc(db, 'users', targetUid), {
+          isLoggedIn: false,
+          deviceStatus: 'Offline',
+          activeSessionCount: 0,
+          activeSessionToken: '',
+          activeSessionDeviceId: '',
+          primaryDeviceId: '',
+          activeDeviceTokens: [],
+          sessionRevokedAt: nowMs,
+          forceLogoutAt: nowIso,
+          updatedAt: nowIso
+        });
+        await deleteDoc(doc(db, 'user_sessions', targetUid)).catch(() => {});
+      } else {
+        const hasPrimary = remainingEntries.some((s: any) => s.isPrimary === true);
+        const normalizedRemaining = hasPrimary
+          ? remainingEntries
+          : remainingEntries.map((s: any, idx: number) => ({ ...s, isPrimary: idx === 0 }));
+        const nextPrimary = normalizedRemaining.find((s: any) => s.isPrimary === true) || normalizedRemaining[0];
+        const nextPrimaryDevId = String(nextPrimary?.deviceId || '').trim();
+        await Promise.all([
+          setDoc(
+            doc(db, 'user_sessions', targetUid),
+            {
+              activeSessions: normalizedRemaining,
+              activeSessionCount: normalizedRemaining.length,
+              primaryDeviceId: nextPrimaryDevId,
+              deviceId: nextPrimaryDevId,
+              updatedAt: nowIso
+            },
+            { merge: true }
+          ),
+          updateDoc(doc(db, 'users', targetUid), {
+            isLoggedIn: true,
+            activeSessionCount: normalizedRemaining.length,
+            primaryDeviceId: nextPrimaryDevId,
+            activeSessionDeviceId: nextPrimaryDevId,
+            currentDeviceId: nextPrimaryDevId,
+            activeDeviceTokens: normalizedRemaining.map((s: any) => String(s.deviceId || '')).filter(Boolean),
+            updatedAt: nowIso
+          })
+        ]);
+      }
+
+      addDoc(collection(db, 'user_notifications'), {
+        userId: targetUid,
+        title: '🔒 এডমিন কর্তৃক একটি ডিভাইস লগআউট',
+        body: `নিরাপত্তার স্বার্থে এডমিন প্যানেল থেকে ${deviceLabel} ডিভাইসটির সেশন লগআউট করা হয়েছে।`,
+        message: `এডমিন কর্তৃক ${deviceLabel} লগআউট করা হয়েছে।`,
+        category: 'security',
+        read: false,
+        createdAt: nowIso
+      }).catch(() => {});
+
+      return res.json({
+        success: true,
+        activeDeviceCount: remainingEntries.length,
+        revokedDeviceLabel: deviceLabel,
+        message: `${deviceLabel} সফলভাবে লগআউট করা হয়েছে।`
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'revoke_failed' });
+    }
+  });
+
   // Admin-Only Member Device & Login Security Information Endpoint
   app.get('/api/admin/member-security/:uid', requireAdminAuth, async (req, res) => {
     try {
@@ -7775,9 +11368,38 @@ async function startServer() {
         return res.status(404).json({ success: false, error: 'not_found' });
       }
 
-      const activeDeviceCount = sessData?.activeSessionCount ?? uData?.activeSessionCount ?? (uData?.isLoggedIn ? 1 : 0);
+      const rawActiveSessions = Array.isArray(sessData?.activeSessions)
+        ? sessData.activeSessions.map((entry: any, idx: number) => ({
+            sessionId: String(entry.sessionId || `dev_${idx + 1}`),
+            deviceId: String(entry.deviceId || ''),
+            deviceName: String(entry.deviceName || 'অজানা ডিভাইস'),
+            phoneModel: String(entry.phoneModel || 'Unknown Model'),
+            androidVersion: String(entry.androidVersion || entry.osName || ''),
+            platform: String(entry.platform || 'Mobile'),
+            ipAddress: String(entry.ipAddress || ''),
+            location: String(entry.fullAddress || entry.location || '').replace(/(পাওয়া যায়নি|পাওয়া যায়নি),?\s*/g, '').replace(/,\s*$/,'').trim(),
+            ...(Number.isFinite(Number(entry.latitude)) && Number.isFinite(Number(entry.longitude)) && (Math.abs(Number(entry.latitude)) > 0.01 || Math.abs(Number(entry.longitude)) > 0.01)
+              ? {
+                  latitude: Number(entry.latitude),
+                  longitude: Number(entry.longitude),
+                  accuracy: Number(entry.accuracy) || 0,
+                  isRealGPS: Boolean(entry.isRealGPS === true)
+                }
+              : {}),
+            loginAt: String(entry.loginAt || ''),
+            loginTimeFormatted: String(entry.loginTimeFormatted || ''),
+            isPrimary: Boolean(entry.isPrimary === true)
+          }))
+        : [];
+      rawActiveSessions.sort((a: any, b: any) => Number(b.isPrimary) - Number(a.isPrimary));
+
+      const activeDeviceCount = rawActiveSessions.length > 0
+        ? rawActiveSessions.length
+        : (sessData?.activeSessionCount ?? uData?.activeSessionCount ?? (uData?.isLoggedIn ? 1 : 0));
       const secInfo = {
         activeDeviceCount: Number(activeDeviceCount) || 0,
+        primaryDeviceId: String(sessData?.primaryDeviceId || uData?.primaryDeviceId || ''),
+        activeSessions: rawActiveSessions,
         deviceName: sessData?.deviceName || uData?.loginSecurityInfo?.deviceName || uData?.deviceName || '',
         phoneModel: sessData?.phoneModel || uData?.loginSecurityInfo?.phoneModel || uData?.deviceModel || '',
         androidVersion: sessData?.androidVersion || uData?.loginSecurityInfo?.androidVersion || uData?.androidVersion || '',
@@ -7798,9 +11420,142 @@ async function startServer() {
         loginTimeFormatted: sessData?.loginTimeFormatted || uData?.loginSecurityInfo?.loginTimeFormatted || uData?.lastLoginTime || uData?.locationLastUpdated || ''
       };
 
-      return res.json({ success: true, security: secInfo });
+      const globalMemberLoginPolicy = await getGlobalMemberLoginPolicyFromDb();
+      const loginMethodOverride = normalizeMemberLoginOverride(uData?.loginMethodOverride);
+      const effectivePolicy = resolveEffectiveLoginPolicy(globalMemberLoginPolicy, loginMethodOverride);
+
+      return res.json({
+        success: true,
+        security: {
+          ...secInfo,
+          loginMethodOverride,
+          globalMemberLoginPolicy,
+          effectiveLoginPolicy: effectivePolicy.policy,
+          twoStepEnabled: Boolean(uData?.twoStepEnabled === true && uData?.twoStepPasscodeHash),
+          twoStepLength: Number(uData?.twoStepLength || 0),
+          twoStepSetAt: String(uData?.twoStepSetAt || '')
+        }
+      });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err?.message || 'security_fetch_error' });
+    }
+  });
+
+  // Admin-Only Global Member Login Policy Control ('otp' | 'password' | 'both')
+  app.post('/api/admin/global-login-policy', requireAdminAuth, async (req, res) => {
+    try {
+      await ensureServerFirestoreAuth();
+      if (!db) {
+        return res.status(503).json({ success: false, error: 'database_unavailable' });
+      }
+      const nextPolicy = normalizeMemberLoginPolicy(req.body?.policy);
+      const nowIso = new Date().toISOString();
+      await setDoc(
+        doc(db, 'system_settings', 'app_config'),
+        {
+          memberLoginPolicy: nextPolicy,
+          memberLoginPolicyUpdatedAt: nowIso
+        },
+        { merge: true }
+      );
+      await addDoc(collection(db, 'activity_logs'), {
+        type: 'admin_global_login_policy',
+        policy: nextPolicy,
+        adminEmail: (req as any).adminSession?.email || OFFICIAL_ADMIN_EMAIL,
+        description: `সকল সদস্যের লগইন পদ্ধতি পরিবর্তন: ${nextPolicy === 'otp' ? 'শুধু Gmail OTP' : nextPolicy === 'password' ? 'শুধু পাসওয়ার্ড লগইন' : 'দুইটাই (OTP ও পাসওয়ার্ড)'}`,
+        createdAt: nowIso
+      }).catch(() => {});
+
+      return res.json({ success: true, policy: nextPolicy });
+    } catch (err: any) {
+      console.error('[Admin Global Login Policy Error]:', err);
+      return res.status(500).json({ success: false, error: 'সেটিংস সেভ করতে সমস্যা হয়েছে।' });
+    }
+  });
+
+  // Admin-Only Per-Member Login Policy & Optional Password Setup (scrypt-hashed, never plaintext)
+  app.post('/api/admin/member-login-policy', requireAdminAuth, async (req, res) => {
+    try {
+      await ensureServerFirestoreAuth();
+      if (!db) {
+        return res.status(503).json({ success: false, error: 'database_unavailable' });
+      }
+      const targetUid = String(req.body?.uid || '').trim();
+      const loginMethodOverride = normalizeMemberLoginOverride(req.body?.loginMethodOverride);
+      const rawNewPassword = String(req.body?.newPassword || '').trim();
+
+      if (!targetUid) {
+        return res.status(400).json({ success: false, error: 'সদস্যের আইডি পাওয়া যায়নি।' });
+      }
+      if (rawNewPassword && (rawNewPassword.length < 6 || rawNewPassword.length > 64)) {
+        return res.status(400).json({ success: false, error: 'পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।' });
+      }
+
+      const userRef = doc(db, 'users', targetUid);
+      const userSnap = await getDoc(userRef);
+      if (!userSnap.exists()) {
+        return res.status(404).json({ success: false, error: 'সদস্য পাওয়া যায়নি।' });
+      }
+      const uData = userSnap.data() as any;
+      const nowIso = new Date().toISOString();
+
+      const updatePayload: Record<string, any> = {
+        loginMethodOverride,
+        loginMethodOverrideUpdatedAt: nowIso,
+        updatedAt: nowIso
+      };
+
+      if (rawNewPassword) {
+        updatePayload.twoStepEnabled = true;
+        updatePayload.twoStepPasscodeHash = hashSecret(rawNewPassword);
+        updatePayload.twoStepLength = rawNewPassword.length;
+        updatePayload.twoStepSetAt = nowIso;
+        updatePayload.twoStepFailedAttempts = 0;
+        updatePayload.twoStepLockedUntil = 0;
+      }
+
+      await updateDoc(userRef, updatePayload);
+
+      const globalPolicy = await getGlobalMemberLoginPolicyFromDb();
+      const effective = resolveEffectiveLoginPolicy(globalPolicy, loginMethodOverride);
+      const modeLabelBn =
+        loginMethodOverride === 'default'
+          ? `ডিফল্ট (${globalPolicy === 'otp' ? 'শুধু OTP' : globalPolicy === 'password' ? 'শুধু পাসওয়ার্ড' : 'দুইটাই'})`
+          : loginMethodOverride === 'otp'
+          ? 'শুধু Gmail OTP'
+          : loginMethodOverride === 'password'
+          ? 'শুধু পাসওয়ার্ড লগইন'
+          : 'দুইটাই (OTP ও পাসওয়ার্ড)';
+
+      await addDoc(collection(db, 'activity_logs'), {
+        type: 'admin_member_login_policy',
+        userId: targetUid,
+        memberId: uData.memberId || '',
+        loginMethodOverride,
+        passwordUpdated: Boolean(rawNewPassword),
+        adminEmail: (req as any).adminSession?.email || OFFICIAL_ADMIN_EMAIL,
+        description: `সদস্য ${uData.name || targetUid}-এর লগইন পদ্ধতি আপডেট: ${modeLabelBn}${rawNewPassword ? ' (নতুন পাসওয়ার্ড সেট করা হয়েছে)' : ''}`,
+        createdAt: nowIso
+      }).catch(() => {});
+
+      await addDoc(collection(db, 'user_notifications'), {
+        userId: targetUid,
+        title: '🔐 লগইন পদ্ধতি আপডেট হয়েছে',
+        message: `এডমিন আপনার অ্যাকাউন্টের লগইন পদ্ধতি "${modeLabelBn}" হিসেবে সেট করেছেন।${rawNewPassword ? ' আপনার নতুন লগইন পাসওয়ার্ডও সেট করা হয়েছে।' : ''}`,
+        type: 'security',
+        read: false,
+        createdAt: nowIso
+      }).catch(() => {});
+
+      return res.json({
+        success: true,
+        loginMethodOverride,
+        effectiveLoginPolicy: effective.policy,
+        twoStepEnabled: Boolean(rawNewPassword || (uData.twoStepEnabled === true && uData.twoStepPasscodeHash))
+      });
+    } catch (err: any) {
+      console.error('[Admin Member Login Policy Error]:', err);
+      return res.status(500).json({ success: false, error: 'লগইন পদ্ধতি সেভ করতে সমস্যা হয়েছে।' });
     }
   });
 
@@ -9898,7 +13653,7 @@ async function startServer() {
   // 5. Member Deposit Verification Route (Add Money Self-Reconciliation)
   app.post('/api/sms-gateway/verify-deposit', async (req, res) => {
     try {
-      const { userId, trxId, amount, operator, senderPhone } = req.body;
+      const { userId, trxId, amount, operator, senderPhone, receiverPhone, gatewayNumber } = req.body;
       if (!userId || !trxId || !amount) {
         return res.status(400).json({ success: false, error: 'missing_fields', message: 'ইউজার আইডি, TrxID এবং টাকার পরিমাণ দেওয়া আবশ্যক।' });
       }
@@ -9912,6 +13667,7 @@ async function startServer() {
       const cleanTrx = String(trxId).trim().toUpperCase();
       const reqAmount = parseFloat(amount);
       const nowIso = new Date().toISOString();
+      const cleanGatewayReceiver = String(gatewayNumber || receiverPhone || '').trim();
 
       if (!/^[A-Za-z0-9]{8,15}$/.test(cleanTrx)) {
         return res.status(400).json({
@@ -9966,6 +13722,12 @@ async function startServer() {
           operator: opLabel,
           phone: userData.phone || '',
           senderPhone: senderPhone || userData.phone || '',
+          senderNumber: senderPhone || userData.phone || '',
+          ...(cleanGatewayReceiver ? {
+            receiverPhone: cleanGatewayReceiver,
+            receiverNumber: cleanGatewayReceiver,
+            gatewayNumber: cleanGatewayReceiver
+          } : {}),
           trxId: cleanTrx,
           transactionId: cleanTrx,
           receiptNo: cleanTrx,
@@ -10057,6 +13819,12 @@ async function startServer() {
           operator: opLabel,
           phone: userData.phone || '',
           senderPhone: paymentData.senderPhone || senderPhone || userData.phone || '',
+          senderNumber: paymentData.senderPhone || senderPhone || userData.phone || '',
+          ...(cleanGatewayReceiver ? {
+            receiverPhone: cleanGatewayReceiver,
+            receiverNumber: cleanGatewayReceiver,
+            gatewayNumber: cleanGatewayReceiver
+          } : {}),
           trxId: cleanTrx,
           transactionId: cleanTrx,
           receiptNo: cleanTrx,
@@ -10213,17 +13981,38 @@ async function startServer() {
         }
       }
 
+      // Persistent OTP rate limit check when email is available
+      const rateKey = String(userEmail || userId).trim().toLowerCase();
+      const otpRate = getOtpRateLimitStatus(rateKey);
+      if (otpRate.rateLimited) {
+        return res.status(429).json({
+          success: false,
+          code: 'otp_rate_limit',
+          rateLimited: true,
+          sendsUsed: otpRate.sendsUsed,
+          freeSendsRemaining: otpRate.freeSendsRemaining,
+          retryAfterSeconds: otpRate.retryAfterSeconds,
+          nextAllowedAt: otpRate.nextAllowedAt,
+          message: formatOtpLimitMessageBn(otpRate.sendsUsed, otpRate.retryAfterSeconds)
+        });
+      }
+
       // Dispatch via Email whenever user email is available
       if (userEmail) {
         sendEmailOtpUniversal(userEmail, otpCode).catch(e => console.warn('[OTP Email Error]:', e));
       }
+      const updatedOtpRate = recordOtpSendSuccess(rateKey);
 
-      console.log(`[OTP Engine] Generated OTP for user ${userId} (Session: ${sessionId}, Code: ${otpCode}, Expires: 5m)`);
+      console.log(`[OTP Engine] Generated OTP for user ${userId} (Session: ${sessionId}, Expires: 5m)`);
 
       return res.status(200).json({
         success: true,
         sessionId,
         expiresAt,
+        sendsUsed: updatedOtpRate.sendsUsed,
+        rateLimited: updatedOtpRate.rateLimited,
+        retryAfterSeconds: updatedOtpRate.retryAfterSeconds,
+        nextAllowedAt: updatedOtpRate.nextAllowedAt,
         message: 'আপনার মোবাইল নম্বর/ইমেইলে ৬ ডিজিটের ওটিপি পাঠানো হয়েছে।',
         target: userPhone ? `${userPhone.slice(0, 3)}••••${userPhone.slice(-4)}` : (userEmail || 'registered device')
       });
@@ -10329,6 +14118,21 @@ async function startServer() {
       }
 
       const sessionData = sessionSnap.data();
+      const rateKey = String(sessionData.email || sessionData.userId || sessionId).trim().toLowerCase();
+      const otpRate = getOtpRateLimitStatus(rateKey);
+      if (otpRate.rateLimited) {
+        return res.status(429).json({
+          success: false,
+          code: 'otp_rate_limit',
+          rateLimited: true,
+          sendsUsed: otpRate.sendsUsed,
+          freeSendsRemaining: otpRate.freeSendsRemaining,
+          retryAfterSeconds: otpRate.retryAfterSeconds,
+          nextAllowedAt: otpRate.nextAllowedAt,
+          message: formatOtpLimitMessageBn(otpRate.sendsUsed, otpRate.retryAfterSeconds)
+        });
+      }
+
       const newOtpCode = Math.floor(100000 + Math.random() * 900000).toString();
       const newExpiresAt = Date.now() + 5 * 60 * 1000;
 
@@ -10342,6 +14146,7 @@ async function startServer() {
       if (sessionData.email) {
         sendEmailOtpUniversal(sessionData.email, newOtpCode).catch(() => {});
       }
+      const updatedOtpRate = recordOtpSendSuccess(rateKey);
 
       if (sessionData.userId) {
         const notifRef = doc(collection(db, 'user_notifications'));
@@ -10361,6 +14166,10 @@ async function startServer() {
         success: true,
         sessionId,
         expiresAt: newExpiresAt,
+        sendsUsed: updatedOtpRate.sendsUsed,
+        rateLimited: updatedOtpRate.rateLimited,
+        retryAfterSeconds: updatedOtpRate.retryAfterSeconds,
+        nextAllowedAt: updatedOtpRate.nextAllowedAt,
         message: 'নতুন ওটিপি কোড পাঠানো হয়েছে।'
       });
     } catch (err: any) {
@@ -11585,6 +15394,7 @@ COMMON TROUBLESHOOTING & HOW-TO GUIDES:
         server: {
           middlewareMode: true,
           hmr: false,
+          ws: false,
         },
         appType: 'spa',
       });

@@ -21,6 +21,12 @@ export interface PaymentReceiptData {
   beneficiaryName?: string;
   beneficiaryAccount?: string; // ID or Account No
   senderPhone?: string;
+  senderNumber?: string;
+  receiverPhone?: string;
+  receiverNumber?: string;
+  gatewayNumber?: string;
+  senderPhoneLabel?: string;
+  receiverPhoneLabel?: string;
   phone?: string;
   userPhone?: string;
   
@@ -59,6 +65,171 @@ export interface PaymentReceiptData {
   remittanceFee?: number;
 }
 
+export function resolveReceiptNumbersFromTx(
+  tx: any,
+  currentUser?: { uid?: string; phone?: string; phoneNumber?: string } | null,
+  appConfig?: any
+): {
+  senderPhone: string;
+  receiverPhone: string;
+  senderPhoneLabel?: string;
+  receiverPhoneLabel?: string;
+} {
+  if (!tx) {
+    return {
+      senderPhone: currentUser?.phone || '',
+      receiverPhone: ''
+    };
+  }
+
+  const type = String(tx.type || '').toLowerCase();
+  const typeLabel = String(tx.typeLabel || '').toLowerCase();
+  const method = String(tx.paymentMethod || tx.operator || tx.method || '').toLowerCase();
+  const desc = String(tx.description || '').toLowerCase();
+  const selfPhone = String(currentUser?.phone || currentUser?.phoneNumber || tx.userPhone || '').trim();
+
+  const resolveAddMoneyGateway = (): string => {
+    const explicit = String(tx.gatewayNumber || tx.receiverNumber || tx.receiverPhone || '').trim();
+    if (explicit) return explicit;
+    if (method.includes('bkash') || desc.includes('bkash') || desc.includes('বিকাশ')) {
+      return appConfig?.mfsBkashActive === false ? '' : (appConfig?.mfsBkashNumber || '01865911728');
+    }
+    if (method.includes('nagad') || desc.includes('nagad') || desc.includes('নগদ')) {
+      return appConfig?.mfsNagadActive === false ? '' : (appConfig?.mfsNagadNumber || '01865911728');
+    }
+    if (method.includes('rocket') || desc.includes('rocket') || desc.includes('রকেট')) {
+      return appConfig?.mfsRocketActive === false ? '' : (appConfig?.mfsRocketNumber || '01865911728');
+    }
+    if (method.includes('upay') || desc.includes('upay') || desc.includes('উপায়') || desc.includes('উপায়')) {
+      return appConfig?.mfsUpayActive === false ? '' : (appConfig?.mfsUpayNumber || '01865911728');
+    }
+    const banks = Array.isArray(appConfig?.paymentBanks) ? appConfig.paymentBanks : [];
+    const matchedBank = banks.find((b: any) => {
+      const bName = String(b?.name || '').toLowerCase();
+      const bId = String(b?.id || '').toLowerCase();
+      return (bName && (method.includes(bName) || desc.includes(bName))) || (bId && method.includes(bId));
+    });
+    if (matchedBank?.accNum) return String(matchedBank.accNum);
+    return '';
+  };
+
+  const isReceiveMoney =
+    type === 'received_transfer' ||
+    (type === 'deposit' && (desc.includes('হতে') || desc.includes('প্রাপ্তি') || desc.includes('থেকে'))) ||
+    (type === 'add_money' && (typeLabel.includes('লাভ') || typeLabel.includes('গ্রহণ') || desc.includes('প্রাপ্তি') || desc.includes('কার্ড এডমানি'))) ||
+    (type === 'coop_savings_deposit' && Boolean(tx.senderUid) && tx.senderUid !== currentUser?.uid);
+
+  if (isReceiveMoney) {
+    const senderNum = String(
+      tx.senderNumber ||
+      tx.senderPhone ||
+      tx.senderInfo ||
+      tx.partyPhone ||
+      (tx.phone && tx.phone !== selfPhone ? tx.phone : '') ||
+      ''
+    ).trim();
+    const receiverNum = String(tx.receiverNumber || tx.receiverPhone || selfPhone || tx.userPhone || '').trim();
+    return {
+      senderPhone: senderNum || selfPhone,
+      receiverPhone: receiverNum || selfPhone
+    };
+  }
+
+  if (type === 'add_money') {
+    const gw = resolveAddMoneyGateway();
+    const senderNum = String(
+      tx.senderNumber ||
+      tx.senderPhone ||
+      tx.senderInfo ||
+      (tx.phone && tx.phone !== gw ? tx.phone : '') ||
+      tx.userPhone ||
+      selfPhone
+    ).trim();
+    const receiverNum = String(gw || tx.receiverNumber || tx.receiverPhone || tx.userPhone || selfPhone).trim();
+    return {
+      senderPhone: senderNum,
+      receiverPhone: receiverNum,
+      receiverPhoneLabel: 'অ্যাড মানি নম্বর (Receiver):'
+    };
+  }
+
+  if (type === 'transfer' || type === 'balance_transfer' || type === 'amb_to_amb' || type === 'send_money') {
+    const senderNum = String(tx.senderNumber || tx.senderPhone || tx.userPhone || selfPhone).trim();
+    const receiverNum = String(
+      tx.receiverNumber ||
+      tx.receiverPhone ||
+      tx.targetPhone ||
+      tx.partyPhone ||
+      (tx.phone && tx.phone !== senderNum ? tx.phone : '') ||
+      tx.accountNumber ||
+      ''
+    ).trim();
+    return {
+      senderPhone: senderNum,
+      receiverPhone: receiverNum || tx.phone || ''
+    };
+  }
+
+  if (type === 'withdraw' || type === 'cashout') {
+    const senderNum = String(tx.senderNumber || tx.userPhone || selfPhone).trim();
+    const receiverNum = String(
+      tx.receiverNumber ||
+      tx.receiverPhone ||
+      tx.targetPhone ||
+      tx.accountNumber ||
+      tx.phone ||
+      tx.senderPhone ||
+      ''
+    ).trim();
+    return {
+      senderPhone: senderNum,
+      receiverPhone: receiverNum
+    };
+  }
+
+  if (type === 'telecom_recharge' || type === 'telecom') {
+    const senderNum = String(tx.senderNumber || tx.userPhone || selfPhone).trim();
+    const receiverNum = String(tx.receiverNumber || tx.receiverPhone || tx.targetPhone || tx.phone || '').trim();
+    return {
+      senderPhone: senderNum,
+      receiverPhone: receiverNum
+    };
+  }
+
+  if (type === 'remittance') {
+    const senderNum = String(tx.senderNumber || tx.senderPhone || tx.senderInfo || tx.userPhone || selfPhone).trim();
+    const receiverNum = String(
+      tx.receiverNumber ||
+      tx.receiverPhone ||
+      tx.beneficiaryPhone ||
+      tx.beneficiaryAccountNo ||
+      tx.accountNumber ||
+      ''
+    ).trim();
+    return {
+      senderPhone: senderNum,
+      receiverPhone: receiverNum
+    };
+  }
+
+  if (type === 'samity_deposit' || type === 'coop_savings_deposit') {
+    const senderNum = String(tx.senderNumber || tx.senderPhone || tx.userPhone || selfPhone).trim();
+    const virtualSamity = (tx.userPhone || selfPhone) ? `${tx.userPhone || selfPhone}0` : '';
+    const receiverNum = String(tx.receiverNumber || tx.receiverPhone || virtualSamity).trim();
+    return {
+      senderPhone: senderNum,
+      receiverPhone: receiverNum
+    };
+  }
+
+  const senderNum = String(tx.senderNumber || tx.senderPhone || tx.userPhone || selfPhone).trim();
+  const receiverNum = String(tx.receiverNumber || tx.receiverPhone || tx.targetPhone || tx.partyPhone || tx.phone || selfPhone).trim();
+  return {
+    senderPhone: senderNum,
+    receiverPhone: receiverNum
+  };
+}
+
 interface BNBPaymentReceiptModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -89,7 +260,34 @@ export const BNBPaymentReceiptModal: React.FC<BNBPaymentReceiptModalProps> = ({
   const feeFormatted = feeNum.toFixed(2);
   const totalFormatted = totalNum.toFixed(2);
 
-  const displayPhone = data?.senderPhone || data?.phone || data?.userPhone || '01600664081';
+  const typeLabelLower = String(data?.typeLabel || '').toLowerCase();
+  const isAddMoneyReceipt =
+    typeLabelLower.includes('অ্যাড মানি') ||
+    typeLabelLower.includes('এড মানি') ||
+    typeLabelLower.includes('এডমানি') ||
+    typeLabelLower.includes('add money');
+
+  const senderPhoneLabel = data?.senderPhoneLabel || 'প্রেরক নম্বর (Sender):';
+  const receiverPhoneLabel =
+    data?.receiverPhoneLabel ||
+    (isAddMoneyReceipt ? 'অ্যাড মানি নম্বর (Receiver):' : 'রিসিভ নম্বর (Receiver):');
+
+  const senderPhoneDisplay =
+    data?.senderNumber ||
+    data?.senderPhone ||
+    data?.userPhone ||
+    (!data?.receiverNumber && !data?.receiverPhone ? data?.phone : '') ||
+    '—';
+  const receiverPhoneDisplay =
+    data?.receiverNumber ||
+    data?.receiverPhone ||
+    data?.gatewayNumber ||
+    data?.beneficiaryPhone ||
+    data?.accountNumber ||
+    data?.phone ||
+    data?.userPhone ||
+    '—';
+
   const receiverName = data?.beneficiaryName || data?.accountName || 'Md rasel mia';
   const receiverId = data?.beneficiaryAccount || 'BNB00000001';
   const txId = data?.transactionId || 'DJDOVRAY8U';
@@ -131,7 +329,8 @@ export const BNBPaymentReceiptModal: React.FC<BNBPaymentReceiptModalProps> = ({
       '🧾 লেনদেন রসিদ (BNB Digital Network)',
       '━━━━━━━━━━━━━━━━━━━━━━━━━━━━',
       `গ্রাহক (Receiver): ${receiverName} (আইডি: ${receiverId})`,
-      `মোবাইল নম্বর: ${displayPhone}`,
+      `${senderPhoneLabel} ${senderPhoneDisplay}`,
+      `${receiverPhoneLabel} ${receiverPhoneDisplay}`,
       `লেনদেন পরিমাণ (Amount): ৳${amountFormatted} BDT`,
       `সার্ভিস চার্জ (Charge): ${feeNum > 0 ? `৳${feeFormatted} BDT` : '৳0.00 (ফ্রি)'}`,
       `মোট কেটে নেওয়া হয়েছে: ৳${totalFormatted} BDT`,
@@ -244,18 +443,37 @@ export const BNBPaymentReceiptModal: React.FC<BNBPaymentReceiptModalProps> = ({
                     </div>
                   </div>
 
-                  {/* Row 2: Mobile Number */}
+                  {/* Row 2A: Sender Number (যে নম্বর থেকে এসেছে) */}
                   <div className="flex justify-between items-center py-1 border-b border-emerald-100/80 gap-2">
-                    <span className="font-bold text-slate-500 text-[11px] shrink-0">মোবাইল নম্বর:</span>
-                    <div className="font-mono font-black text-slate-900 flex items-center gap-1 text-xs sm:text-sm">
-                      <span>{displayPhone}</span>
-                      <button
-                        type="button"
-                        onClick={() => handleCopy(displayPhone, 'phone')}
-                        className="p-1 hover:bg-emerald-100 rounded text-emerald-600 transition cursor-pointer"
-                      >
-                        {copiedField === 'phone' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                      </button>
+                    <span className="font-bold text-slate-500 text-[11px] shrink-0">{senderPhoneLabel}</span>
+                    <div className="font-mono font-black text-slate-900 flex items-center gap-1 text-xs sm:text-sm min-w-0">
+                      <span className="truncate">{senderPhoneDisplay}</span>
+                      {senderPhoneDisplay && senderPhoneDisplay !== '—' && (
+                        <button
+                          type="button"
+                          onClick={() => handleCopy(senderPhoneDisplay, 'sender_phone')}
+                          className="p-1 hover:bg-emerald-100 rounded text-emerald-600 transition cursor-pointer shrink-0"
+                        >
+                          {copiedField === 'sender_phone' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Row 2B: Receiver / Add-Money Number (যে নম্বরে গেছে) */}
+                  <div className="flex justify-between items-center py-1 border-b border-emerald-100/80 gap-2">
+                    <span className="font-bold text-slate-500 text-[11px] shrink-0">{receiverPhoneLabel}</span>
+                    <div className="font-mono font-black text-emerald-900 flex items-center gap-1 text-xs sm:text-sm min-w-0">
+                      <span className="truncate">{receiverPhoneDisplay}</span>
+                      {receiverPhoneDisplay && receiverPhoneDisplay !== '—' && (
+                        <button
+                          type="button"
+                          onClick={() => handleCopy(receiverPhoneDisplay, 'receiver_phone')}
+                          className="p-1 hover:bg-emerald-100 rounded text-emerald-600 transition cursor-pointer shrink-0"
+                        >
+                          {copiedField === 'receiver_phone' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                        </button>
+                      )}
                     </div>
                   </div>
 

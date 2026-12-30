@@ -16,6 +16,7 @@ import {
   writeBatch
 } from 'firebase/firestore';
 import UnifiedBackButton from './UnifiedBackButton';
+import MoneyExchangeOffersScreen from './MoneyExchangeOffersScreen';
 import {
   Zap,
   Search,
@@ -65,11 +66,11 @@ const DEFAULT_SERVICES_CONFIG: Record<string, { title: string; icon: string; sub
   mobile_recharge: { title: 'মোবাইল রিচার্জ', icon: '📱', subtitle: 'সব সিম রিচার্জ', isActive: true },
   alaap_recharge: { title: 'আলাপ রিচার্জ', icon: '📞', subtitle: 'আলাপ বিটিসিএল', isActive: true },
   brilliant_recharge: { title: 'ব্রিলিয়ান্ট রিচার্জ', icon: '🌐', subtitle: 'ব্রিলিয়ান্ট কানেক্ট', isActive: true },
-  money_exchange: { title: 'মানি এক্সচেঞ্জ', icon: '💸', subtitle: 'বৈদেশিক কারেন্সি', isActive: true },
+  money_exchange: { title: 'এডমিন ডিল', icon: '🤝', subtitle: 'এডমিন ডিল ও রেট', isActive: true },
   data_pack: { title: 'ডাটা প্যাক', icon: '🌐', subtitle: 'ইন্টারনেট অফার', isActive: true },
   minute_pack: { title: 'মিনিট প্যাক', icon: '📞', subtitle: 'টকটাইম অফার', isActive: true },
   pack_builder: { title: 'প্যাক বিল্ডার', icon: '🎁', subtitle: 'বান্ডেল অফার', isActive: true },
-  balance_add: { title: 'হেল্পলাইন', icon: '🎧', subtitle: 'সরাসরি সাপোর্ট', isActive: true }
+  money_exchange_offers: { title: 'মানি এক্সচেঞ্জ', icon: '💵', subtitle: 'অফার পোস্ট ও লেনদেন', isActive: true }
 };
 
 const DEFAULT_OPERATORS = [
@@ -153,6 +154,7 @@ export default function TelecomAdmin({
     | 'bulk_price'
     | 'service_control'
     | 'money_exchange'
+    | 'money_exchange_offers'
     | 'helpline'
     | 'operators'
     | 'notices_ticker'
@@ -1263,15 +1265,20 @@ export default function TelecomAdmin({
   const mobCfg = getServiceCfg('mobile_recharge');
   const alaapCfg = getServiceCfg('alaap_recharge');
   const brilliantCfg = getServiceCfg('brilliant_recharge');
-  const exchangeCfg = getServiceCfg('money_exchange');
+  const rawExchangeCfg = getServiceCfg('money_exchange');
+  const exchangeCfg = {
+    ...rawExchangeCfg,
+    title: !rawExchangeCfg.title || rawExchangeCfg.title === 'মানি এক্সচেঞ্জ' ? 'এডমিন ডিল' : rawExchangeCfg.title,
+    icon: !rawExchangeCfg.icon || rawExchangeCfg.icon === '💸' ? '🤝' : rawExchangeCfg.icon
+  };
   const dataCfg = getServiceCfg('data_pack');
   const minuteCfg = getServiceCfg('minute_pack');
   const builderCfg = getServiceCfg('pack_builder');
-  const rawHelpCfg = getServiceCfg('balance_add');
-  const helplineCfg = {
-    ...rawHelpCfg,
-    title: rawHelpCfg.title && rawHelpCfg.title !== 'ব্যালেন্স এড' ? rawHelpCfg.title : 'হেল্পলাইন',
-    icon: rawHelpCfg.icon && rawHelpCfg.icon !== '💰' ? rawHelpCfg.icon : '🎧'
+  const rawExchangeOffersCfg = getServiceCfg('money_exchange_offers');
+  const exchangeOffersCfg = {
+    ...rawExchangeOffersCfg,
+    title: rawExchangeOffersCfg.title || 'মানি এক্সচেঞ্জ',
+    icon: !rawExchangeOffersCfg.icon || rawExchangeOffersCfg.icon === '🔄' ? '💵' : rawExchangeOffersCfg.icon
   };
 
   const filteredMembers = useMemo(() => {
@@ -1557,17 +1564,27 @@ export default function TelecomAdmin({
         <div className="space-y-2.5">
           <div className="flex items-center justify-between px-0.5">
             <h3 className="text-xs font-bold text-emerald-100/85 uppercase tracking-wider font-mono">কুইক অ্যাকশনস</h3>
-            <button
-              type="button"
-              onClick={() => {
-                setServiceControlTab('services_icons');
-                setActiveModal('service_control');
-              }}
-              className="text-[10px] font-black text-white bg-white/15 hover:bg-white/25 border border-white/20 px-2.5 py-0.5 rounded-full transition cursor-pointer flex items-center gap-1"
-            >
-              <Pencil className="w-2.5 h-2.5" />
-              <span>আইকন ও চালু/বন্ধ</span>
-            </button>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setActiveModal('helpline')}
+                className="text-[10px] font-black text-white bg-white/15 hover:bg-white/25 border border-white/20 px-2 py-0.5 rounded-full transition cursor-pointer flex items-center gap-1"
+              >
+                <Headphones className="w-2.5 h-2.5" />
+                <span>হেল্পলাইন</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setServiceControlTab('services_icons');
+                  setActiveModal('service_control');
+                }}
+                className="text-[10px] font-black text-white bg-white/15 hover:bg-white/25 border border-white/20 px-2.5 py-0.5 rounded-full transition cursor-pointer flex items-center gap-1"
+              >
+                <Pencil className="w-2.5 h-2.5" />
+                <span>আইকন ও চালু/বন্ধ</span>
+              </button>
+            </div>
           </div>
 
           <div className="grid grid-cols-4 gap-2.5">
@@ -1624,16 +1641,16 @@ export default function TelecomAdmin({
 
             <button
               type="button"
-              onClick={() => setActiveModal('helpline')}
-              className={`relative bg-white border border-slate-200 hover:border-indigo-500 p-2.5 rounded-2xl flex flex-col items-center justify-center text-center gap-1.5 transition-all text-slate-700 hover:text-indigo-700 cursor-pointer active:scale-95 shadow-xs ${
-                !helplineCfg.isActive ? 'opacity-55' : ''
+              onClick={() => setActiveModal('money_exchange_offers')}
+              className={`relative bg-white border border-slate-200 hover:border-indigo-500 py-2.5 px-1 rounded-2xl flex flex-col items-center justify-center text-center gap-1.5 transition-all text-slate-700 hover:text-indigo-700 cursor-pointer active:scale-95 shadow-xs ${
+                !exchangeOffersCfg.isActive ? 'opacity-55' : ''
               }`}
             >
-              {!helplineCfg.isActive && (
+              {!exchangeOffersCfg.isActive && (
                 <span className="absolute top-1 right-1 text-[7.5px] bg-rose-600 text-white px-1 rounded font-black">বন্ধ</span>
               )}
-              {renderQuickIcon(helplineCfg.icon, 'bg-purple-500/10')}
-              <span className="text-[9.5px] font-extrabold font-sans line-clamp-1">{helplineCfg.title}</span>
+              {renderQuickIcon(exchangeOffersCfg.icon, 'bg-emerald-500/10')}
+              <span className="text-[8.5px] font-extrabold font-sans leading-tight whitespace-nowrap tracking-tight">{exchangeOffersCfg.title}</span>
             </button>
           </div>
         </div>
@@ -2744,6 +2761,16 @@ export default function TelecomAdmin({
           </div>
         )}
       </AnimatePresence>
+
+      {/* MODAL 4B: MONEY EXCHANGE OFFERS BOARD (ADMIN FULL CONTROL)        */}
+      {activeModal === 'money_exchange_offers' && (
+        <MoneyExchangeOffersScreen
+          user={user}
+          onClose={() => setActiveModal(null)}
+          appConfig={appConfig}
+          isAdmin={true}
+        />
+      )}
 
       {/* ================================================================= */}
       {/* MODAL 5: HELPLINE (EXACT USER PREVIEW + ADMIN EDIT FORM)          */}

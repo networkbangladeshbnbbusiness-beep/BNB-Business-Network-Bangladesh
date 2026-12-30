@@ -24,6 +24,7 @@ import {
 import { User, Transaction, Notice, Offer, BapReport, BapGroup, BapAdminRequest, AppConfig, Product, UserNotification, CompanyFundAccount, AdminBroadcastLog, QardRuleItem, QardConfig, PhoneChangeRequest, SamityPolicyConfig, SamityFineTier } from '../../types';
 import { normalizeMemberId, formatBanglaAmount, normalizePhoneNumber, findUserInFirestoreByPhone, getNextSequentialMemberId, deleteUserCompletelyFromDatabase, convertBengaliToEnglishDigits } from '../../lib/memberUtils';
 import { sortTransactionsNewestFirst, getTxTime } from '../../lib/transactionUtils';
+import { sanitizeLocationText } from '../../lib/deviceSecurity';
 import { saveAppConfig, DEFAULT_QARD_CONFIG } from '../../lib/config';
 import { BNBLogo } from '../BNBLogo';
 import { HeaderPendingModal } from '../HeaderPendingModal';
@@ -790,6 +791,115 @@ export function AdminLedgerSection(props: any) {
                               </p>
                             )}
                           </div>
+
+                          {/* Row 2b: Real Phone Model, Device Role & Live Transaction Area/Location */}
+                          {(() => {
+                            const secInfo = (senderProfile as any)?.loginSecurityInfo || {};
+                            const realName = String(
+                              tx.txDeviceName ||
+                              secInfo.deviceName ||
+                              (senderProfile as any)?.deviceName ||
+                              ''
+                            ).trim();
+                            const rawModel = String(
+                              tx.txDeviceModel ||
+                              secInfo.phoneModel ||
+                              (senderProfile as any)?.deviceModel ||
+                              ''
+                            ).trim();
+                            const deviceLabel =
+                              realName && rawModel && !realName.toLowerCase().includes(rawModel.toLowerCase())
+                                ? `${realName} (${rawModel})`
+                                : (realName || rawModel);
+                            const txDeviceId = String((tx as any).txDeviceId || '').trim();
+                            const shortDevId = txDeviceId ? txDeviceId.slice(-8).toUpperCase() : '';
+                            const isPrimaryDev =
+                              typeof (tx as any).txIsPrimaryDevice === 'boolean'
+                                ? (tx as any).txIsPrimaryDevice
+                                : null;
+                            const txLoc = sanitizeLocationText(
+                              tx.txLocation ||
+                              [tx.txArea, tx.txDistrict].filter(Boolean).join(', ') ||
+                              secInfo.fullAddress ||
+                              (senderProfile as any)?.fullAddress ||
+                              [secInfo.upazila || (senderProfile as any)?.gpsUpazila, secInfo.district || (senderProfile as any)?.gpsDistrict].filter(Boolean).join(', ') ||
+                              ''
+                            );
+                            const latNum = Number(tx.txLatitude ?? secInfo.latitude);
+                            const lngNum = Number(tx.txLongitude ?? secInfo.longitude);
+                            const isFakeDhaka = Math.abs(latNum - 23.8103) < 0.0001 && Math.abs(lngNum - 90.4125) < 0.0001;
+                            const hasCoords =
+                              Number.isFinite(latNum) &&
+                              Number.isFinite(lngNum) &&
+                              !isFakeDhaka &&
+                              (Math.abs(latNum) > 0.01 || Math.abs(lngNum) > 0.01);
+                            const txAccNum = Number((tx as any).txAccuracy ?? secInfo.accuracy ?? 0);
+                            const txIsRealGps = Boolean(
+                              (tx as any).txIsRealGPS === true ||
+                              (txAccNum > 0 && txAccNum <= 150)
+                            );
+                            if (!deviceLabel && !txLoc && !hasCoords) return null;
+                            const isFromTx = Boolean(tx.txDeviceName || tx.txDeviceModel || tx.txLocation);
+                            return (
+                              <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 bg-emerald-50/70 border border-emerald-200/70 px-3 py-2 rounded-xl text-[10.5px] font-bold text-emerald-950">
+                                {deviceLabel && (
+                                  <span className="inline-flex items-center gap-1">
+                                    <span>📱</span>
+                                    <span className="text-emerald-700 font-semibold">ফোন:</span>
+                                    <span>{deviceLabel}</span>
+                                  </span>
+                                )}
+                                {isPrimaryDev !== null && (
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded-md text-[9.5px] font-black border ${
+                                      isPrimaryDev
+                                        ? 'bg-emerald-700 text-white border-emerald-800'
+                                        : 'bg-amber-100 text-amber-900 border-amber-300'
+                                    }`}
+                                  >
+                                    {isPrimaryDev ? 'মেইন ডিভাইস' : 'অতিরিক্ত ডিভাইস'}
+                                  </span>
+                                )}
+                                {shortDevId && (
+                                  <span className="text-[9.5px] font-mono text-slate-600 bg-white/80 px-1.5 py-0.5 rounded border border-emerald-200/70">
+                                    ID: {shortDevId}
+                                  </span>
+                                )}
+                                {hasCoords && (
+                                  <span
+                                    className={`text-[9px] font-black px-1.5 py-0.5 rounded border ${
+                                      txIsRealGps
+                                        ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                                        : 'bg-amber-50 text-amber-800 border-amber-300'
+                                    }`}
+                                  >
+                                    {txIsRealGps
+                                      ? txAccNum > 0 && txAccNum <= 500
+                                        ? `স্যাটেলাইট GPS (±${Math.round(txAccNum)}m)`
+                                        : 'স্যাটেলাইট GPS'
+                                      : 'নেটওয়ার্ক/IP আনুমানিক'}
+                                  </span>
+                                )}
+                                {txLoc && (
+                                  <span className="inline-flex items-center gap-1 min-w-0 max-w-full">
+                                    <span>📍</span>
+                                    <span className="text-emerald-700 font-semibold shrink-0">{isFromTx ? 'লেনদেনের এলাকা:' : 'লগইন এলাকা:'}</span>
+                                    <span className="break-words" title={txLoc}>{txLoc}</span>
+                                  </span>
+                                )}
+                                {hasCoords && (
+                                  <a
+                                    href={`https://www.google.com/maps?q=${latNum},${lngNum}`}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 text-[10px] font-black text-blue-700 hover:text-blue-900 underline bg-white/90 px-2 py-0.5 rounded border border-blue-200"
+                                  >
+                                    <span>ম্যাপে পিনপয়েন্ট ↗</span>
+                                  </a>
+                                )}
+                              </div>
+                            );
+                          })()}
 
                           {/* Row 3: Transaction execution properties & Proof screenshots */}
                           <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 text-xs leading-relaxed text-slate-600">

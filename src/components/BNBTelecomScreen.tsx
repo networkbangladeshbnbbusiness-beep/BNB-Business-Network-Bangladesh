@@ -40,7 +40,8 @@ import {
 import { motion, AnimatePresence } from 'motion/react';
 import { useBackHandler } from '../lib/navigationManager';
 import MoneyExchangeModule from './MoneyExchangeModule';
-import { BNBPaymentReceiptModal, PaymentReceiptData } from './BNBPaymentReceiptModal';
+import MoneyExchangeOffersScreen from './MoneyExchangeOffersScreen';
+import { BNBPaymentReceiptModal, PaymentReceiptData, resolveReceiptNumbersFromTx } from './BNBPaymentReceiptModal';
 
 // Helper functions for operator-specific cashback rules matching
 const isOperatorMatch = (ruleOpRaw?: string, targetOpRaw?: string): boolean => {
@@ -145,9 +146,8 @@ export const BNBTelecomScreen = React.memo(function BNBTelecomScreen({
   const [selectedCategory, setSelectedCategory] = useState<'all' | 'internet' | 'minute' | 'bundle'>('all');
   const [searchQuery, setSearchQuery] = useState('');
 
-  // Helpline states
-  const [showHelplineModal, setShowHelplineModal] = useState(false);
-  const [copiedHelpline, setCopiedHelpline] = useState(false);
+  // Money Exchange Offers board state (moved Helpline into Profile drawer)
+  const [showExchangeOffersModal, setShowExchangeOffersModal] = useState(false);
 
   // Purchase overlay states
   const [selectedOffer, setSelectedOffer] = useState<Offer | null>(null);
@@ -204,6 +204,7 @@ export const BNBTelecomScreen = React.memo(function BNBTelecomScreen({
   const [isReceiptOpen, setIsReceiptOpen] = useState(false);
 
   const openReceiptForTx = (tx: any) => {
+    const resolved = resolveReceiptNumbersFromTx(tx, user, appConfig);
     let label = tx.typeLabel || 'মোবাইল রিচার্জ';
     if (tx.packTitle) label = `ড্রাইভ প্যাক (${tx.operator || ''})`;
     setReceiptModalData({
@@ -215,7 +216,10 @@ export const BNBTelecomScreen = React.memo(function BNBTelecomScreen({
       status: tx.status || 'pending',
       beneficiaryName: tx.userName || user.name || 'BNB সদস্য',
       beneficiaryAccount: tx.memberId || user.memberId || user.phone,
-      senderPhone: tx.phone || tx.receiverPhone || user.phone || 'N/A',
+      senderPhone: resolved.senderPhone,
+      receiverPhone: resolved.receiverPhone,
+      senderPhoneLabel: resolved.senderPhoneLabel,
+      receiverPhoneLabel: resolved.receiverPhoneLabel,
       description: tx.description,
       paymentMethod: tx.operator || tx.paymentMethod,
       transactionDate: tx.createdAt ? new Date(tx.createdAt).toLocaleString('bn-BD', {
@@ -238,6 +242,7 @@ export const BNBTelecomScreen = React.memo(function BNBTelecomScreen({
     if (showSectionTxHistory) { setShowSectionTxHistory(false); closed = true; }
     if (showCashRecharge) { setShowCashRecharge(false); closed = true; }
     if (showMoneyExchange) { setShowMoneyExchange(false); closed = true; }
+    if (showExchangeOffersModal) { setShowExchangeOffersModal(false); closed = true; }
     if (showAddBalanceModal) { setShowAddBalanceModal(false); closed = true; }
     return closed;
   };
@@ -247,6 +252,7 @@ export const BNBTelecomScreen = React.memo(function BNBTelecomScreen({
     Boolean(showSectionTxHistory),
     Boolean(showCashRecharge),
     Boolean(showMoneyExchange),
+    Boolean(showExchangeOffersModal),
     Boolean(showAddBalanceModal)
   ].filter(Boolean).length;
 
@@ -405,7 +411,8 @@ export const BNBTelecomScreen = React.memo(function BNBTelecomScreen({
         status: 'pending',
         beneficiaryName: user.name,
         beneficiaryAccount: user.memberId || user.phone,
-        senderPhone: cleanNumber,
+        senderPhone: user.phone,
+        receiverPhone: cleanNumber,
         paymentMethod: `${selectedOffer.operator} (Success TopUp API)`,
         description: `${selectedOffer.operator} নম্বরে (${cleanNumber}) "${selectedOffer.title}" ৳${selectedOffer.price} টাকা অটো ড্রাইভ রিচার্জ প্রসেসিংয়ে রয়েছে।`,
         transactionDate: new Date().toLocaleString('bn-BD', {
@@ -619,7 +626,8 @@ export const BNBTelecomScreen = React.memo(function BNBTelecomScreen({
         status: 'pending',
         beneficiaryName: user.name,
         beneficiaryAccount: user.memberId || user.phone,
-        senderPhone: cleanCashNumber,
+        senderPhone: user.phone,
+        receiverPhone: cleanCashNumber,
         paymentMethod: cashRechargeOperator,
         description: description,
         transactionDate: new Date().toLocaleString('bn-BD', {
@@ -897,7 +905,12 @@ export const BNBTelecomScreen = React.memo(function BNBTelecomScreen({
             const mobConfig = getServiceConfig('mobile_recharge', 'মোবাইল রিচার্জ', '📱');
             const alaapConfig = getServiceConfig('alaap_recharge', 'আলাপ রিচার্জ', '📞');
             const brilliantConfig = getServiceConfig('brilliant_recharge', 'ব্রিলিয়ান্ট রিচার্জ', '🌐');
-            const exchangeConfig = getServiceConfig('money_exchange', 'মানি এক্সচেঞ্জ', '💸');
+            const rawExchangeConfig = getServiceConfig('money_exchange', 'এডমিন ডিল', '🤝');
+            const exchangeConfig = {
+              ...rawExchangeConfig,
+              title: (!rawExchangeConfig.title || rawExchangeConfig.title === 'মানি এক্সচেঞ্জ') ? 'এডমিন ডিল' : rawExchangeConfig.title,
+              icon: (!rawExchangeConfig.icon || rawExchangeConfig.icon === '💸') ? '🤝' : rawExchangeConfig.icon
+            };
 
             const renderIcon = (iconStr: string) => {
               if (iconStr.startsWith('http://') || iconStr.startsWith('https://') || iconStr.startsWith('data:')) {
@@ -1027,11 +1040,11 @@ export const BNBTelecomScreen = React.memo(function BNBTelecomScreen({
           const dataConfig = getServiceConfig('data_pack', 'ডাটা প্যাক', '🌐');
           const minuteConfig = getServiceConfig('minute_pack', 'মিনিট প্যাক', '📞');
           const builderConfig = getServiceConfig('pack_builder', 'প্যাক বিল্ডার', '🎁');
-          const rawAddConfig = getServiceConfig('balance_add', 'হেল্পলাইন', '🎧');
-          const addConfig = {
-            ...rawAddConfig,
-            title: (rawAddConfig.title && rawAddConfig.title !== 'ব্যালেন্স এড') ? rawAddConfig.title : 'হেল্পলাইন',
-            icon: (rawAddConfig.icon && rawAddConfig.icon !== '💰') ? rawAddConfig.icon : '🎧'
+          const rawExchangeQuickCfg = getServiceConfig('money_exchange_offers', 'মানি এক্সচেঞ্জ', '💵');
+          const exchangeQuickCfg = {
+            ...rawExchangeQuickCfg,
+            title: rawExchangeQuickCfg.title || 'মানি এক্সচেঞ্জ',
+            icon: (!rawExchangeQuickCfg.icon || rawExchangeQuickCfg.icon === '🔄') ? '💵' : rawExchangeQuickCfg.icon
           };
 
           const renderQuickIcon = (iconStr: string, bgClass: string) => {
@@ -1080,13 +1093,13 @@ export const BNBTelecomScreen = React.memo(function BNBTelecomScreen({
                     <span className="text-[9px] font-extrabold font-sans line-clamp-1">{builderConfig.title}</span>
                   </button>
                 )}
-                {addConfig.isActive && (
+                {exchangeQuickCfg.isActive && (
                   <button
-                    onClick={() => setShowHelplineModal(true)}
-                    className="bg-white border border-slate-200 hover:border-indigo-500 p-2.5 rounded-2xl flex flex-col items-center justify-center text-center gap-1.5 transition-all text-slate-700 hover:text-indigo-700 cursor-pointer active:scale-95 shadow-3xs hover:shadow-xs"
+                    onClick={() => setShowExchangeOffersModal(true)}
+                    className="bg-white border border-slate-200 hover:border-indigo-500 py-2.5 px-1 rounded-2xl flex flex-col items-center justify-center text-center gap-1.5 transition-all text-slate-700 hover:text-indigo-700 cursor-pointer active:scale-95 shadow-3xs hover:shadow-xs"
                   >
-                    {renderQuickIcon(addConfig.icon, 'bg-purple-500/10')}
-                    <span className="text-[9px] font-extrabold font-sans line-clamp-1">{addConfig.title}</span>
+                    {renderQuickIcon(exchangeQuickCfg.icon, 'bg-emerald-500/10')}
+                    <span className="text-[8.5px] font-extrabold font-sans leading-tight whitespace-nowrap tracking-tight">{exchangeQuickCfg.title}</span>
                   </button>
                 )}
               </div>
@@ -1760,123 +1773,14 @@ export const BNBTelecomScreen = React.memo(function BNBTelecomScreen({
           </div>
         )}
 
-        {showHelplineModal && (
-          <div className="fixed inset-0 z-50 bg-white flex flex-col">
-            <div className="h-10 shrink-0 bg-[#004a2c] w-full"></div>
-            <motion.div
-              initial={{ y: "100%" }}
-              animate={{ y: 0 }}
-              exit={{ y: "100%" }}
-              transition={{ type: 'spring', damping: 25, stiffness: 200 }}
-              className="flex-1 flex flex-col overflow-hidden bg-white text-slate-800"
-            >
-              {/* Header */}
-              <div className="flex justify-between items-center border-b border-slate-100 p-4 shrink-0">
-                <div className="flex items-center gap-2.5">
-                  <div className="w-10 h-10 rounded-2xl bg-emerald-500/10 text-emerald-600 flex items-center justify-center font-black">
-                    <Headphones className="w-5 h-5" />
-                  </div>
-                  <div>
-                    <h3 className="text-sm font-black text-slate-900">BNB টেলিকম হেল্পলাইন</h3>
-                    <p className="text-[10px] text-slate-500 font-extrabold">সরাসরি সাপোর্ট ও মেসেজিং সেকশন</p>
-                  </div>
-                </div>
-                <button 
-                  onClick={() => setShowHelplineModal(false)}
-                  className="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center transition cursor-pointer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-
-              <div className="flex-1 overflow-y-auto p-5 space-y-6">
-                {/* Notice/Subtext */}
-                <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-2xl text-xs font-bold text-emerald-900 leading-relaxed flex items-start gap-2.5">
-                  <Sparkles className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
-                  <span>{appConfig?.telecomHelplineNotice || 'যেকোনো বিষয় জানতে বা সমস্যার সমাধানের জন্য আমাদের হেল্পলাইন ওয়াটসঅ্যাপে মেসেজ অথবা সরাসরি কল করুন।'}</span>
-                </div>
-
-                {/* Helpline Details Card */}
-                <div className="bg-slate-50 border border-slate-200 rounded-3xl p-5 space-y-4">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[10px] font-black uppercase text-slate-400">হেল্পলাইন নম্বর:</span>
-                    <span className="text-[10px] font-black text-emerald-600 bg-emerald-100 px-2 py-0.5 rounded-md font-mono">
-                      24/7 সচল
-                    </span>
-                  </div>
-
-                  <div className="flex items-center justify-between bg-white border border-slate-200 rounded-2xl p-4">
-                    <div className="flex items-center gap-3">
-                      <PhoneCall className="w-5 h-5 text-emerald-600" />
-                      <span className="text-base font-black text-slate-900 font-mono tracking-wider">
-                        {appConfig?.telecomHelplinePhone || '01865911728'}
-                      </span>
-                    </div>
-                    <button
-                      onClick={() => {
-                        const num = appConfig?.telecomHelplinePhone || '01865911728';
-                        navigator.clipboard.writeText(num);
-                        setCopiedHelpline(true);
-                        setTimeout(() => setCopiedHelpline(false), 2000);
-                      }}
-                      className="flex items-center gap-1.5 text-[11px] font-black bg-slate-100 hover:bg-slate-200 text-slate-700 px-3 py-2 rounded-xl transition cursor-pointer"
-                    >
-                      {copiedHelpline ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4 text-slate-500" />}
-                      <span>{copiedHelpline ? 'কপি হয়েছে' : 'কপি করুন'}</span>
-                    </button>
-                  </div>
-
-                  {/* Action Buttons */}
-                  <div className="grid grid-cols-1 gap-3 pt-2">
-                    <button
-                      onClick={() => {
-                        const num = (appConfig?.telecomHelplinePhone || '01865911728').replace(/\D/g, '');
-                        const formattedNum = num.startsWith('88') ? num : `88${num}`;
-                        window.open(`https://wa.me/${formattedNum}`, '_blank');
-                      }}
-                      className="w-full py-4 bg-[#25D366] hover:bg-[#20bd5a] text-white font-black text-sm rounded-2xl flex items-center justify-center gap-2.5 transition shadow-md cursor-pointer"
-                    >
-                      <MessageSquare className="w-5 h-5" />
-                      <span>WhatsApp মেসেজ পাঠান</span>
-                    </button>
-
-                    <a
-                      href={`tel:${appConfig?.telecomHelplinePhone || '01865911728'}`}
-                      className="w-full py-4 bg-indigo-600 hover:bg-indigo-700 text-white font-black text-sm rounded-2xl flex items-center justify-center gap-2.5 transition shadow-md text-center"
-                    >
-                      <PhoneCall className="w-5 h-5" />
-                      <span>সরাসরি কল করুন</span>
-                    </a>
-                  </div>
-
-                  {/* Facebook Link Button */}
-                  {(appConfig?.telecomHelplineFacebook || 'https://facebook.com') && (
-                    <button
-                      onClick={() => {
-                        const fbUrl = appConfig?.telecomHelplineFacebook || 'https://facebook.com';
-                        const validUrl = fbUrl.startsWith('http') ? fbUrl : `https://${fbUrl}`;
-                        window.open(validUrl, '_blank');
-                      }}
-                      className="w-full py-3.5 bg-[#1877F2] hover:bg-[#166fe5] text-white font-black text-xs rounded-2xl flex items-center justify-center gap-2 transition shadow-sm cursor-pointer"
-                    >
-                      <ExternalLink className="w-4 h-4" />
-                      <span>অফিসিয়াল ফেসবুক পেজে যান</span>
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {/* Footer Close Button */}
-              <div className="p-4 bg-slate-50 border-t border-slate-100 shrink-0 pb-10">
-                <button
-                  onClick={() => setShowHelplineModal(false)}
-                  className="w-full py-3.5 bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 font-black rounded-2xl text-sm transition cursor-pointer"
-                >
-                  বন্ধ করুন
-                </button>
-              </div>
-            </motion.div>
-          </div>
+        {showExchangeOffersModal && (
+          <MoneyExchangeOffersScreen
+            user={user}
+            onClose={() => setShowExchangeOffersModal(false)}
+            appConfig={appConfig}
+            isAdmin={false}
+            syncLiveProfile={syncLiveProfile}
+          />
         )}
 
         {showSectionTxHistory && (

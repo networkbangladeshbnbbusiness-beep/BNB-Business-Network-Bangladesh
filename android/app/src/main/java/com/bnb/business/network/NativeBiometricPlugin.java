@@ -132,8 +132,8 @@ public class NativeBiometricPlugin extends Plugin {
 
     @PluginMethod
     public void verifyDeviceBiometric(PluginCall call) {
-        String title = call.getString("title", "আঙুল দিয়ে খুলুন");
-        String subtitle = call.getString("subtitle", "ফোনের ফিঙ্গারপ্রিন্ট সেন্সরে আঙুল দিন");
+        String title = call.getString("title", "BNB");
+        String subtitle = call.getString("subtitle", "");
         String negativeText = call.getString("negativeText", "PIN ব্যবহার করুন");
 
         BiometricManager biometricManager = BiometricManager.from(getContext());
@@ -163,12 +163,14 @@ public class NativeBiometricPlugin extends Plugin {
 
         getBridge().getActivity().runOnUiThread(() -> {
             try {
-                BiometricPrompt.PromptInfo promptInfo = new BiometricPrompt.PromptInfo.Builder()
+                BiometricPrompt.PromptInfo.Builder promptBuilder = new BiometricPrompt.PromptInfo.Builder()
                         .setTitle(title)
-                        .setSubtitle(subtitle)
                         .setNegativeButtonText(negativeText)
-                        .setAllowedAuthenticators(ANY_BIOMETRIC_AUTH)
-                        .build();
+                        .setAllowedAuthenticators(ANY_BIOMETRIC_AUTH);
+                if (subtitle != null && !subtitle.trim().isEmpty()) {
+                    promptBuilder.setSubtitle(subtitle);
+                }
+                BiometricPrompt.PromptInfo promptInfo = promptBuilder.build();
 
                 BiometricPrompt biometricPrompt = new BiometricPrompt(
                         (FragmentActivity) getBridge().getActivity(),

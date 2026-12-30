@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { User, AppConfig } from '../types';
 import { db } from '../lib/firebase';
+import { getCachedTransactionSecurityMeta } from '../lib/deviceSecurity';
 import { 
   collection, 
   query, 
@@ -329,7 +330,8 @@ export default function BNBAutoSalaryPay({ user, onBack, syncLiveProfile, appCon
         description: `BNB অটো স্যালারি পে - ${config.companyName} স্টাফ "${emp.name}" (${emp.employeeId}) এর বেতন বিতরণ`,
         category: 'Salary',
         status: 'approved',
-        createdAt: new Date().toISOString()
+        createdAt: new Date().toISOString(),
+        ...getCachedTransactionSecurityMeta(user)
       });
 
       // 4. Add Payment Log
@@ -492,7 +494,8 @@ export default function BNBAutoSalaryPay({ user, onBack, syncLiveProfile, appCon
         description: `BNB অটো স্যালারি পে - ${config.companyName} প্রতিষ্ঠানের ${pendingEmployeesCount} জন কর্মচারীর মাসিক স্যালারি পেমেন্ট সম্পন্ন`,
         category: 'Salary',
         status: 'approved',
-        createdAt: new Date().toISOString()
+        createdAt: new Date().toISOString(),
+        ...getCachedTransactionSecurityMeta(user)
       });
 
       // 4. Create internal payment log

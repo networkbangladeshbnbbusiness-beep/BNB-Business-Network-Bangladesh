@@ -200,16 +200,32 @@ export const LocationPermissionModal: React.FC<LocationPermissionModalProps> = (
     }
   }, [lang, userId, status?.isNativeAndroid, onLocationUpdated, onClose, refreshStatus]);
 
-  // Auto-resume flow when user returns from Android Location Settings or App Settings
+  // Auto-resume flow whenever user returns to the app from Phone/Location/App Settings
   useEffect(() => {
     let capSub: any = null;
+    let checking = false;
 
     const handleResume = async () => {
-      if (!awaitingSettingsReturnRef.current) return;
-      const latest = await refreshStatus();
-      if (latest.gpsEnabled) {
-        awaitingSettingsReturnRef.current = false;
-        executeRealLocationFetch();
+      if (checking || loading || coordsResult) return;
+      checking = true;
+      try {
+        const latest = await refreshStatus();
+        if (latest.gpsEnabled && latest.permissionGranted) {
+          awaitingSettingsReturnRef.current = false;
+          setErrorState(null);
+          executeRealLocationFetch();
+        } else if (awaitingSettingsReturnRef.current && latest.gpsEnabled && !latest.permanentlyDenied) {
+          awaitingSettingsReturnRef.current = false;
+          executeRealLocationFetch();
+        }
+      } finally {
+        checking = false;
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        handleResume();
       }
     };
 
@@ -221,14 +237,16 @@ export const LocationPermissionModal: React.FC<LocationPermissionModalProps> = (
       }).catch(() => {});
     } catch {}
 
+    document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('focus', handleResume);
     return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('focus', handleResume);
       if (capSub && typeof capSub.remove === 'function') {
         capSub.remove();
       }
     };
-  }, [refreshStatus, executeRealLocationFetch]);
+  }, [refreshStatus, executeRealLocationFetch, loading, coordsResult]);
 
   const handleTurnOnClick = async () => {
     setErrorState(null);
@@ -303,6 +321,26 @@ export const LocationPermissionModal: React.FC<LocationPermissionModalProps> = (
           </p>
 
           <div className="bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/70 rounded-2xl p-3.5 space-y-2.5">
+            {status && (
+              <div className="flex flex-wrap gap-2 pb-1">
+                <span className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold border ${
+                  status.permissionGranted
+                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800'
+                    : 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-800'
+                }`}>
+                  <span>{isBn ? 'পারমিশন:' : 'Permission:'}</span>
+                  <span>{status.permissionGranted ? (isBn ? 'অনুমোদিত' : 'Allowed') : status.permanentlyDenied ? (isBn ? 'বন্ধ' : 'Blocked') : (isBn ? 'প্রয়োজন' : 'Needed')}</span>
+                </span>
+                <span className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold border ${
+                  status.gpsEnabled
+                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800'
+                    : 'bg-rose-50 text-rose-800 border-rose-200 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-800'
+                }`}>
+                  <span>GPS:</span>
+                  <span>{status.gpsEnabled ? (isBn ? 'চালু' : 'On') : (isBn ? 'বন্ধ' : 'Off')}</span>
+                </span>
+              </div>
+            )}
             <div className="flex items-start gap-3">
               <Navigation className="w-4 h-4 text-emerald-700 dark:text-emerald-400 shrink-0 mt-0.5" />
               <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">

@@ -12,6 +12,7 @@ import {
 } from 'firebase/firestore';
 import { db } from './firebase';
 import { AdminSessionRecord, User } from '../types';
+import { getClientDeviceId } from './memberUtils';
 
 const ADMIN_SESSION_STORAGE_KEY = 'bnb_admin_session_id';
 
@@ -199,26 +200,47 @@ export async function registerServerAdminSession(
   }
   try {
     const cleanToken = String(otpVerificationToken || '').trim();
-    const { ok, status, data } = await postAdminApiJson('/api/admin/auth/session', {
-      uid: adminUser.uid,
-      email: OFFICIAL_ADMIN_EMAIL,
-      pin: pin || '',
-      otpVerificationToken: cleanToken,
-      requireOtpToken: Boolean(requireOtpToken && cleanToken),
-      firebaseAuthUid: firebaseAuthUid || '',
-      ...(telemetry ? {
-        gps: telemetry.gps,
-        location: telemetry.location,
-        device: telemetry.device,
-        ipAddress: telemetry.ipAddress
-      } : {})
-    });
+    const existingSessionToken =
+      typeof window !== 'undefined' ? (localStorage.getItem('amb_active_session_token') || '').trim() : '';
+    const clientDeviceId = getClientDeviceId();
+    const { ok, status, data } = await postAdminApiJson(
+      '/api/admin/auth/session',
+      {
+        uid: adminUser.uid,
+        email: OFFICIAL_ADMIN_EMAIL,
+        pin: pin || '',
+        otpVerificationToken: cleanToken,
+        requireOtpToken: Boolean(requireOtpToken && cleanToken),
+        firebaseAuthUid: firebaseAuthUid || '',
+        ...(clientDeviceId ? { deviceId: clientDeviceId } : {}),
+        ...(existingSessionToken ? { activeSessionToken: existingSessionToken } : {}),
+        ...(telemetry ? {
+          gps: telemetry.gps,
+          location: telemetry.location,
+          device: {
+            ...(telemetry.device || {}),
+            ...(clientDeviceId ? { deviceId: telemetry.device?.deviceId || clientDeviceId } : {})
+          },
+          ipAddress: telemetry.ipAddress
+        } : {})
+      },
+      {
+        ...(existingSessionToken ? { 'x-session-token': existingSessionToken } : {}),
+        ...(clientDeviceId ? { 'x-device-id': clientDeviceId } : {})
+      }
+    );
     if (ok && data?.success && data?.adminToken) {
       setStoredAdminToken(data.adminToken);
+      const issuedSess = String(data.activeSessionToken || data.user?.activeSessionToken || '').trim();
+      if (issuedSess && typeof window !== 'undefined') {
+        try {
+          localStorage.setItem('amb_active_session_token', issuedSess);
+        } catch {}
+      }
       return {
         success: true,
         adminToken: data.adminToken,
-        activeSessionToken: data.activeSessionToken || data.user?.activeSessionToken || '',
+        activeSessionToken: issuedSess,
         user: data.user
       };
     }
@@ -248,24 +270,45 @@ export async function setupServerAdminPin(
     return { success: false, error: 'only_official_admin_email_allowed' };
   }
   try {
-    const { ok, data } = await postAdminApiJson('/api/admin/auth/setup-pin', {
-      email: OFFICIAL_ADMIN_EMAIL,
-      newPin,
-      otpVerificationToken,
-      firebaseAuthUid: firebaseAuthUid || '',
-      ...(telemetry ? {
-        gps: telemetry.gps,
-        location: telemetry.location,
-        device: telemetry.device,
-        ipAddress: telemetry.ipAddress
-      } : {})
-    });
+    const existingSessionToken =
+      typeof window !== 'undefined' ? (localStorage.getItem('amb_active_session_token') || '').trim() : '';
+    const clientDeviceId = getClientDeviceId();
+    const { ok, data } = await postAdminApiJson(
+      '/api/admin/auth/setup-pin',
+      {
+        email: OFFICIAL_ADMIN_EMAIL,
+        newPin,
+        otpVerificationToken,
+        firebaseAuthUid: firebaseAuthUid || '',
+        ...(clientDeviceId ? { deviceId: clientDeviceId } : {}),
+        ...(existingSessionToken ? { activeSessionToken: existingSessionToken } : {}),
+        ...(telemetry ? {
+          gps: telemetry.gps,
+          location: telemetry.location,
+          device: {
+            ...(telemetry.device || {}),
+            ...(clientDeviceId ? { deviceId: telemetry.device?.deviceId || clientDeviceId } : {})
+          },
+          ipAddress: telemetry.ipAddress
+        } : {})
+      },
+      {
+        ...(existingSessionToken ? { 'x-session-token': existingSessionToken } : {}),
+        ...(clientDeviceId ? { 'x-device-id': clientDeviceId } : {})
+      }
+    );
     if (ok && data?.success && data?.adminToken) {
       setStoredAdminToken(data.adminToken);
+      const issuedSess = String(data.activeSessionToken || data.user?.activeSessionToken || '').trim();
+      if (issuedSess && typeof window !== 'undefined') {
+        try {
+          localStorage.setItem('amb_active_session_token', issuedSess);
+        } catch {}
+      }
       return {
         success: true,
         adminToken: data.adminToken,
-        activeSessionToken: data.activeSessionToken || data.user?.activeSessionToken || '',
+        activeSessionToken: issuedSess,
         user: data.user
       };
     }

@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import UnifiedBackButton from './UnifiedBackButton';
 import { isOfficialAdminUser } from '../lib/adminAccessControl';
+import { getCachedTransactionSecurityMeta } from '../lib/deviceSecurity';
 import { 
   Lock, 
   HelpCircle, 
@@ -615,7 +616,8 @@ export const SafeDealsEscrowView = React.memo(function SafeDealsEscrowView({
         status: 'success',
         description: `নিরাপদ ডিল ফান্ড বুকিং: ${sendPurpose || 'লেনদেন'} (আইডি: ${docRef.id.substring(0, 6).toUpperCase()})। টাকা এসক্রো লক করা হয়েছে।${escrowFee > 0 ? ` (চার্জ: ৳${escrowFee})` : ''}`,
         createdAt: timestamp,
-        paymentMethod: 'Main Balance'
+        paymentMethod: 'Main Balance',
+        ...getCachedTransactionSecurityMeta(liveUser)
       });
 
       // Log system notice for recipient
@@ -774,7 +776,8 @@ export const SafeDealsEscrowView = React.memo(function SafeDealsEscrowView({
           status: 'success',
           description: `নিরাপদ লেনদেন সম্পন্নঃ ক্রেতা পণ্য চেক করে টাকা রিলিজ করেছেন (মোবাইল: ${order.buyerPhone})।`,
           createdAt: timestamp,
-          paymentMethod: 'Escrow Release'
+          paymentMethod: 'Escrow Release',
+          ...getCachedTransactionSecurityMeta(liveUser)
         });
       }
 
@@ -860,7 +863,8 @@ export const SafeDealsEscrowView = React.memo(function SafeDealsEscrowView({
         status: 'success',
         description: `নিরাপদ লেনদেন বুকিং রিফান্ডঃ ডিল বাতিল হওয়ার কারণে পেমেন্ট মেইন ব্যালেন্সে ক্রেডিট করা হয়েছে।`,
         createdAt: timestamp,
-        paymentMethod: 'Escrow Refund'
+        paymentMethod: 'Escrow Refund',
+        ...getCachedTransactionSecurityMeta(liveUser)
       });
 
       setVoucherData({

@@ -29,6 +29,13 @@ service cloud.firestore {
     match /webauthn_action_tokens/{tokenId} {
       allow read, write: if isServer();
     }
+    match /admin_fcm_tokens/{tokenId} {
+      allow read, write: if isServer();
+    }
+    match /admin_activity_logs/{logId} {
+      allow read, create: if true;
+      allow update, delete: if isServer();
+    }
 
     // Protected User Profiles: Never allow deleting user accounts; block self-assigned admin role on signup
     match /users/{userId} {

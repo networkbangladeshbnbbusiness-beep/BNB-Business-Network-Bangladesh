@@ -1,0 +1,12 @@
+{
+  "name": "bnb-admin-push-functions",
+  "description": "Firebase Cloud Functions for BNB 5-Admin Real-Time Push Notifications",
+  "main": "index.js",
+  "engines": {
+    "node": "20"
+  },
+  "dependencies": {
+    "firebase-admin": "^12.7.0",
+    "firebase-functions": "^5.1.1"
+  }
+}

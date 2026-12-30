@@ -414,6 +414,16 @@ export function AdminBottomModals(props: any) {
     broadcastHistoryFilter = 'all',
     setBroadcastHistoryFilter = () => {},
     handleDeleteBroadcastLog = () => {},
+    adminNotifications = [],
+    activePushDevicesCount = 1,
+    adminSoundEnabled = true,
+    isSendingTestPush = false,
+    unreadAdminNotifCount = 0,
+    handleToggleAdminSound = () => {},
+    handleSendTestAdminPush = () => {},
+    handleMarkAdminNotifRead = () => {},
+    handleMarkAllAdminNotifsRead = () => {},
+    handleOpenAdminNotifTarget = () => {},
     showAutoNoticeModal,
     setShowAutoNoticeModal,
     selectedAutoNoticeCategory,
@@ -2008,6 +2018,145 @@ export function AdminBottomModals(props: any) {
 
             {/* Content Form & 16 Audit Cards */}
             <div className="overflow-y-auto flex-1 p-4 sm:p-6 bg-slate-50 space-y-6">
+              {/* LIVE 5-ADMIN MESSENGER INBOX & REAL-TIME PUSH STATUS */}
+              <div className="bg-white border-2 border-indigo-600/35 rounded-3xl p-4 sm:p-5 shadow-md space-y-3.5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 border-b border-slate-100 pb-3">
+                  <div>
+                    <h4 className="text-xs sm:text-sm font-black text-slate-900 flex items-center gap-2">
+                      <span className="w-2.5 h-2.5 rounded-full bg-[#25D366] animate-pulse" />
+                      <span>📲 লাইভ ৫-এডমিন রিয়েল-টাইম পুশ ও অ্যালার্ট ইনবক্স</span>
+                      {unreadAdminNotifCount > 0 && (
+                        <span className="px-2 py-0.5 rounded-full bg-rose-600 text-white text-[10px] font-black">
+                          {unreadAdminNotifCount} নতুন
+                        </span>
+                      )}
+                    </h4>
+                    <p className="text-[11px] text-slate-500 font-semibold mt-0.5">
+                      একই সাথে সর্বোচ্চ ৫টি এডমিন ফোনে মেসেঞ্জার স্টাইলে রিয়েল-টাইম নোটিফিকেশন ও অটো-সিঙ্ক চালু আছে
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-900 text-[10px] font-black">
+                      📱 {activePushDevicesCount}/5 এডমিন ডিভাইস সক্রিয়
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleToggleAdminSound()}
+                      className={`px-2.5 py-1 rounded-full text-[10px] font-black border cursor-pointer transition ${
+                        adminSoundEnabled
+                          ? 'bg-blue-50 border-blue-200 text-blue-900 hover:bg-blue-100'
+                          : 'bg-slate-100 border-slate-300 text-slate-600 hover:bg-slate-200'
+                      }`}
+                    >
+                      {adminSoundEnabled ? '🔊 সাউন্ড চালু' : '🔇 মিউট করা'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSendingTestPush}
+                      onClick={() => handleSendTestAdminPush()}
+                      className="px-2.5 py-1 rounded-full bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-black cursor-pointer transition disabled:opacity-50"
+                    >
+                      {isSendingTestPush ? 'পাঠানো হচ্ছে...' : '⚡ ৫ ফোনে টেস্ট পুশ'}
+                    </button>
+                    {unreadAdminNotifCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => handleMarkAllAdminNotifsRead()}
+                        className="px-2.5 py-1 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-black cursor-pointer transition"
+                      >
+                        ✓ সব পঠিত করুন
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Live Incoming Admin Alerts List */}
+                <div className="max-h-72 overflow-y-auto space-y-2 pr-1">
+                  {adminNotifications.filter((n: any) => n.category !== 'admin_msg').slice(0, 25).length === 0 ? (
+                    <div className="p-4 text-center text-xs text-slate-400 font-bold bg-slate-50 rounded-2xl border border-slate-100">
+                      এখনও কোনো নতুন ইনকামিং রিকোয়েস্ট অ্যালার্ট নেই
+                    </div>
+                  ) : (
+                    adminNotifications
+                      .filter((n: any) => n.category !== 'admin_msg')
+                      .slice(0, 25)
+                      .map((item: any) => {
+                        const isUnread = item.read !== true && item.isRead !== true;
+                        const ts = item.createdAt?.toDate
+                          ? item.createdAt.toDate()
+                          : item.createdAt
+                            ? new Date(item.createdAt)
+                            : null;
+                        const timeLabel = ts && !isNaN(ts.getTime())
+                          ? ts.toLocaleTimeString('bn-BD', { hour: '2-digit', minute: '2-digit' })
+                          : 'এখন';
+                        return (
+                          <div
+                            key={item.id}
+                            onClick={() => handleOpenAdminNotifTarget(item)}
+                            className={`p-3 rounded-2xl border transition flex items-start justify-between gap-3 cursor-pointer ${
+                              isUnread
+                                ? 'bg-emerald-50/70 border-emerald-300 hover:bg-emerald-100/70 shadow-2xs'
+                                : 'bg-slate-50/70 border-slate-200 hover:bg-slate-100/80'
+                            }`}
+                          >
+                            <div className="flex items-start gap-2.5 min-w-0">
+                              <div className="relative shrink-0 mt-0.5">
+                                <div className="w-9 h-9 rounded-full bg-gradient-to-br from-emerald-600 to-teal-700 text-white font-black text-xs flex items-center justify-center">
+                                  {(item.userName || item.title || 'B').trim().charAt(0).toUpperCase()}
+                                </div>
+                                {isUnread && (
+                                  <span className="absolute -top-0.5 -right-0.5 w-3 h-3 rounded-full bg-rose-600 border-2 border-white" />
+                                )}
+                              </div>
+                              <div className="min-w-0">
+                                <div className="flex items-center flex-wrap gap-1.5">
+                                  <span className="text-xs font-black text-slate-900">{item.title || 'সদস্য অনুরোধ'}</span>
+                                  <span className="text-[10px] font-bold text-slate-400">• {timeLabel}</span>
+                                  {item.handledByName && (
+                                    <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 text-[9px] font-black">
+                                      ✓ {item.handledByName}
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="text-[11px] font-semibold text-slate-700 mt-0.5 line-clamp-2">
+                                  {item.message || item.body}
+                                </p>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleOpenAdminNotifTarget(item);
+                                }}
+                                className="px-2.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-[10px] font-black cursor-pointer"
+                              >
+                                খুলুন
+                              </button>
+                              {isUnread && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleMarkAdminNotifRead(item.id);
+                                  }}
+                                  className="px-2 py-1.5 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 text-[10px] font-black cursor-pointer"
+                                >
+                                  পঠিত
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })
+                  )}
+                </div>
+              </div>
+
               {/* Dispatch Form Card */}
               <div className="bg-white border-2 border-emerald-600/60 rounded-3xl p-4 sm:p-6 shadow-md space-y-4">
                 <div className="flex items-center justify-between border-b border-slate-100 pb-3">

@@ -29,6 +29,8 @@ import AdminSectionAuditBar, {
 import AdminTeamMonitorModal from './admin/AdminTeamMonitorModal';
 import {
   getAdminAuthHeaders,
+  getOrCreateAdminSessionId,
+  getStoredAdminToken,
   heartbeatAdminSession,
   isAdminAccountRole,
   isOfficialAdminEmail,
@@ -38,6 +40,15 @@ import {
   registerServerAdminSession,
   verifyServerAdminActionPin
 } from '../lib/adminAccessControl';
+import { setupAdminRealtimePush } from '../lib/fcm';
+import {
+  broadcastAdminActivity,
+  consumePendingAdminNavigation,
+  getAdminSoundEnabled,
+  markAdminNotificationRead,
+  resolveAdminNotificationTarget,
+  setAdminNotificationMutedMinutes
+} from '../lib/adminPushNotifications';
 import { BiometricStatusNotice, useBiometricAutoPrompt } from './BiometricAutoTrigger';
 import { consumeServerActionToken } from '../lib/biometricAuth';
 import React, { useState, useEffect, useRef, useMemo } from 'react';
@@ -63,7 +74,8 @@ import {
   onSnapshot,
   serverTimestamp,
   increment,
-  runTransaction
+  runTransaction,
+  writeBatch
 } from 'firebase/firestore';
 import { User, Transaction, Notice, Offer, BapReport, BapGroup, BapAdminRequest, AppConfig, Product, UserNotification, CompanyFundAccount, AdminBroadcastLog, QardRuleItem, QardConfig, PhoneChangeRequest, SamityPolicyConfig, SamityFineTier, MemberNominee, AdminSessionRecord } from '../types';
 import { normalizeMemberId, formatBanglaAmount, normalizePhoneNumber, findUserInFirestoreByPhone, getNextSequentialMemberId, reserveUniqueMemberId, deleteUserCompletelyFromDatabase, convertBengaliToEnglishDigits, hashPinClientAsync, getUserCreationTimestampMs } from '../lib/memberUtils';
@@ -332,6 +344,11 @@ function AdminPanelContent(props: AdminPanelProps) {
     onCancel?: () => void;
   } | null>(null);
 
+  // 15-minute in-memory grace window after PIN unlock so routine edits don't repeatedly ask for PIN
+  const verifiedAdminPinUntilRef = useRef<number>(
+    typeof window !== 'undefined' && getStoredAdminToken() ? Date.now() + 15 * 60 * 1000 : 0
+  );
+
   const requestConfirm = (
     title: string,
     description: string,
@@ -346,6 +363,12 @@ function AdminPanelContent(props: AdminPanelProps) {
           : options;
       const resolvedCancel =
         typeof onCancelOrOptions === 'function' ? onCancelOrOptions : undefined;
+      const isPinSessionActive = Boolean(getStoredAdminToken()) && Date.now() < verifiedAdminPinUntilRef.current;
+      const shouldRequirePin = resolvedOptions?.requirePin === false
+        ? false
+        : resolvedOptions?.isDanger
+        ? true
+        : !isPinSessionActive;
       let settled = false;
       setConfirmState({
         isOpen: true,
@@ -354,7 +377,7 @@ function AdminPanelContent(props: AdminPanelProps) {
         isAlert: false,
         isDanger: resolvedOptions?.isDanger,
         confirmLabel: resolvedOptions?.confirmLabel,
-        requirePin: resolvedOptions?.requirePin !== false,
+        requirePin: shouldRequirePin,
         pinValue: '',
         pinError: '',
         isVerifyingPin: false,
@@ -381,6 +404,12 @@ function AdminPanelContent(props: AdminPanelProps) {
     onConfirm: (val: string) => void,
     options?: { isDanger?: boolean; confirmLabel?: string; requirePin?: boolean; inputPlaceholder?: string }
   ) => {
+    const isPinSessionActive = Boolean(getStoredAdminToken()) && Date.now() < verifiedAdminPinUntilRef.current;
+    const shouldRequirePin = options?.requirePin === false
+      ? false
+      : options?.isDanger
+      ? true
+      : !isPinSessionActive;
     setConfirmState({
       isOpen: true,
       title,
@@ -391,7 +420,7 @@ function AdminPanelContent(props: AdminPanelProps) {
       requireInput: true,
       inputPlaceholder: options?.inputPlaceholder,
       inputValue: defaultValue,
-      requirePin: options?.requirePin !== false,
+      requirePin: shouldRequirePin,
       pinValue: '',
       pinError: '',
       isVerifyingPin: false,
@@ -2795,6 +2824,75 @@ function AdminPanelContent(props: AdminPanelProps) {
   const [personalNotifySuccess, setPersonalNotifySuccess] = useState(false);
   const [personalNotifyError, setPersonalNotifyError] = useState('');
   const [adminNotifications, setAdminNotifications] = useState<UserNotification[]>([]);
+  const [activePushDevicesCount, setActivePushDevicesCount] = useState<number>(1);
+  const [adminSoundEnabled, setAdminSoundEnabled] = useState<boolean>(() => getAdminSoundEnabled());
+  const [isSendingTestPush, setIsSendingTestPush] = useState<boolean>(false);
+
+  const unreadAdminNotifCount = useMemo(
+    () =>
+      adminNotifications.filter(
+        (n: any) => n.category !== 'admin_msg' && n.read !== true && n.isRead !== true
+      ).length,
+    [adminNotifications]
+  );
+
+  const handleToggleAdminSound = () => {
+    const nextMuted = adminSoundEnabled;
+    setAdminNotificationMutedMinutes(nextMuted ? 99999 : 0);
+    setAdminSoundEnabled(!nextMuted);
+  };
+
+  const handleMarkAdminNotifRead = async (notifId: string) => {
+    if (!notifId) return;
+    await markAdminNotificationRead(notifId, currentUser);
+  };
+
+  const handleMarkAllAdminNotifsRead = async () => {
+    await markAdminNotificationRead('ALL', currentUser);
+  };
+
+  const handleOpenAdminNotifTarget = async (notif: any) => {
+    const resolved = resolveAdminNotificationTarget({
+      type: notif?.type || notif?.category,
+      title: notif?.title,
+      message: notif?.message || notif?.body,
+      adminTab: notif?.adminTab
+    });
+    setShowAdminNotifyModal(false);
+    setAdminTab(resolved.adminTab);
+    setViewingGrid(false);
+    if (notif?.id) {
+      await markAdminNotificationRead(String(notif.id), currentUser, `Opened ${resolved.adminTab}`);
+    }
+  };
+
+  const handleSendTestAdminPush = async () => {
+    if (isSendingTestPush) return;
+    setIsSendingTestPush(true);
+    try {
+      const resp = await fetch(apiUrl('/api/admin/push/test'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...getAdminAuthHeaders()
+        },
+        body: JSON.stringify({ adminName: currentUser?.name || 'Admin' })
+      });
+      const data = await resp.json().catch(() => null);
+      if (resp.ok && data?.success) {
+        requestAlert(
+          '✅ টেস্ট পুশ পাঠানো হয়েছে',
+          `মোট ${data.targetDevices || activePushDevicesCount}টি সক্রিয় এডমিন ডিভাইসে রিয়েল-টাইম নোটিফিকেশন পাঠানো হয়েছে।`
+        );
+      } else {
+        requestAlert('সতর্কতা', data?.error || 'টেস্ট পুশ পাঠানো যায়নি।');
+      }
+    } catch {
+      requestAlert('সংযোগ সমস্যা', 'সার্ভারের সাথে সংযোগ করা যায়নি।');
+    } finally {
+      setIsSendingTestPush(false);
+    }
+  };
 
   // Header Badge Modals (Total Members & Pending Requests)
   const [showHeaderMembersModal, setShowHeaderMembersModal] = useState(false);
@@ -3060,8 +3158,20 @@ function AdminPanelContent(props: AdminPanelProps) {
 
     try {
       // Lifetime Permanent Account Protection:
-      // Accounts are NEVER deleted from Firestore. Instead, the account is deactivated safely.
+      // Save an immutable snapshot before deactivation so financial & profile history can never be lost.
       const uRef = doc(db, 'users', targetId);
+      try {
+        const snapBefore = await getDoc(uRef);
+        const snapData = snapBefore.exists() ? snapBefore.data() : userToDelete;
+        await addDoc(collection(db, 'user_profile_backups'), {
+          userId: targetId,
+          memberId: String(snapData?.memberId || ''),
+          reason: 'before_admin_deactivate',
+          adminEmail: String(currentUser?.email || ''),
+          backedUpAt: new Date().toISOString(),
+          snapshot: snapData
+        }).catch(() => {});
+      } catch {}
       await updateDoc(uRef, {
         isPermanent: true,
         permanentLifetimeAccount: true,
@@ -3699,27 +3809,152 @@ function AdminPanelContent(props: AdminPanelProps) {
       setAdminGoldLoans(list);
     });
 
-    const unsubAdminNotif = onSnapshot(collection(db, 'admin_notifications'), (snapshot) => {
-      const list: any[] = [];
-      snapshot.forEach(docSnap => {
-        list.push({ id: docSnap.id, ...docSnap.data() });
-      });
-      list.sort((a, b) => {
-        const tA = a.createdAt?.toDate ? a.createdAt.toDate().getTime() : (new Date(a.createdAt || 0).getTime());
-        const tB = b.createdAt?.toDate ? b.createdAt.toDate().getTime() : (new Date(b.createdAt || 0).getTime());
-        return tB - tA;
-      });
-      setAdminNotifications(list);
-    }, (err) => {
-      console.warn("admin_notifications listener warning:", err);
-    });
+    let isInitialAdminNotifLoad = true;
+    const seenNotifIds = new Set<string>();
+    const unsubAdminNotif = onSnapshot(
+      query(collection(db, 'admin_notifications'), limit(300)),
+      (snapshot) => {
+        const list: any[] = [];
+        snapshot.forEach((docSnap) => {
+          list.push({ id: docSnap.id, ...docSnap.data() });
+        });
+        list.sort((a, b) => {
+          const tA = a.createdAt?.toDate ? a.createdAt.toDate().getTime() : new Date(a.createdAt || 0).getTime();
+          const tB = b.createdAt?.toDate ? b.createdAt.toDate().getTime() : new Date(b.createdAt || 0).getTime();
+          return tB - tA;
+        });
+        setAdminNotifications(list);
 
+        if (!isInitialAdminNotifLoad) {
+          snapshot.docChanges().forEach((change) => {
+            if (change.type !== 'added') return;
+            const d: any = change.doc.data() || {};
+            if (seenNotifIds.has(change.doc.id)) return;
+            seenNotifIds.add(change.doc.id);
+            if (d.category === 'admin_msg' || d.read === true || d.isRead === true) return;
 
-  return () => {
+            const resolved = resolveAdminNotificationTarget({
+              type: d.type || d.category,
+              title: d.title,
+              message: d.message || d.body,
+              adminTab: d.adminTab
+            });
+
+            window.dispatchEvent(
+              new CustomEvent('bnb_admin_banner_alert', {
+                detail: {
+                  id: change.doc.id,
+                  title: String(d.title || 'BNB নতুন এডমিন অ্যালার্ট'),
+                  body: String(d.message || d.body || 'একজন সদস্য নতুন অনুরোধ পাঠিয়েছেন।'),
+                  senderName: d.userName || d.senderName || '',
+                  senderPhoto: d.userPhoto || d.senderPhoto || '',
+                  amount: d.amount ? Number(d.amount) : undefined,
+                  category: String(d.type || d.category || 'admin_alert'),
+                  adminTab: resolved.adminTab,
+                  timestamp: new Date().toISOString(),
+                  type: 'admin_alert'
+                }
+              })
+            );
+          });
+        } else {
+          snapshot.docs.forEach((d) => seenNotifIds.add(d.id));
+          isInitialAdminNotifLoad = false;
+        }
+      },
+      (err) => {
+        console.warn('admin_notifications listener warning:', err);
+      }
+    );
+
+    // Real-time 5-Admin Collaboration Sync Listener (when 1 of 5 admins takes action, others see it live)
+    let isInitialActivityLoad = true;
+    const mySessionId = getOrCreateAdminSessionId();
+    const unsubCollabLogs = onSnapshot(
+      query(collection(db, 'admin_activity_logs'), limit(25)),
+      (snapshot) => {
+        if (isInitialActivityLoad) {
+          isInitialActivityLoad = false;
+          return;
+        }
+        snapshot.docChanges().forEach((change) => {
+          if (change.type !== 'added') return;
+          const act: any = change.doc.data() || {};
+          if (!act.actionTitle || (act.sessionId && act.sessionId === mySessionId)) return;
+          window.dispatchEvent(
+            new CustomEvent('bnb_admin_banner_alert', {
+              detail: {
+                id: `collab_${change.doc.id}`,
+                title: `🤝 ${act.adminName || 'সহ-এডমিন'}: ${act.actionTitle}`,
+                body: String(act.details || 'একজন এডমিন রিয়েল-টাইম আপডেট সম্পন্ন করেছেন।'),
+                senderName: act.adminName || 'BNB Admin',
+                adminTab: act.adminTab || 'general',
+                type: 'collab_sync'
+              }
+            })
+          );
+        });
+      },
+      () => {}
+    );
+
+    // Consume pending deep-link navigation (from notification click) & register 5-Admin push device
+    const pendingNav = consumePendingAdminNavigation();
+    if (pendingNav?.adminTab) {
+      setAdminTab(pendingNav.adminTab);
+      setViewingGrid(false);
+      if (pendingNav.notifId) {
+        void markAdminNotificationRead(pendingNav.notifId, currentUser, 'Opened from Push');
+      }
+    }
+
+    const onDeepLinkTab = (e: any) => {
+      const targetTab = e?.detail?.adminTab;
+      if (!targetTab) return;
+      setAdminTab(targetTab);
+      setViewingGrid(false);
+      setShowAdminNotifyModal(false);
+      if (e?.detail?.notifId) {
+        void markAdminNotificationRead(String(e.detail.notifId), currentUser, 'Opened from Push');
+      }
+    };
+    const onMuteChange = () => {
+      setAdminSoundEnabled(getAdminSoundEnabled());
+    };
+    window.addEventListener('bnb_admin_navigate_tab', onDeepLinkTab);
+    window.addEventListener('bnb_admin_mute_changed', onMuteChange);
+
+    if (currentUser?.uid) {
+      void setupAdminRealtimePush(currentUser, ({ adminTab: targetTab, notifId }) => {
+        if (targetTab) {
+          setAdminTab(targetTab);
+          setViewingGrid(false);
+          if (notifId) void markAdminNotificationRead(notifId, currentUser, 'Opened from Push');
+        }
+      }).then((res) => {
+        if (res?.activeDeviceCount) {
+          setActivePushDevicesCount(res.activeDeviceCount);
+        }
+      });
+
+      fetch(apiUrl('/api/admin/push/devices'), { headers: getAdminAuthHeaders() })
+        .then((r) => r.json())
+        .then((d) => {
+          if (d?.success && Array.isArray(d.devices)) {
+            setActivePushDevicesCount(d.devices.length || 1);
+          }
+        })
+        .catch(() => {});
+    }
+
+    return () => {
       unsubProducts();
       unsubCategories();
       unsubGold();
       unsubAdminNotif();
+      unsubCollabLogs();
+      window.removeEventListener('bnb_admin_navigate_tab', onDeepLinkTab);
+      window.removeEventListener('bnb_admin_mute_changed', onMuteChange);
     };
   }, []);
 
@@ -8446,62 +8681,70 @@ function AdminPanelContent(props: AdminPanelProps) {
           });
 
           const updatedUserMap: Record<string, { memberId: string; serialNumber?: number }> = {};
-          const ops: (() => Promise<void>)[] = [];
+          const reseqNowIso = new Date().toISOString();
+          const batchOps: Array<{ ref: ReturnType<typeof doc>; data: Record<string, any>; merge?: boolean }> = [];
 
           // Set Main Admins to 'MAIN_ADMIN'
           adminMembers.forEach(uObj => {
             updatedUserMap[uObj.id] = { memberId: 'MAIN_ADMIN' };
             if (uObj.data.memberId !== 'MAIN_ADMIN') {
-              ops.push(() =>
-                updateDoc(doc(db, 'users', uObj.id), {
-                  memberId: 'MAIN_ADMIN'
-                }).catch(err => console.error(`Error updating main admin memberId for ${uObj.id}:`, err))
-              );
+              batchOps.push({
+                ref: doc(db, 'users', uObj.id),
+                data: { memberId: 'MAIN_ADMIN', updatedAt: reseqNowIso },
+                merge: true
+              });
             }
           });
 
           // Assign unique sequential serial numbers strictly 1..N in creation order AND lock them in unique_member_ids
-          const reseqNowIso = new Date().toISOString();
           regularMembers.forEach((uObj, idx) => {
             const serialNum = idx + 1;
             const newMemberId = `BNB${String(serialNum).padStart(8, '0')}`;
             updatedUserMap[uObj.id] = { memberId: newMemberId, serialNumber: serialNum };
 
             if (uObj.data.memberId !== newMemberId || (uObj.data as any).serialNumber !== serialNum || !(uObj.data as any).memberIdLocked) {
-              ops.push(() =>
-                updateDoc(doc(db, 'users', uObj.id), {
+              batchOps.push({
+                ref: doc(db, 'users', uObj.id),
+                data: {
                   memberId: newMemberId,
                   serialNumber: serialNum,
                   memberIdLocked: true,
                   updatedAt: reseqNowIso
-                }).catch(err => console.error(`Error updating memberId for ${uObj.id}:`, err))
-              );
+                },
+                merge: true
+              });
             }
-            ops.push(() =>
-              setDoc(doc(db, 'unique_member_ids', newMemberId), {
+            batchOps.push({
+              ref: doc(db, 'unique_member_ids', newMemberId),
+              data: {
                 uid: uObj.id,
                 memberId: newMemberId,
                 serialNumber: serialNum,
                 updatedAt: reseqNowIso
-              }, { merge: true }).catch(() => {})
-            );
+              },
+              merge: true
+            });
           });
 
-          // Execute updates in clean chunks of 25 to avoid overwhelming Firestore write streams
-          for (let i = 0; i < ops.length; i += 25) {
-            await Promise.all(ops.slice(i, i + 25).map(fn => fn()));
-          }
-
-          // Sync BOTH atomic member_counter documents so new registrations continue from N+1
+          // Sync BOTH atomic member_counter documents inside the final batch so new registrations continue from N+1
           const counterPayload = {
             lastSerial: regularMembers.length,
             lastAssignedId: `BNB${String(regularMembers.length).padStart(8, '0')}`,
             updatedAt: reseqNowIso
           };
-          await Promise.all([
-            setDoc(doc(db, 'app_config', 'member_counter'), counterPayload, { merge: true }).catch(() => {}),
-            setDoc(doc(db, 'system_settings', 'member_counter'), counterPayload, { merge: true }).catch(() => {})
-          ]);
+          batchOps.push(
+            { ref: doc(db, 'app_config', 'member_counter'), data: counterPayload, merge: true },
+            { ref: doc(db, 'system_settings', 'member_counter'), data: counterPayload, merge: true }
+          );
+
+          // Commit atomically using Firestore writeBatch (200 ops per batch, well under 500 limit)
+          for (let i = 0; i < batchOps.length; i += 200) {
+            const batch = writeBatch(db);
+            for (const op of batchOps.slice(i, i + 200)) {
+              batch.set(op.ref, op.data, { merge: op.merge !== false });
+            }
+            await batch.commit();
+          }
 
           // Update local state immediately
           setUsers(prev => prev.map(u => {
@@ -8864,6 +9107,12 @@ function AdminPanelContent(props: AdminPanelProps) {
     setApproveProfitInput(String(defaultProfit));
     setApproveProfitNote(defaultNote);
     await executeApproveTransaction(tx, defaultProfit, defaultNote);
+    void broadcastAdminActivity(
+      currentUser,
+      'লেনদেন অনুমোদন',
+      `${tx.userName || 'সদস্য'}-এর ${tx.typeLabel || tx.type || 'রিকোয়েস্ট'} (৳${Number(tx.amount || 0).toLocaleString('bn-BD')}) অনুমোদন করেছেন`,
+      'approvals'
+    );
   };
 
   const executeApproveTransaction = async (targetTx: Transaction, profit: number = 0, profitNote: string = '') => {
@@ -10094,12 +10343,24 @@ function AdminPanelContent(props: AdminPanelProps) {
 
       // Fetch live server user state right before saving so we NEVER overwrite a user's live balance with stale modal state!
       let liveServerBal = getEffectiveBalance(editingUser);
+      let liveSnapshotData: Record<string, any> = editingUser;
       try {
         const freshSnap = await getDoc(doc(db, 'users', targetUserId));
         if (freshSnap.exists()) {
-          liveServerBal = getEffectiveBalance(freshSnap.data());
+          liveSnapshotData = freshSnap.data();
+          liveServerBal = getEffectiveBalance(liveSnapshotData);
         }
       } catch (e) {}
+
+      // Save an immutable pre-edit snapshot for financial safety & audit trail (non-blocking if offline)
+      addDoc(collection(db, 'user_profile_backups'), {
+        userId: targetUserId,
+        memberId: String(liveSnapshotData?.memberId || editingUser.memberId || ''),
+        reason: 'before_admin_edit',
+        adminEmail: String(currentUser?.email || ''),
+        backedUpAt: new Date().toISOString(),
+        snapshot: liveSnapshotData
+      }).catch(() => {});
 
       const initialModalBal = getEffectiveBalance(editingUser);
       const typedMainBal = parseBal(editBalance);
@@ -11719,6 +11980,15 @@ function AdminPanelContent(props: AdminPanelProps) {
     setPushDeepLink,
     pushSending,
     adminNotifications,
+    activePushDevicesCount,
+    adminSoundEnabled,
+    isSendingTestPush,
+    unreadAdminNotifCount,
+    handleToggleAdminSound,
+    handleSendTestAdminPush,
+    handleMarkAdminNotifRead,
+    handleMarkAllAdminNotifsRead,
+    handleOpenAdminNotifTarget,
     handleDeleteAdminNotification,
     handleSaveConfig,
     cfgSuccess,
@@ -12741,9 +13011,9 @@ function AdminPanelContent(props: AdminPanelProps) {
               title="নোটিফিকেশন ও অ্যালার্ট"
             >
               <Bell className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-slate-950 stroke-[2.2]" />
-              {pendingRequests.length > 0 && (
+              {(unreadAdminNotifCount > 0 || pendingRequests.length > 0) && (
                 <span className="absolute -top-1 -right-1 min-w-[15px] h-[15px] px-0.5 bg-rose-600 text-white text-[8.5px] font-black rounded-full flex items-center justify-center animate-bounce border border-white shadow-xs">
-                  {pendingRequests.length}
+                  {unreadAdminNotifCount > 0 ? unreadAdminNotifCount : pendingRequests.length}
                 </span>
               )}
             </button>
@@ -13063,26 +13333,8 @@ function AdminPanelContent(props: AdminPanelProps) {
                 );
                 return;
               }
-              if (pinRes.actionToken && currentUser?.uid) {
-                const tokCheck = await consumeServerActionToken(
-                  currentUser.uid,
-                  pinRes.actionToken,
-                  'admin_confirm_action',
-                  { title: confirmState.title || '' }
-                );
-                if (!tokCheck.ok) {
-                  setConfirmState((prev) =>
-                    prev
-                      ? {
-                          ...prev,
-                          isVerifyingPin: false,
-                          pinError: tokCheck.error || 'অ্যাকশন ভেরিফিকেশন টোকেন যাচাই ব্যর্থ হয়েছে।'
-                        }
-                      : null
-                  );
-                  return;
-                }
-              }
+              // Refresh 15-min in-memory grace window so subsequent routine actions confirm in 1 click without double round-trips
+              verifiedAdminPinUntilRef.current = Date.now() + 15 * 60 * 1000;
             }
             const val = confirmState.inputValue;
             const cb = confirmState.onConfirm;
