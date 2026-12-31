@@ -10,10 +10,9 @@ export interface RetentionCleanupResult {
 }
 
 export const HISTORY_COLLECTIONS = [
-  // NOTE: 'transactions', orders, and audit logs are STRICTLY and PERMANENTLY EXCLUDED from retention cleanup.
-  // Financial transaction ledgers and order records are permanent audit logs and must never be deleted.
+  // NOTE: 'transactions', 'wallet_ledger', 'users', 'user_profile_backups', and 'notices'
+  // are STRICTLY and PERMANENTLY EXCLUDED from retention cleanup so lifetime history never vanishes.
   { name: 'user_notifications', label: 'নোটিফিকেশন খাতা (Notifications)' },
-  { name: 'notices', label: 'নোটিশ ও হিস্ট্রি (Notices)' },
   { name: 'corporate_feedbacks', label: 'ফিডব্যাক ও রিপোর্টস (Feedbacks)' },
   { name: 'support_chats', label: 'সাপোর্ট চ্যাট মেসেজ (Support Chats)' },
 ];

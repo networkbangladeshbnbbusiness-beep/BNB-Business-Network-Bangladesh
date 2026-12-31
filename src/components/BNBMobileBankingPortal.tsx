@@ -1692,26 +1692,140 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
           return;
         }
 
-        const freshOwnerBal = Number(cardOwnerData.balance || 0);
-        if (freshOwnerBal < amountNum) {
-          setErrorMsg(`কার্ড মালিকের অ্যাকাউন্টে পর্যাপ্ত ব্যালেন্স নেই! (বর্তমান ব্যালেন্স ৳${freshOwnerBal.toLocaleString('en-US')} BDT)`);
+        const nowIso = new Date().toISOString();
+        const ownerRef = doc(db, 'users', cardOwnerUid);
+        const receiverRef = doc(db, 'users', user.uid);
+        const txSecMeta = getCachedTransactionSecurityMeta(user);
+
+        let updatedOwnerBal = 0;
+        let updatedReceiverBal = 0;
+        try {
+          const cardTxRes = await runTransaction(db, async (tx) => {
+            const ownerSnap = await tx.get(ownerRef);
+            if (!ownerSnap.exists()) {
+              throw new Error('কার্ড মালিকের তথ্য পাওয়া যায়নি। আবার ট্রাই করুন।');
+            }
+            const freshOwnerData = ownerSnap.data() as any;
+            const liveOwnerBal = Number(freshOwnerData.balance !== undefined ? freshOwnerData.balance : (freshOwnerData.mainBalance ?? 0)) || 0;
+            if (liveOwnerBal < amountNum) {
+              throw new Error(`কার্ড মালিকের অ্যাকাউন্টে পর্যাপ্ত ব্যালেন্স নেই! (বর্তমান ব্যালেন্স ৳${liveOwnerBal.toLocaleString('en-US')} BDT)`);
+            }
+
+            let liveReceiverBal = liveOwnerBal;
+            const isSameAccount = cardOwnerUid === user.uid;
+            let receiverSnapData: any = freshOwnerData;
+            if (!isSameAccount) {
+              const recvSnap = await tx.get(receiverRef);
+              if (!recvSnap.exists()) {
+                throw new Error('প্রাপকের অ্যাকাউন্ট পাওয়া যায়নি।');
+              }
+              receiverSnapData = recvSnap.data() as any;
+              liveReceiverBal = Number(receiverSnapData.balance !== undefined ? receiverSnapData.balance : (receiverSnapData.mainBalance ?? 0)) || 0;
+            }
+
+            const nextOwnerBal = Number((liveOwnerBal - amountNum).toFixed(2));
+            const nextReceiverBal = isSameAccount ? liveOwnerBal : Number((liveReceiverBal + amountNum).toFixed(2));
+
+            if (isSameAccount) {
+              tx.update(ownerRef, {
+                balance: nextOwnerBal,
+                mainBalance: nextOwnerBal,
+                activeCardOtp: null,
+                activeCardOtpAmount: null,
+                activeCardOtpRequester: null,
+                activeCardOtpTime: null
+              });
+            } else {
+              tx.update(ownerRef, {
+                balance: nextOwnerBal,
+                mainBalance: nextOwnerBal,
+                activeCardOtp: null,
+                activeCardOtpAmount: null,
+                activeCardOtpRequester: null,
+                activeCardOtpTime: null
+              });
+              tx.update(receiverRef, {
+                balance: nextReceiverBal,
+                mainBalance: nextReceiverBal
+              });
+            }
+
+            const ownerTxRef = doc(collection(db, 'transactions'));
+            tx.set(ownerTxRef, {
+              id: ownerTxRef.id,
+              userId: cardOwnerUid,
+              userName: freshOwnerData.name || cardOwnerData.name || 'Card Owner',
+              userPhone: freshOwnerData.phone || cardOwnerData.phone || '',
+              memberId: freshOwnerData.memberId || cardOwnerData.memberId || '',
+              amount: amountNum,
+              balanceBefore: liveOwnerBal,
+              balanceAfter: nextOwnerBal,
+              postBalance: nextOwnerBal,
+              type: 'withdraw',
+              typeLabel: 'কার্ড পেমেন্ট (ডেবিট)',
+              status: 'success',
+              isApproved: true,
+              paymentMethod: 'BNB Card',
+              phone: user.phone,
+              createdAt: nowIso,
+              ...txSecMeta,
+              description: `মেম্বার ${user.name} (${user.memberId}) কে কার্ডের মাধ্যমে ৳${amountNum} ফান্ড পেমেন্ট`
+            });
+
+            const recvTxRef = doc(collection(db, 'transactions'));
+            tx.set(recvTxRef, {
+              id: recvTxRef.id,
+              userId: user.uid,
+              userName: receiverSnapData.name || user.name || '',
+              userPhone: receiverSnapData.phone || user.phone || '',
+              memberId: receiverSnapData.memberId || user.memberId || '',
+              amount: amountNum,
+              balanceBefore: liveReceiverBal,
+              balanceAfter: nextReceiverBal,
+              postBalance: nextReceiverBal,
+              type: 'add_money',
+              typeLabel: 'কার্ড এডমানি',
+              status: 'success',
+              isApproved: true,
+              paymentMethod: 'BNB Card',
+              phone: freshOwnerData.phone || cardOwnerData.phone || '',
+              createdAt: nowIso,
+              ...txSecMeta,
+              description: `কার্ড ${cardAddNum} (মালিক: ${freshOwnerData.name || cardOwnerData.name || 'BNB Card'}) থেকে ওয়ালেটে ৳${amountNum} এডমানি`
+            });
+
+            const ownerNotifRef = doc(collection(db, 'user_notifications'));
+            tx.set(ownerNotifRef, {
+              id: ownerNotifRef.id,
+              userId: cardOwnerUid,
+              title: '💸 কার্ড থেকে টাকা কর্তন (Debit Alert)',
+              body: `আপনার ভার্চুয়াল কার্ড থেকে ৳${amountNum.toFixed(2)} কেটে নেওয়া হয়েছে মেম্বার ${user.name} (${user.memberId}) কে পরিশোধে। আপনার নতুন ব্যালেন্স ৳${nextOwnerBal.toFixed(2)} BDT।`,
+              message: `আপনার ভার্চুয়াল কার্ড থেকে ৳${amountNum.toFixed(2)} কেটে নেওয়া হয়েছে মেম্বার ${user.name} (${user.memberId}) কে পরিশোধে। আপনার নতুন ব্যালেন্স ৳${nextOwnerBal.toFixed(2)} BDT।`,
+              read: false,
+              isPersonal: true,
+              createdAt: nowIso
+            });
+
+            const recvNotifRef = doc(collection(db, 'user_notifications'));
+            tx.set(recvNotifRef, {
+              id: recvNotifRef.id,
+              userId: user.uid,
+              title: '💰 কার্ড এডমানি সফল',
+              body: `ভার্চুয়াল কার্ড থেকে ৳${amountNum.toFixed(2)} সফলভাবে আপনার ওয়ালেটে জমা হয়েছে। নতুন ব্যালেন্স ৳${nextReceiverBal.toFixed(2)} BDT।`,
+              message: `ভার্চুয়াল কার্ড থেকে ৳${amountNum.toFixed(2)} সফলভাবে আপনার ওয়ালেটে জমা হয়েছে। নতুন ব্যালেন্স ৳${nextReceiverBal.toFixed(2)} BDT।`,
+              read: false,
+              isPersonal: true,
+              createdAt: nowIso
+            });
+
+            return { nextOwnerBal, nextReceiverBal };
+          });
+          updatedOwnerBal = cardTxRes.nextOwnerBal;
+          updatedReceiverBal = cardTxRes.nextReceiverBal;
+        } catch (txErr: any) {
+          setErrorMsg(txErr?.message || 'কার্ড পেমেন্ট সম্পন্ন করা যায়নি। আবার চেষ্টা করুন।');
           setLoading(false);
           return;
-        }
-
-        const updatedOwnerBal = freshOwnerBal - amountNum;
-        const freshReceiverBal = Number(user.balance || 0);
-        const updatedReceiverBal = freshReceiverBal + amountNum;
-
-// Instant optimistic update ⚡
-        if (cardOwnerUid) {
-          const ownerRef = doc(db, 'users', cardOwnerUid);
-          updateDoc(ownerRef, {
-            activeCardOtp: null,
-            activeCardOtpAmount: null,
-            activeCardOtpRequester: null,
-            activeCardOtpTime: null
-          }).catch(() => {});
         }
 
         user.balance = updatedReceiverBal;
@@ -1734,7 +1848,7 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
         setIsReceiptOpen(true);
         setSuccessMsg(`অভিনন্দন! ৳${amountNum} টাকা কার্ড পেমেন্টের মাধ্যমে এডমানি সফলভাবে সম্পন্ন হয়েছে।`);
 
-// Reset form immediately
+        // Reset form immediately
         setCardAddNum('');
         setCardAddExpiry('');
         setExpiryMonth('');
@@ -1748,66 +1862,6 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
         setValidatedCardOwnerData(null);
         setValidatedCardOwnerUid('');
         setLoading(false);
-
-// Async non-blocking database persistence
-        const nowIso = new Date().toISOString();
-        const ownerRef = doc(db, 'users', cardOwnerUid);
-        const receiverRef = doc(db, 'users', user.uid);
-
-        Promise.all([
-          updateDoc(ownerRef, { balance: updatedOwnerBal, mainBalance: updatedOwnerBal }),
-          updateDoc(receiverRef, { balance: updatedReceiverBal, mainBalance: updatedReceiverBal }),
-          addDoc(collection(db, 'transactions'), {
-            userId: cardOwnerUid,
-            userName: cardOwnerData.name || 'Card Owner',
-            userPhone: cardOwnerData.phone || '',
-            memberId: cardOwnerData.memberId || '',
-            amount: amountNum,
-            postBalance: updatedOwnerBal,
-            type: 'withdraw',
-            typeLabel: 'কার্ড পেমেন্ট (ডেবিট)',
-            status: 'success',
-            paymentMethod: 'BNB Card',
-            phone: user.phone,
-            createdAt: nowIso,
-            ...getCachedTransactionSecurityMeta(user),
-            description: `মেম্বার ${user.name} (${user.memberId}) কে কার্ডের মাধ্যমে ৳${amountNum} ফান্ড পেমেন্ট`
-          }),
-          addDoc(collection(db, 'transactions'), {
-            userId: user.uid,
-            userName: user.name || '',
-            userPhone: user.phone || '',
-            memberId: user.memberId || '',
-            amount: amountNum,
-            postBalance: updatedReceiverBal,
-            type: 'add_money',
-            typeLabel: 'কার্ড এডমানি',
-            status: 'success',
-            paymentMethod: 'BNB Card',
-            phone: cardOwnerData.phone || '',
-            createdAt: nowIso,
-            ...getCachedTransactionSecurityMeta(user),
-            description: `কার্ড ${cardAddNum} (মালিক: ${cardOwnerData.name || 'BNB Card'}) থেকে ওয়ালেটে ৳${amountNum} এডমানি`
-          }),
-          addDoc(collection(db, 'user_notifications'), {
-            userId: cardOwnerUid,
-            title: '💸 কার্ড থেকে টাকা কর্তন (Debit Alert)',
-            body: `আপনার ভার্চুয়াল কার্ড থেকে ৳${amountNum.toFixed(2)} কেটে নেওয়া হয়েছে মেম্বার ${user.name} (${user.memberId}) কে পরিশোধে। আপনার নতুন ব্যালেন্স ৳${updatedOwnerBal.toFixed(2)} BDT।`,
-            message: `আপনার ভার্চুয়াল কার্ড থেকে ৳${amountNum.toFixed(2)} কেটে নেওয়া হয়েছে মেম্বার ${user.name} (${user.memberId}) কে পরিশোধে। আপনার নতুন ব্যালেন্স ৳${updatedOwnerBal.toFixed(2)} BDT।`,
-            read: false,
-            isPersonal: true,
-            createdAt: nowIso
-          }),
-          addDoc(collection(db, 'user_notifications'), {
-            userId: user.uid,
-            title: '💰 কার্ড এডমানি সফল',
-            body: `ভার্চুয়াল কার্ড থেকে ৳${amountNum.toFixed(2)} সফলভাবে আপনার ওয়ালেটে জমা হয়েছে। নতুন ব্যালেন্স ৳${updatedReceiverBal.toFixed(2)} BDT।`,
-            message: `ভার্চুয়াল কার্ড থেকে ৳${amountNum.toFixed(2)} সফলভাবে আপনার ওয়ালেটে জমা হয়েছে। নতুন ব্যালেন্স ৳${updatedReceiverBal.toFixed(2)} BDT।`,
-            read: false,
-            isPersonal: true,
-            createdAt: nowIso
-          })
-        ]).catch((err) => console.error("Background card transfer error:", err));
 
         return;
       }
@@ -1934,17 +1988,115 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
         return;
       }
 
-// If OTP lock is OFF, process payment directly
-      const freshOwnerBal = Number(cardOwnerData.balance || 0);
-      if (freshOwnerBal < amountNum) {
-        setErrorMsg(`কার্ড মালিকের অ্যাকাউন্টে পর্যাপ্ত ব্যালেন্স নেই! (বর্তমান ব্যালেন্স ৳${freshOwnerBal.toLocaleString('en-US')} BDT)`);
-        setLoading(false);
-        return;
-      }
+// If OTP lock is OFF, process payment atomically via Firestore transaction
+      const nowIso = new Date().toISOString();
+      const ownerRef = doc(db, 'users', cardOwnerUid);
+      const receiverRef = doc(db, 'users', user.uid);
+      const txSecMetaDirect = getCachedTransactionSecurityMeta(user);
 
-      const updatedOwnerBal = freshOwnerBal - amountNum;
-      const freshReceiverBal = Number(user.balance || 0);
-      const updatedReceiverBal = freshReceiverBal + amountNum;
+      let updatedReceiverBal = 0;
+      const directTxRes = await runTransaction(db, async (tx) => {
+        const ownerSnap = await tx.get(ownerRef);
+        if (!ownerSnap.exists()) {
+          throw new Error('কার্ড মালিকের তথ্য পাওয়া যায়নি। আবার ট্রাই করুন।');
+        }
+        const freshOwner = ownerSnap.data() as any;
+        const liveOwnerBal = Number(freshOwner.balance !== undefined ? freshOwner.balance : (freshOwner.mainBalance ?? 0)) || 0;
+        if (liveOwnerBal < amountNum) {
+          throw new Error(`কার্ড মালিকের অ্যাকাউন্টে পর্যাপ্ত ব্যালেন্স নেই! (বর্তমান ব্যালেন্স ৳${liveOwnerBal.toLocaleString('en-US')} BDT)`);
+        }
+
+        const isSameAccount = cardOwnerUid === user.uid;
+        let liveReceiverBal = liveOwnerBal;
+        let freshReceiver: any = freshOwner;
+        if (!isSameAccount) {
+          const recvSnap = await tx.get(receiverRef);
+          if (!recvSnap.exists()) {
+            throw new Error('প্রাপকের অ্যাকাউন্ট পাওয়া যায়নি।');
+          }
+          freshReceiver = recvSnap.data() as any;
+          liveReceiverBal = Number(freshReceiver.balance !== undefined ? freshReceiver.balance : (freshReceiver.mainBalance ?? 0)) || 0;
+        }
+
+        const nextOwnerBal = Number((liveOwnerBal - amountNum).toFixed(2));
+        const nextReceiverBal = isSameAccount ? liveOwnerBal : Number((liveReceiverBal + amountNum).toFixed(2));
+
+        if (!isSameAccount) {
+          tx.update(ownerRef, { balance: nextOwnerBal, mainBalance: nextOwnerBal });
+          tx.update(receiverRef, { balance: nextReceiverBal, mainBalance: nextReceiverBal });
+        }
+
+        const ownerTxRef = doc(collection(db, 'transactions'));
+        tx.set(ownerTxRef, {
+          id: ownerTxRef.id,
+          userId: cardOwnerUid,
+          userName: freshOwner.name || cardOwnerData.name || 'Card Owner',
+          userPhone: freshOwner.phone || cardOwnerData.phone || '',
+          memberId: freshOwner.memberId || cardOwnerData.memberId || '',
+          amount: amountNum,
+          balanceBefore: liveOwnerBal,
+          balanceAfter: nextOwnerBal,
+          postBalance: nextOwnerBal,
+          type: 'withdraw',
+          typeLabel: 'কার্ড পেমেন্ট (ডেবিট)',
+          status: 'success',
+          isApproved: true,
+          paymentMethod: 'BNB Card',
+          phone: user.phone,
+          createdAt: nowIso,
+          ...txSecMetaDirect,
+          description: `মেম্বার ${user.name} (${user.memberId}) কে কার্ডের মাধ্যমে ৳${amountNum} ফান্ড পেমেন্ট`
+        });
+
+        const recvTxRef = doc(collection(db, 'transactions'));
+        tx.set(recvTxRef, {
+          id: recvTxRef.id,
+          userId: user.uid,
+          userName: freshReceiver.name || user.name || '',
+          userPhone: freshReceiver.phone || user.phone || '',
+          memberId: freshReceiver.memberId || user.memberId || '',
+          amount: amountNum,
+          balanceBefore: liveReceiverBal,
+          balanceAfter: nextReceiverBal,
+          postBalance: nextReceiverBal,
+          type: 'add_money',
+          typeLabel: 'কার্ড এডমানি',
+          status: 'success',
+          isApproved: true,
+          paymentMethod: 'BNB Card',
+          phone: freshOwner.phone || cardOwnerData.phone || '',
+          createdAt: nowIso,
+          ...txSecMetaDirect,
+          description: `কার্ড ${cardAddNum} (মালিক: ${freshOwner.name || cardOwnerData.name || 'BNB Card'}) থেকে ওয়ালেটে ৳${amountNum} এডমানি`
+        });
+
+        const ownerNotifRef = doc(collection(db, 'user_notifications'));
+        tx.set(ownerNotifRef, {
+          id: ownerNotifRef.id,
+          userId: cardOwnerUid,
+          title: '💸 কার্ড থেকে টাকা কর্তন (Debit Alert)',
+          body: `আপনার ভার্চুয়াল কার্ড থেকে ৳${amountNum.toFixed(2)} কেটে নেওয়া হয়েছে মেম্বার ${user.name} (${user.memberId}) কে পরিশোধে। আপনার নতুন ব্যালেন্স ৳${nextOwnerBal.toFixed(2)} BDT।`,
+          message: `আপনার ভার্চুয়াল কার্ড থেকে ৳${amountNum.toFixed(2)} কেটে নেওয়া হয়েছে মেম্বার ${user.name} (${user.memberId}) কে পরিশোধে। আপনার নতুন ব্যালেন্স ৳${nextOwnerBal.toFixed(2)} BDT।`,
+          read: false,
+          isPersonal: true,
+          createdAt: nowIso
+        });
+
+        const recvNotifRef = doc(collection(db, 'user_notifications'));
+        tx.set(recvNotifRef, {
+          id: recvNotifRef.id,
+          userId: user.uid,
+          title: '💰 কার্ড এডমানি সফল',
+          body: `ভার্চুয়াল কার্ড থেকে ৳${amountNum.toFixed(2)} সফলভাবে আপনার ওয়ালেটে জমা হয়েছে। নতুন ব্যালেন্স ৳${nextReceiverBal.toFixed(2)} BDT।`,
+          message: `ভার্চুয়াল কার্ড থেকে ৳${amountNum.toFixed(2)} সফলভাবে আপনার ওয়ালেটে জমা হয়েছে। নতুন ব্যালেন্স ৳${nextReceiverBal.toFixed(2)} BDT।`,
+          read: false,
+          isPersonal: true,
+          createdAt: nowIso
+        });
+
+        return { nextReceiverBal };
+      });
+      updatedReceiverBal = directTxRes.nextReceiverBal;
 
       user.balance = updatedReceiverBal;
       if (syncLiveProfile) syncLiveProfile();
@@ -1979,65 +2131,6 @@ const bankingTypes = ['add_money', 'deposit', 'withdraw', 'bill_pay', 'money_exc
       setValidatedCardOwnerData(null);
       setValidatedCardOwnerUid('');
       setLoading(false);
-
-      const nowIso = new Date().toISOString();
-      const ownerRef = doc(db, 'users', cardOwnerUid);
-      const receiverRef = doc(db, 'users', user.uid);
-
-      Promise.all([
-        updateDoc(ownerRef, { balance: updatedOwnerBal, mainBalance: updatedOwnerBal }),
-        updateDoc(receiverRef, { balance: updatedReceiverBal, mainBalance: updatedReceiverBal }),
-        addDoc(collection(db, 'transactions'), {
-          userId: cardOwnerUid,
-          userName: cardOwnerData.name || 'Card Owner',
-          userPhone: cardOwnerData.phone || '',
-          memberId: cardOwnerData.memberId || '',
-          amount: amountNum,
-          postBalance: updatedOwnerBal,
-          type: 'withdraw',
-          typeLabel: 'কার্ড পেমেন্ট (ডেবিট)',
-          status: 'success',
-          paymentMethod: 'BNB Card',
-          phone: user.phone,
-          createdAt: nowIso,
-          ...getCachedTransactionSecurityMeta(user),
-          description: `মেম্বার ${user.name} (${user.memberId}) কে কার্ডের মাধ্যমে ৳${amountNum} ফান্ড পেমেন্ট`
-        }),
-        addDoc(collection(db, 'transactions'), {
-          userId: user.uid,
-          userName: user.name || '',
-          userPhone: user.phone || '',
-          memberId: user.memberId || '',
-          amount: amountNum,
-          postBalance: updatedReceiverBal,
-          type: 'add_money',
-          typeLabel: 'কার্ড এডমানি',
-          status: 'success',
-          paymentMethod: 'BNB Card',
-          phone: cardOwnerData.phone || '',
-          createdAt: nowIso,
-          ...getCachedTransactionSecurityMeta(user),
-          description: `কার্ড ${cardAddNum} (মালিক: ${cardOwnerData.name || 'BNB Card'}) থেকে ওয়ালেটে ৳${amountNum} এডমানি`
-        }),
-        addDoc(collection(db, 'user_notifications'), {
-          userId: cardOwnerUid,
-          title: '💸 কার্ড থেকে টাকা কর্তন (Debit Alert)',
-          body: `আপনার ভার্চুয়াল কার্ড থেকে ৳${amountNum.toFixed(2)} কেটে নেওয়া হয়েছে মেম্বার ${user.name} (${user.memberId}) কে পরিশোধে। আপনার নতুন ব্যালেন্স ৳${updatedOwnerBal.toFixed(2)} BDT।`,
-          message: `আপনার ভার্চুয়াল কার্ড থেকে ৳${amountNum.toFixed(2)} কেটে নেওয়া হয়েছে মেম্বার ${user.name} (${user.memberId}) কে পরিশোধে। আপনার নতুন ব্যালেন্স ৳${updatedOwnerBal.toFixed(2)} BDT।`,
-          read: false,
-          isPersonal: true,
-          createdAt: nowIso
-        }),
-        addDoc(collection(db, 'user_notifications'), {
-          userId: user.uid,
-          title: '💰 কার্ড এডমানি সফল',
-          body: `ভার্চুয়াল কার্ড থেকে ৳${amountNum.toFixed(2)} সফলভাবে আপনার ওয়ালেটে জমা হয়েছে। নতুন ব্যালেন্স ৳${updatedReceiverBal.toFixed(2)} BDT।`,
-          message: `ভার্চুয়াল কার্ড থেকে ৳${amountNum.toFixed(2)} সফলভাবে আপনার ওয়ালেটে জমা হয়েছে। নতুন ব্যালেন্স ৳${updatedReceiverBal.toFixed(2)} BDT।`,
-          read: false,
-          isPersonal: true,
-          createdAt: nowIso
-        })
-      ]).catch((err) => console.error("Background card transfer error:", err));
 
     } catch (err: any) {
       console.error("Error doing card add money: ", err);

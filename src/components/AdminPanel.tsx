@@ -8615,7 +8615,7 @@ function AdminPanelContent(props: AdminPanelProps) {
         if (u.memberId && u.memberId.startsWith('BNB')) {
           const serialPart = u.memberId.replace(/\D/g, '');
           const serialNum = parseInt(serialPart, 10);
-          if (!isNaN(serialNum) && serialNum > maxSerial && serialNum < 100000) {
+          if (!isNaN(serialNum) && serialNum > maxSerial && serialNum < 10000000) {
             maxSerial = serialNum;
           }
         }
@@ -8671,8 +8671,8 @@ function AdminPanelContent(props: AdminPanelProps) {
             // Tie-breaker if two accounts have identical/missing timestamps: valid existing serial ascending
             const rawNumA = parseInt((a.data.memberId || '').replace(/\D/g, ''), 10);
             const rawNumB = parseInt((b.data.memberId || '').replace(/\D/g, ''), 10);
-            const numA = !isNaN(rawNumA) && rawNumA > 0 && rawNumA < 100000 ? rawNumA : 99999999;
-            const numB = !isNaN(rawNumB) && rawNumB > 0 && rawNumB < 100000 ? rawNumB : 99999999;
+            const numA = !isNaN(rawNumA) && rawNumA > 0 && rawNumA < 10000000 ? rawNumA : 99999999;
+            const numB = !isNaN(rawNumB) && rawNumB > 0 && rawNumB < 10000000 ? rawNumB : 99999999;
             if (numA !== numB) {
               return numA - numB;
             }
@@ -9265,13 +9265,37 @@ function AdminPanelContent(props: AdminPanelProps) {
       if (tx.userId) {
         const userRef = doc(db, 'users', tx.userId);
         await runTransaction(db, async (transaction) => {
+          // 1. Atomic double-approval guard for ALL transaction types BEFORE modifying any balance
+          let liveTxRef: ReturnType<typeof doc> | null = null;
+          let liveTxData: any = null;
+          if (targetId && !String(targetId).startsWith('SYNTH-')) {
+            liveTxRef = doc(db, 'transactions', targetId);
+            const liveTxSnap = await transaction.get(liveTxRef);
+            if (liveTxSnap.exists()) {
+              liveTxData = liveTxSnap.data();
+              const st = String(liveTxData?.status || '').toLowerCase();
+              if (
+                st === 'success' ||
+                st === 'approved' ||
+                st === 'rejected' ||
+                st === 'failed' ||
+                liveTxData?.isApproved === true
+              ) {
+                throw new Error('ALREADY_PROCESSED');
+              }
+            }
+          }
+
           const uSnap = await transaction.get(userRef);
-          if (!uSnap.exists()) return;
-          const freshUser = uSnap.data();
+          if (!uSnap.exists()) {
+            throw new Error('সদস্যের অ্যাকাউন্ট ডাটাবেজে পাওয়া যায়নি!');
+          }
+          const freshUser = uSnap.data() as any;
           let liveBal = getEffectiveBalance(freshUser);
+          const beforeBal = liveBal;
 
           if (tx.type === 'add_money' || tx.type === 'deposit') {
-            liveBal = liveBal + approvedAmount;
+            liveBal = Number((liveBal + approvedAmount).toFixed(2));
             transaction.update(userRef, { balance: liveBal, mainBalance: liveBal });
           } else if (tx.type === 'coop_savings_deposit' || tx.type === 'samity_deposit') {
             const isAppFirstInstallment =
@@ -9279,24 +9303,12 @@ function AdminPanelContent(props: AdminPanelProps) {
               String(tx.receiptNo || '').startsWith('REC-SAMITY-APP-') ||
               tx.paymentMethod === 'মেইন ব্যালেন্স কর্তন';
 
-            // Atomic double-credit guard: verify live transaction doc & user flag before crediting!
-            let txAlreadyProcessed = false;
-            if (targetId) {
-              const liveTxSnap = await transaction.get(doc(db, 'transactions', targetId));
-              if (liveTxSnap.exists()) {
-                const liveTxData = liveTxSnap.data();
-                if (liveTxData?.creditedToSavings === true || liveTxData?.status === 'approved' || liveTxData?.status === 'success') {
-                  txAlreadyProcessed = true;
-                }
-              }
-            }
-
-            if (txAlreadyProcessed || (isAppFirstInstallment && freshUser.samityFirstInstallmentCredited === true)) {
-              return;
+            if (liveTxData?.creditedToSavings === true || (isAppFirstInstallment && freshUser.samityFirstInstallmentCredited === true)) {
+              throw new Error('ALREADY_PROCESSED');
             }
 
             const currentSavings = Number(freshUser.savings !== undefined ? freshUser.savings : freshUser.dpsBalance) || 0;
-            const newSavings = currentSavings + approvedAmount;
+            const newSavings = Number((currentSavings + approvedAmount).toFixed(2));
             const existingPaid = Array.isArray(freshUser.samityPaidMonths) ? freshUser.samityPaidMonths : [];
             const txMonthKey =
               String((tx as any).targetMonthKey || freshUser.samityApplicationMonthKey || '').trim().toLowerCase() ||
@@ -9306,7 +9318,7 @@ function AdminPanelContent(props: AdminPanelProps) {
             // For Samity application 1st-month installment, Main Balance was ALREADY deducted during form submit!
             const isMainWalletPay = !isAppFirstInstallment && (!tx.paymentMethod || tx.paymentMethod === 'Main Balance' || tx.paymentMethod === 'BNB Wallet' || tx.paymentMethod === 'মেইন ব্যালেন্স' || tx.paymentMethod === 'Wallet' || tx.paymentMethod === 'ক্যাশ/মেইন ওয়ালেট');
             if (isMainWalletPay) {
-              liveBal = Math.max(0, liveBal - approvedAmount);
+              liveBal = Math.max(0, Number((liveBal - approvedAmount).toFixed(2)));
             }
 
             const nowIsoTx = new Date().toISOString();
@@ -9324,20 +9336,20 @@ function AdminPanelContent(props: AdminPanelProps) {
                   }
                 : {})
             });
-            if (targetId) {
-              transaction.update(doc(db, 'transactions', targetId), {
+            if (liveTxRef) {
+              transaction.set(liveTxRef, {
                 creditedToSavings: true,
                 targetMonthKey: txMonthKey
-              });
+              }, { merge: true });
             }
           } else if (tx.type === 'coop_loan_apply' || tx.type === 'qard_loan_request') {
             const currentDue = Number(freshUser.dueLoan) || 0;
             const takenIso = new Date().toISOString();
-            liveBal = liveBal + approvedAmount;
+            liveBal = Number((liveBal + approvedAmount).toFixed(2));
             transaction.update(userRef, {
               balance: liveBal,
               mainBalance: liveBal,
-              dueLoan: currentDue + approvedAmount,
+              dueLoan: Number((currentDue + approvedAmount).toFixed(2)),
               loanDuration: 1,
               instantLoanDurationMonths: 1,
               loanTakenAt: takenIso,
@@ -9347,19 +9359,20 @@ function AdminPanelContent(props: AdminPanelProps) {
             const currentDue = Number(freshUser.dueLoan) || 0;
             const isMainWalletPay = !tx.paymentMethod || tx.paymentMethod === 'Main Balance' || tx.paymentMethod === 'BNB Wallet' || tx.paymentMethod === 'মেইন ব্যালেন্স' || tx.paymentMethod === 'Wallet';
             if (isMainWalletPay) {
-              liveBal = Math.max(0, liveBal - approvedAmount);
+              liveBal = Math.max(0, Number((liveBal - approvedAmount).toFixed(2)));
             }
             transaction.update(userRef, {
-              dueLoan: Math.max(0, currentDue - approvedAmount),
+              dueLoan: Math.max(0, Number((currentDue - approvedAmount).toFixed(2))),
               balance: liveBal,
               mainBalance: liveBal
             });
           } else if (tx.type === 'withdraw') {
             const isSamityWd = tx.category === 'samity_withdraw' || (tx as any).isSavingsWithdraw || (tx.typeLabel || '').includes('সমবায়') || (tx.typeLabel || '').includes('সঞ্চয়');
             if (isSamityWd) {
-              const currentSavings = Number(freshUser.savings) || 0;
-              const newSavings = Math.max(0, currentSavings - approvedAmount);
-              liveBal = liveBal + approvedAmount;
+              const currentSavings = Number(freshUser.savings !== undefined ? freshUser.savings : freshUser.dpsBalance) || 0;
+              const actualWdAmt = Math.min(approvedAmount, currentSavings > 0 ? currentSavings : approvedAmount);
+              const newSavings = Math.max(0, Number((currentSavings - actualWdAmt).toFixed(2)));
+              liveBal = Number((liveBal + actualWdAmt).toFixed(2));
               transaction.update(userRef, {
                 savings: newSavings,
                 dpsBalance: newSavings,
@@ -9370,13 +9383,33 @@ function AdminPanelContent(props: AdminPanelProps) {
               });
             } else {
               const currentPending = Number(freshUser.pendingBalance) || 0;
-              transaction.update(userRef, { pendingBalance: Math.max(0, currentPending - approvedAmount) });
+              transaction.update(userRef, { pendingBalance: Math.max(0, Number((currentPending - approvedAmount).toFixed(2))) });
             }
           } else if (tx.type === 'telecom_recharge') {
             const currentBal = Number(freshUser.telecomBalance) || 0;
-            let updateTelecomObj: any = { telecomBalance: Math.max(0, currentBal - approvedAmount) };
+            const updateTelecomObj: any = { telecomBalance: Math.max(0, Number((currentBal - approvedAmount).toFixed(2))) };
             transaction.update(userRef, updateTelecomObj);
           }
+
+          const nowApproveIso = new Date().toISOString();
+          if (liveTxRef) {
+            transaction.set(liveTxRef, {
+              status: 'success',
+              isApproved: true,
+              approvedAt: nowApproveIso,
+              updatedAt: nowApproveIso,
+              amount: approvedAmount,
+              balanceBefore: beforeBal,
+              balanceAfter: liveBal,
+              postBalance: liveBal,
+              adminProfit: profit,
+              companyProfit: profit,
+              profitAmount: profit,
+              profitNote: profitNote || 'অর্জিত সার্ভিস লাভ / কমিশন',
+              charge: profit > 0 ? profit : (tx.charge || 0)
+            }, { merge: true });
+          }
+
           finalUpdatedBalance = liveBal;
         });
       }
@@ -9397,7 +9430,7 @@ function AdminPanelContent(props: AdminPanelProps) {
               const rxData = rxSnap.data();
               rxPhone = rxData.phone || '';
               const currentRxBal = getEffectiveBalance(rxData);
-              const newRxBal = currentRxBal + approvedAmount;
+              const newRxBal = Number((currentRxBal + approvedAmount).toFixed(2));
               transaction.update(rxRef, { balance: newRxBal, mainBalance: newRxBal });
 
               const rxTxRef = doc(collection(db, 'transactions'));
@@ -9408,6 +9441,8 @@ function AdminPanelContent(props: AdminPanelProps) {
                 userPhone: rxData.phone || '',
                 memberId: rxData.memberId || '',
                 amount: approvedAmount,
+                balanceBefore: currentRxBal,
+                balanceAfter: newRxBal,
                 postBalance: newRxBal,
                 type: 'deposit',
                 typeLabel: 'সমিতি স্থানান্তর ব্যালেন্স লাভ',
@@ -9451,7 +9486,7 @@ function AdminPanelContent(props: AdminPanelProps) {
 
       const promises: Promise<any>[] = [];
       for (const docId of docIdsToUpdate) {
-        if (!docId) continue;
+        if (!docId || docId === targetId) continue;
         promises.push(setDoc(doc(db, 'transactions', docId), updates, { merge: true }));
       }
 
@@ -9533,6 +9568,11 @@ function AdminPanelContent(props: AdminPanelProps) {
 
       requestAlert('সফল সম্পন্ন', '⚡ 1 সেকেন্ডে সফলভাবে আবেদনটি অনুমোদন ও কোম্পানির লাভ যুক্ত করা হয়েছে!');
     } catch (err: any) {
+      if (err?.message === 'ALREADY_PROCESSED') {
+        fetchTransactionsFromDb();
+        requestAlert('সতর্কবার্তা', 'এই লেনদেনটি ইতিমধ্যে একবার প্রসেস করা হয়েছে। ডাবল অনুমোদন প্রতিরোধ করা হয়েছে।');
+        return;
+      }
       console.error(err);
       requestAlert('ত্রুটি', `অনুমোদন প্রক্রিয়ায় ত্রুটিঃ ${err?.message || err}`);
     } finally {
@@ -9639,55 +9679,30 @@ function AdminPanelContent(props: AdminPanelProps) {
         }
       });
 
-      // Update all resolved Firestore transaction documents
-      for (const dId of docIdsToUpdate) {
-        if (!dId) continue;
-        const txRef = doc(db, 'transactions', dId);
-        promises.push(setDoc(txRef, {
-          status: 'rejected',
-          rejectReason: finalReason,
-          rejectionReason: finalReason,
-          isApproved: false,
-          processedAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString()
-        }, { merge: true }));
-      }
-
-      // Handle refunds for deducted transaction types
+      // Atomically claim rejection & refund (prevents double-refund if two admins reject simultaneously)
       let actualRefundAmt = targetTx.amount || 0;
       let wasRefunded = false;
+      const primaryTxDocId = (targetTx as any).docId || targetId || Array.from(docIdsToUpdate)[0] || '';
+      const rejectIso = new Date().toISOString();
 
-      if (targetTx.userId) {
-        const isSamityWithdrawal = 
-          targetTx.type === 'withdraw' && (
-            targetTx.category === 'samity_withdraw' || 
-            (targetTx as any).isSavingsWithdraw || 
-            (targetTx.typeLabel || '').includes('সমবায়') || 
-            (targetTx.typeLabel || '').includes('সঞ্চয়') ||
-            targetTx.id?.startsWith('SYNTH-SAMITY-WD-')
-          );
+      const isSamityWithdrawal = Boolean(
+        targetTx.userId &&
+        targetTx.type === 'withdraw' && (
+          targetTx.category === 'samity_withdraw' || 
+          (targetTx as any).isSavingsWithdraw || 
+          (targetTx.typeLabel || '').includes('সমবায়') || 
+          (targetTx.typeLabel || '').includes('সঞ্চয়') ||
+          targetTx.id?.startsWith('SYNTH-SAMITY-WD-')
+        )
+      );
 
-        if (isSamityWithdrawal) {
-          const targetUserRef = doc(db, 'users', targetTx.userId);
-          promises.push(setDoc(targetUserRef, {
-            samityDeactivateStatus: 'rejected',
-            samityOptOutReason: null,
-            samityOptOutRejectedAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString()
-          }, { merge: true }));
-          setUsers(prev => prev.map(u => u.uid === targetTx.userId ? {
-            ...u,
-            samityDeactivateStatus: 'rejected',
-            samityOptOutReason: null
-          } : u));
-        }
+      const billWasDeducted =
+        targetTx.type === ('bill_pay' as any) &&
+        (targetTx as any).balanceDeducted !== false &&
+        ((targetTx as any).balanceDeducted === true || Number(targetTx.totalDeducted) > 0 || (targetTx as any).postBalance !== undefined);
 
-        const billWasDeducted =
-          targetTx.type === ('bill_pay' as any) &&
-          (targetTx as any).balanceDeducted !== false &&
-          ((targetTx as any).balanceDeducted === true || Number(targetTx.totalDeducted) > 0 || (targetTx as any).postBalance !== undefined);
-
-        const isDeductedType = 
+      const isDeductedType = Boolean(
+        targetTx.userId && (
           (targetTx.type === 'withdraw' && !isSamityWithdrawal) || 
           targetTx.type === 'balance_transfer' || 
           targetTx.type === 'telecom_recharge' || 
@@ -9696,19 +9711,46 @@ function AdminPanelContent(props: AdminPanelProps) {
             targetTx.paymentMethod === 'Main Balance' || 
             targetTx.paymentMethod === 'BNB Wallet' || 
             targetTx.paymentMethod === 'মেইন ব্যালেন্স'
-          ));
+          ))
+        )
+      );
 
-        if (isDeductedType) {
-          const targetUserRef = doc(db, 'users', targetTx.userId);
-          const refundTotal = targetTx.totalDeducted || (targetTx.amount + (targetTx.charge || 0));
-          await runTransaction(db, async (t) => {
-            const targetUserSnap = await t.get(targetUserRef);
-            if (!targetUserSnap.exists()) return;
+      if (primaryTxDocId && !primaryTxDocId.startsWith('SYNTH-')) {
+        const primaryTxRef = doc(db, 'transactions', primaryTxDocId);
+        const refundTotal = targetTx.totalDeducted || (targetTx.amount + (targetTx.charge || 0));
+        await runTransaction(db, async (t) => {
+          const txSnap = await t.get(primaryTxRef);
+          if (txSnap.exists()) {
+            const liveTx = txSnap.data() as any;
+            const liveStatus = String(liveTx.status || '').toLowerCase();
+            if (liveTx.isApproved === true || ['success', 'approved', 'rejected', 'failed', 'cancelled'].includes(liveStatus)) {
+              throw new Error('ALREADY_PROCESSED');
+            }
+          }
+
+          let targetUserSnap: any = null;
+          const targetUserRef = (isDeductedType && targetTx.userId) ? doc(db, 'users', targetTx.userId) : null;
+          if (targetUserRef) {
+            targetUserSnap = await t.get(targetUserRef);
+          }
+
+          t.set(primaryTxRef, {
+            status: 'rejected',
+            rejectReason: finalReason,
+            rejectionReason: finalReason,
+            isApproved: false,
+            processedAt: rejectIso,
+            updatedAt: rejectIso
+          }, { merge: true });
+
+          if (targetUserRef && targetUserSnap && targetUserSnap.exists()) {
             const freshUser = targetUserSnap.data();
             const currentBal = getEffectiveBalance(freshUser);
+            const nextBal = Math.round((currentBal + refundTotal) * 100) / 100;
             const refundUpdate: Record<string, any> = {
-              balance: currentBal + refundTotal,
-              mainBalance: currentBal + refundTotal
+              balance: nextBal,
+              mainBalance: nextBal,
+              updatedAt: rejectIso
             };
             if (targetTx.type === 'withdraw') {
               const curPending = Number(freshUser.pendingBalance) || 0;
@@ -9719,9 +9761,40 @@ function AdminPanelContent(props: AdminPanelProps) {
               refundUpdate.adEarnWithdrawnTotal = Math.max(0, Math.round((curAdWithdrawn - refundTotal) * 100) / 100);
             }
             t.update(targetUserRef, refundUpdate);
-          });
-          wasRefunded = true;
-          actualRefundAmt = refundTotal;
+            wasRefunded = true;
+            actualRefundAmt = refundTotal;
+          }
+        });
+      }
+
+      // Sync any duplicate/alias transaction documents
+      for (const dId of docIdsToUpdate) {
+        if (!dId || dId === primaryTxDocId || dId.startsWith('SYNTH-')) continue;
+        const txRef = doc(db, 'transactions', dId);
+        promises.push(setDoc(txRef, {
+          status: 'rejected',
+          rejectReason: finalReason,
+          rejectionReason: finalReason,
+          isApproved: false,
+          processedAt: rejectIso,
+          updatedAt: rejectIso
+        }, { merge: true }));
+      }
+
+      if (targetTx.userId) {
+        if (isSamityWithdrawal) {
+          const targetUserRef = doc(db, 'users', targetTx.userId);
+          promises.push(setDoc(targetUserRef, {
+            samityDeactivateStatus: 'rejected',
+            samityOptOutReason: null,
+            samityOptOutRejectedAt: rejectIso,
+            updatedAt: rejectIso
+          }, { merge: true }));
+          setUsers(prev => prev.map(u => u.uid === targetTx.userId ? {
+            ...u,
+            samityDeactivateStatus: 'rejected',
+            samityOptOutReason: null
+          } : u));
         }
 
         // Live real-time notification to user
@@ -9771,8 +9844,13 @@ function AdminPanelContent(props: AdminPanelProps) {
       fetchTransactionsFromDb();
       requestAlert('সফল সম্পন্ন ⚡', `1 সেকেন্ডে সফলভাবে বাতিল সম্পন্ন হয়েছে!\nকারণ: "${finalReason}"`);
     } catch (err: any) {
-      console.error('Error in executeRejectTransaction:', err);
-      requestAlert('ত্রুটি', `বাতিলকরণে সমস্যা হয়েছেঃ ${err?.message || err}`);
+      if (err?.message === 'ALREADY_PROCESSED') {
+        fetchTransactionsFromDb();
+        requestAlert('ইতিমধ্যে সম্পন্ন', 'এই আবেদনটি ইতিপূর্বেই অনুমোদন বা বাতিল করা হয়েছে। ডাবল রিফান্ড প্রতিরোধ করা হয়েছে।');
+      } else {
+        console.error('Error in executeRejectTransaction:', err);
+        requestAlert('ত্রুটি', `বাতিলকরণে সমস্যা হয়েছেঃ ${err?.message || err}`);
+      }
     } finally {
       setIsRejectingProcessing(false);
     }
@@ -10370,10 +10448,32 @@ function AdminPanelContent(props: AdminPanelProps) {
       let currentMainBalance = baseMainBal;
 
       if (adjType === 'bonus' || adjType === 'cashback') {
-        if (delta > 0) currentMainBalance = baseMainBal + delta;
+        if (delta > 0) currentMainBalance = Number((baseMainBal + delta).toFixed(2));
       } else if (adjType === 'deduct' && delta > 0) {
-        currentMainBalance = Math.max(0, baseMainBal - delta);
+        currentMainBalance = Math.max(0, Number((baseMainBal - delta).toFixed(2)));
       }
+
+      // Preserve untouched live server balances for Telecom, SuperShop, Savings, DueLoan & Profits
+      // so editing a member's name/phone/KYC NEVER overwrites concurrent live wallet transactions!
+      const typedTelecomBal = parseBal(editTelecomBalance);
+      const initialTelecomBal = parseBal((editingUser as any).telecomBalance);
+      const liveTelecomBal = parseBal(liveSnapshotData?.telecomBalance);
+      const finalTelecomBal = Math.abs(typedTelecomBal - initialTelecomBal) > 0.001 ? typedTelecomBal : liveTelecomBal;
+
+      const typedShopBal = parseBal(editSuperShopBalance);
+      const initialShopBal = parseBal((editingUser as any).superShopBalance);
+      const liveShopBal = parseBal(liveSnapshotData?.superShopBalance);
+      const finalShopBal = Math.abs(typedShopBal - initialShopBal) > 0.001 ? typedShopBal : liveShopBal;
+
+      const typedSavings = parseBal(editSavings);
+      const initialSavings = parseBal((editingUser as any).savings ?? (editingUser as any).dpsBalance);
+      const liveSavings = parseBal(liveSnapshotData?.savings ?? liveSnapshotData?.dpsBalance);
+      const finalSavings = Math.abs(typedSavings - initialSavings) > 0.001 ? typedSavings : liveSavings;
+
+      const typedDueLoan = parseBal(editDueLoan);
+      const initialDueLoan = parseBal((editingUser as any).dueLoan);
+      const liveDueLoan = parseBal(liveSnapshotData?.dueLoan);
+      const finalDueLoan = Math.abs(typedDueLoan - initialDueLoan) > 0.001 ? typedDueLoan : liveDueLoan;
 
       const safeTrim = (val: any): string => {
         if (val === null || val === undefined) return '';
@@ -10405,16 +10505,16 @@ function AdminPanelContent(props: AdminPanelProps) {
       const updatedFields: Record<string, any> = {
         name: safeTrim(editUserName) || editingUser.name || 'সদস্য',
         memberId: finalEditMemberId,
-        ...(Number.isFinite(editParsedSerial) && editParsedSerial > 0 && editParsedSerial < 10000000 ? { serialNumber: editParsedSerial } : {}),
+        ...(Number.isFinite(editParsedSerial) && editParsedSerial > 0 && editParsedSerial < 10000000 ? { serialNumber: editParsedSerial, memberIdLocked: true } : {}),
         phone: safeTrim(editUserPhone) || editingUser.phone || '',
         email: safeTrim(editEmail).toLowerCase(),
         balance: currentMainBalance,
         mainBalance: currentMainBalance,
-        telecomBalance: parseBal(editTelecomBalance),
-        superShopBalance: parseBal(editSuperShopBalance),
-        savings: parseBal(editSavings),
-        dpsBalance: parseBal(editSavings),
-        dueLoan: parseBal(editDueLoan),
+        telecomBalance: finalTelecomBal,
+        superShopBalance: finalShopBal,
+        savings: finalSavings,
+        dpsBalance: finalSavings,
+        dueLoan: finalDueLoan,
         // NEVER overwrite a member's existing PIN with '1234'. Only update PIN/pinHash if Admin explicitly sets a new 4-digit PIN.
         ...(didAdminChangePin && editedPinHash
           ? {
@@ -10483,8 +10583,8 @@ function AdminPanelContent(props: AdminPanelProps) {
         samityPaidMonthAmounts: editSamityPaidMonthAmounts || {},
         yearlySavingsTargets: editYearlySavingsTargets || {},
         yearlySavingsLocked: editYearlySavingsLocked || {},
-        samityProjectProfitLoss: Array.isArray(editingUser.samityProjectProfitLoss) ? editingUser.samityProjectProfitLoss : [],
-        profitsBalance: editingUser.profitsBalance !== undefined ? (Number(editingUser.profitsBalance) || 0) : 0,
+        samityProjectProfitLoss: Array.isArray(liveSnapshotData?.samityProjectProfitLoss) ? liveSnapshotData.samityProjectProfitLoss : (Array.isArray(editingUser.samityProjectProfitLoss) ? editingUser.samityProjectProfitLoss : []),
+        profitsBalance: liveSnapshotData?.profitsBalance !== undefined ? (Number(liveSnapshotData.profitsBalance) || 0) : (editingUser.profitsBalance !== undefined ? (Number(editingUser.profitsBalance) || 0) : 0),
         ...(() => {
           const cleanExtraList = Array.isArray(editSamityExtraInvestments) ? editSamityExtraInvestments : [];
           const qPaidSet = new Set<string>(Array.isArray(editingUser.samityQuarterlyPaidMonths) ? editingUser.samityQuarterlyPaidMonths : []);

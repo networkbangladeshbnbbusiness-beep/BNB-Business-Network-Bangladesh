@@ -22,7 +22,7 @@ import {
   runTransaction
 } from 'firebase/firestore';
 import { User, Transaction, Notice, Offer, BapReport, BapGroup, BapAdminRequest, AppConfig, Product, UserNotification, CompanyFundAccount, AdminBroadcastLog, QardRuleItem, QardConfig, PhoneChangeRequest, SamityPolicyConfig, SamityFineTier } from '../../types';
-import { normalizeMemberId, formatBanglaAmount, normalizePhoneNumber, findUserInFirestoreByPhone, getNextSequentialMemberId, deleteUserCompletelyFromDatabase, convertBengaliToEnglishDigits, getUserCreationTimestampMs } from '../../lib/memberUtils';
+import { normalizeMemberId, formatBanglaAmount, normalizePhoneNumber, findUserInFirestoreByPhone, getNextSequentialMemberId, reserveUniqueMemberId, deleteUserCompletelyFromDatabase, convertBengaliToEnglishDigits, getUserCreationTimestampMs } from '../../lib/memberUtils';
 import { isOfficialAdminEmail } from '../../lib/adminAccessControl';
 import { sanitizeLocationText } from '../../lib/deviceSecurity';
 import { sortTransactionsNewestFirst, getTxTime } from '../../lib/transactionUtils';
@@ -1070,10 +1070,20 @@ export function AdminSamitySection(props: any) {
             ? applicant.memberId.trim().toUpperCase()
             : '';
         const typedId = targetMemberId.trim().toUpperCase();
-        const finalMemberId =
-          existingValidId ||
-          (/^BNB\d{8}$/.test(typedId) && typedId !== 'BNB00000000' ? typedId : '') ||
-          (await getNextSequentialMemberId(targetUid));
+        let finalMemberId = existingValidId;
+        if (!finalMemberId) {
+          if (/^BNB\d{8}$/.test(typedId) && typedId !== 'BNB00000000') {
+            const lockRes = await reserveUniqueMemberId(typedId, targetUid, applicant.memberId || '');
+            if (!lockRes.ok) {
+              alert(`❌ ${lockRes.error || 'এই মেম্বার আইডিটি ইতিমধ্যে অন্য সদস্যের নামে রয়েছে।'}`);
+              setIsReviewSubmitting(false);
+              return;
+            }
+            finalMemberId = lockRes.normalizedId;
+          } else {
+            finalMemberId = await getNextSequentialMemberId(targetUid);
+          }
+        }
 
         const nowDate = new Date();
         const nowIso = nowDate.toISOString();
@@ -1149,6 +1159,7 @@ export function AdminSamitySection(props: any) {
 
           const joinDateIso = freshUserData.samityJoinedAt || freshUserData.samityAppliedAt || nowIso;
 
+          const preservedSerial = parseInt(preservedMemberId.replace(/\D/g, ''), 10);
           const updatePayload = {
             approved: true,
             samityApproved: true,
@@ -1164,6 +1175,8 @@ export function AdminSamitySection(props: any) {
             samityRole: targetRole,
             monthlySavingsTarget: roleDefaultAmt,
             memberId: preservedMemberId,
+            ...(Number.isFinite(preservedSerial) && preservedSerial > 0 ? { serialNumber: preservedSerial } : {}),
+            memberIdLocked: true,
             savings: newSavings,
             dpsBalance: newSavings,
             samityPaidMonths: nextPaidMonths,
@@ -1400,48 +1413,60 @@ export function AdminSamitySection(props: any) {
       setProcessingRefundUid(memberUser.uid);
       try {
         const userRef = doc(db, 'users', memberUser.uid);
-        const userSnap = await getDoc(userRef);
-        if (!userSnap.exists()) {
-          alert("ব্যবহারকারী ডাটাবেজে পাওয়া যায়নি!");
-          return;
-        }
-        const freshData = userSnap.data();
-        const currentBal = Number(freshData.balance !== undefined ? freshData.balance : freshData.mainBalance) || 0;
-        const newBal = currentBal + refundAmt;
         const nowIso = new Date().toISOString();
 
-        await updateDoc(userRef, {
-          balance: newBal,
-          mainBalance: newBal,
-          savings: 0,
-          dpsBalance: 0,
-          samityAutoSavingsActive: false,
-          samitySwitchStatus: 'OFF',
-          samityDeactivateStatus: 'released',
-          samityReleasedDate: nowIso,
-          updatedAt: serverTimestamp()
-        });
+        const txRefundResult = await runTransaction(db, async (tx) => {
+          const userSnap = await tx.get(userRef);
+          if (!userSnap.exists()) {
+            throw new Error('ব্যবহারকারী ডাটাবেজে পাওয়া যায়নি!');
+          }
+          const freshData = userSnap.data() as any;
+          const liveSavings = Number(freshData.savings !== undefined ? freshData.savings : (freshData.dpsBalance ?? 0)) || 0;
+          if (liveSavings <= 0 || freshData.samityDeactivateStatus === 'released') {
+            throw new Error('এই সদস্যের সঞ্চয় আমানত ইতিপূর্বেই রিফান্ড বা নিষ্পত্তি করা হয়েছে (৳০)!');
+          }
+          const currentBal = Number(freshData.balance !== undefined ? freshData.balance : (freshData.mainBalance ?? 0)) || 0;
+          const newBal = Number((currentBal + liveSavings).toFixed(2));
 
-        const txDocRef = doc(collection(db, 'transactions'));
-        await setDoc(txDocRef, {
-          id: txDocRef.id,
-          userId: memberUser.uid,
-          userName: memberUser.name || '',
-          userPhone: memberUser.phone || '',
-          memberId: memberUser.memberId || '',
-          type: 'withdraw',
-          typeLabel: 'সমবায় সঞ্চয় উত্তোলন ও রিফান্ড অনুমোদন',
-          category: 'samity_withdraw',
-          amount: refundAmt,
-          status: 'success',
-          isApproved: true,
-          paymentMethod: 'মেইন ওয়ালেট রিফান্ড',
-          description: `এডমিন কর্তৃক সমবায় সঞ্চয় বন্ধের আবেদন অনুমোদন ও মেইন ওয়ালেটে ৳${refundAmt.toLocaleString('bn-BD')} টাকা রিফান্ড প্রদান সম্পন্ন।`,
-          createdAt: nowIso,
-          date: new Date().toLocaleDateString('en-GB'),
-          time: new Date().toLocaleTimeString(),
-          receiptNo: `REC-SAMITY-APP-${Date.now()}`
+          tx.update(userRef, {
+            balance: newBal,
+            mainBalance: newBal,
+            savings: 0,
+            dpsBalance: 0,
+            samityAutoSavingsActive: false,
+            samitySwitchStatus: 'OFF',
+            samityDeactivateStatus: 'released',
+            samityReleasedDate: nowIso,
+            updatedAt: serverTimestamp()
+          });
+
+          const txDocRef = doc(collection(db, 'transactions'));
+          tx.set(txDocRef, {
+            id: txDocRef.id,
+            userId: memberUser.uid,
+            userName: freshData.name || memberUser.name || '',
+            userPhone: freshData.phone || memberUser.phone || '',
+            memberId: freshData.memberId || memberUser.memberId || '',
+            type: 'withdraw',
+            typeLabel: 'সমবায় সঞ্চয় উত্তোলন ও রিফান্ড অনুমোদন',
+            category: 'samity_withdraw',
+            amount: liveSavings,
+            balanceBefore: currentBal,
+            balanceAfter: newBal,
+            postBalance: newBal,
+            status: 'success',
+            isApproved: true,
+            paymentMethod: 'মেইন ওয়ালেট রিফান্ড',
+            description: `এডমিন কর্তৃক সমবায় সঞ্চয় বন্ধের আবেদন অনুমোদন ও মেইন ওয়ালেটে ৳${liveSavings.toLocaleString('bn-BD')} টাকা রিফান্ড প্রদান সম্পন্ন।`,
+            createdAt: nowIso,
+            date: new Date().toLocaleDateString('en-GB'),
+            time: new Date().toLocaleTimeString(),
+            receiptNo: `REC-SAMITY-APP-${Date.now()}`
+          });
+
+          return { actualRefundAmt: liveSavings, newBal };
         });
+        const actualRefundAmt = txRefundResult.actualRefundAmt;
 
         try {
           const qPending = query(
@@ -1468,8 +1493,8 @@ export function AdminSamitySection(props: any) {
           userId: memberUser.uid,
           memberId: memberUser.memberId || '',
           title: '🎉 সঞ্চয় উত্তোলন ও রিফান্ড অনুমোদন সম্পন্ন',
-          message: `আপনার সঞ্চয় বন্ধ ও ৳${refundAmt.toLocaleString('bn-BD')} টাকা উত্তোলনের আবেদন এডমিন কর্তৃক সফলভাবে অনুমোদন করা হয়েছে এবং টাকা আপনার মেইন ব্যালেন্সে যুক্ত হয়েছে।`,
-          body: `আপনার সঞ্চয় বন্ধ ও ৳${refundAmt.toLocaleString('bn-BD')} টাকা উত্তোলনের আবেদন এডমিন কর্তৃক সফলভাবে অনুমোদন করা হয়েছে এবং টাকা আপনার মেইন ব্যালেন্সে যুক্ত হয়েছে।`,
+          message: `আপনার সঞ্চয় বন্ধ ও ৳${actualRefundAmt.toLocaleString('bn-BD')} টাকা উত্তোলনের আবেদন এডমিন কর্তৃক সফলভাবে অনুমোদন করা হয়েছে এবং টাকা আপনার মেইন ব্যালেন্সে যুক্ত হয়েছে।`,
+          body: `আপনার সঞ্চয় বন্ধ ও ৳${actualRefundAmt.toLocaleString('bn-BD')} টাকা উত্তোলনের আবেদন এডমিন কর্তৃক সফলভাবে অনুমোদন করা হয়েছে এবং টাকা আপনার মেইন ব্যালেন্সে যুক্ত হয়েছে।`,
           isPersonal: true,
           read: false,
           type: 'samity',
@@ -1479,7 +1504,7 @@ export function AdminSamitySection(props: any) {
           createdAt: serverTimestamp()
         });
 
-        alert(`✅ সফল! ${memberUser.name || 'সদস্য'} এর ৳${refundAmt.toLocaleString('bn-BD')} টাকা মেইন ওয়ালেটে রিফান্ড অনুমোদন সম্পন্ন হয়েছে।`);
+        alert(`✅ সফল! ${memberUser.name || 'সদস্য'} এর ৳${actualRefundAmt.toLocaleString('bn-BD')} টাকা মেইন ওয়ালেটে রিফান্ড অনুমোদন সম্পন্ন হয়েছে।`);
       } catch (err: any) {
         console.error("Refund approval error:", err);
         alert("অনুমোদনে সমস্যা হয়েছে: " + (err.message || err));
@@ -1508,43 +1533,59 @@ export function AdminSamitySection(props: any) {
         const userRef = doc(db, 'users', memberUser.uid);
         const nowIso = new Date().toISOString();
 
-        await updateDoc(userRef, {
-          savings: 0,
-          dpsBalance: 0,
-          samityAutoSavingsActive: false,
-          samitySwitchStatus: 'OFF',
-          samityDeactivateStatus: 'released',
-          samityReleasedDate: nowIso,
-          updatedAt: serverTimestamp()
+        const cashOutRes = await runTransaction(db, async (tx) => {
+          const uSnap = await tx.get(userRef);
+          if (!uSnap.exists()) {
+            throw new Error('ব্যবহারকারী ডাটাবেজে পাওয়া যায়নি!');
+          }
+          const freshData = uSnap.data() as any;
+          const liveSavings = Number(freshData.savings !== undefined ? freshData.savings : (freshData.dpsBalance ?? 0)) || 0;
+          if (liveSavings <= 0 || freshData.samityDeactivateStatus === 'released') {
+            throw new Error('এই সদস্যের সঞ্চয় আমানত ইতিপূর্বেই ক্যাশে পরিশোধ/নিষ্পত্তি করা হয়েছে (৳০)!');
+          }
+
+          tx.update(userRef, {
+            savings: 0,
+            dpsBalance: 0,
+            samityAutoSavingsActive: false,
+            samitySwitchStatus: 'OFF',
+            samityDeactivateStatus: 'released',
+            samityReleasedDate: nowIso,
+            updatedAt: serverTimestamp()
+          });
+
+          const txDocRef = doc(collection(db, 'transactions'));
+          tx.set(txDocRef, {
+            id: txDocRef.id,
+            userId: memberUser.uid,
+            userName: freshData.name || memberUser.name || '',
+            userPhone: freshData.phone || memberUser.phone || '',
+            memberId: freshData.memberId || memberUser.memberId || '',
+            type: 'withdraw',
+            typeLabel: 'সমবায় সঞ্চয় ক্যাশ প্রদান ও সেটেল',
+            category: 'samity_withdraw',
+            amount: liveSavings,
+            status: 'success',
+            isApproved: true,
+            paymentMethod: 'ক্যাশ / হাতে প্রদান',
+            description: `এডমিন কর্তৃক সমবায় সঞ্চয় আমানত ৳${liveSavings.toLocaleString('bn-BD')} টাকা সরাসরি ক্যাশ/হাতে প্রদান করে একাউন্ট ক্লোজ করা হয়েছে।`,
+            createdAt: nowIso,
+            date: new Date().toLocaleDateString('en-GB'),
+            time: new Date().toLocaleTimeString(),
+            receiptNo: `REC-SAMITY-CASH-${Date.now()}`
+          });
+
+          return { actualPayoutAmt: liveSavings };
         });
 
-        const txDocRef = doc(collection(db, 'transactions'));
-        await setDoc(txDocRef, {
-          id: txDocRef.id,
-          userId: memberUser.uid,
-          userName: memberUser.name || '',
-          userPhone: memberUser.phone || '',
-          memberId: memberUser.memberId || '',
-          type: 'withdraw',
-          typeLabel: 'সমবায় সঞ্চয় ক্যাশ প্রদান ও সেটেল',
-          category: 'samity_withdraw',
-          amount: payoutAmt,
-          status: 'success',
-          isApproved: true,
-          paymentMethod: 'ক্যাশ / হাতে প্রদান',
-          description: `এডমিন কর্তৃক সমবায় সঞ্চয় আমানত ৳${payoutAmt.toLocaleString('bn-BD')} টাকা সরাসরি ক্যাশ/হাতে প্রদান করে একাউন্ট ক্লোজ করা হয়েছে।`,
-          createdAt: nowIso,
-          date: new Date().toLocaleDateString('en-GB'),
-          time: new Date().toLocaleTimeString(),
-          receiptNo: `REC-SAMITY-CASH-${Date.now()}`
-        });
+        const actualPayoutAmt = cashOutRes.actualPayoutAmt;
 
         await addDoc(collection(db, 'user_notifications'), {
           userId: memberUser.uid,
           memberId: memberUser.memberId || '',
           title: '💵 সঞ্চয় আমানত ক্যাশ প্রদান সম্পন্ন',
-          message: `আপনার সমবায় সমিতির সঞ্চয় আমানত মোট ৳${payoutAmt.toLocaleString('bn-BD')} টাকা সরাসরি ক্যাশে প্রদান করে একাউন্ট সেটেল করা হয়েছে।`,
-          body: `আপনার সমবায় সমিতির সঞ্চয় আমানত মোট ৳${payoutAmt.toLocaleString('bn-BD')} টাকা সরাসরি ক্যাশে প্রদান করে একাউন্ট সেটেল করা হয়েছে।`,
+          message: `আপনার সমবায় সমিতির সঞ্চয় আমানত মোট ৳${actualPayoutAmt.toLocaleString('bn-BD')} টাকা সরাসরি ক্যাশে প্রদান করে একাউন্ট সেটেল করা হয়েছে।`,
+          body: `আপনার সমবায় সমিতির সঞ্চয় আমানত মোট ৳${actualPayoutAmt.toLocaleString('bn-BD')} টাকা সরাসরি ক্যাশে প্রদান করে একাউন্ট সেটেল করা হয়েছে।`,
           isPersonal: true,
           read: false,
           type: 'samity',

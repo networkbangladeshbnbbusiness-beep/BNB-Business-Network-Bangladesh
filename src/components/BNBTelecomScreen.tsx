@@ -1467,13 +1467,23 @@ export const BNBTelecomScreen = React.memo(function BNBTelecomScreen({
                     }
                   }
                   try {
-                    const commission = addAmt * 0.02; // 2%
-                    const totalToAdd = addAmt + commission;
+                    const commission = Math.round(addAmt * 0.02 * 100) / 100; // 2%
+                    const totalToAdd = Math.round((addAmt + commission) * 100) / 100;
                     const userRef = doc(db, 'users', user.uid);
-                    await updateDoc(userRef, {
-                      balance: (user.balance || 0) - addAmt,
-                      mainBalance: (user.balance || 0) - addAmt,
-                      telecomBalance: (user.telecomBalance || 0) + totalToAdd
+                    await runTransaction(db, async (t) => {
+                      const uSnap = await t.get(userRef);
+                      if (!uSnap.exists()) throw new Error('ব্যবহারকারী খুঁজে পাওয়া যায়নি।');
+                      const uData = uSnap.data();
+                      const liveBal = getEffectiveBalance(uData);
+                      if (liveBal < addAmt) throw new Error('মেইন ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই।');
+                      const nextBal = Math.round((liveBal - addAmt) * 100) / 100;
+                      const currentTelecom = Number(uData.telecomBalance) || 0;
+                      t.update(userRef, {
+                        balance: nextBal,
+                        mainBalance: nextBal,
+                        telecomBalance: Math.round((currentTelecom + totalToAdd) * 100) / 100,
+                        updatedAt: new Date().toISOString()
+                      });
                     });
                     setAddBalanceMsg({ text: 'সফলভাবে রিচার্জ ব্যালেন্সে টাকা যুক্ত হয়েছে।', type: 'success' });
                     setTimeout(() => {
@@ -1482,9 +1492,9 @@ export const BNBTelecomScreen = React.memo(function BNBTelecomScreen({
                       setAddBalancePin('');
                       setAddBalanceMsg(null);
                     }, 1200);
-                  } catch (err) {
+                  } catch (err: any) {
                     console.error(err);
-                    setAddBalanceMsg({ text: 'ট্রানজেকশন ব্যর্থ হয়েছে।', type: 'error' });
+                    setAddBalanceMsg({ text: err?.message || 'ট্রানজেকশন ব্যর্থ হয়েছে।', type: 'error' });
                   } finally {
                     setIsProcessing(false);
                   }
@@ -1523,13 +1533,23 @@ export const BNBTelecomScreen = React.memo(function BNBTelecomScreen({
                           }
                         }
                         try {
-                          const commission = addAmt * 0.02;
-                          const totalToAdd = addAmt + commission;
+                          const commission = Math.round(addAmt * 0.02 * 100) / 100;
+                          const totalToAdd = Math.round((addAmt + commission) * 100) / 100;
                           const userRef = doc(db, 'users', user.uid);
-                          await updateDoc(userRef, {
-                            balance: (user.balance || 0) - addAmt,
-                            mainBalance: (user.balance || 0) - addAmt,
-                            telecomBalance: (user.telecomBalance || 0) + totalToAdd
+                          await runTransaction(db, async (t) => {
+                            const uSnap = await t.get(userRef);
+                            if (!uSnap.exists()) throw new Error('ব্যবহারকারী খুঁজে পাওয়া যায়নি।');
+                            const uData = uSnap.data();
+                            const liveBal = getEffectiveBalance(uData);
+                            if (liveBal < addAmt) throw new Error('মেইন ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই।');
+                            const nextBal = Math.round((liveBal - addAmt) * 100) / 100;
+                            const currentTelecom = Number(uData.telecomBalance) || 0;
+                            t.update(userRef, {
+                              balance: nextBal,
+                              mainBalance: nextBal,
+                              telecomBalance: Math.round((currentTelecom + totalToAdd) * 100) / 100,
+                              updatedAt: new Date().toISOString()
+                            });
                           });
                           setAddBalanceMsg({ text: 'সফলভাবে রিচার্জ ব্যালেন্সে টাকা যুক্ত হয়েছে।', type: 'success' });
                           setTimeout(() => {
@@ -1538,8 +1558,8 @@ export const BNBTelecomScreen = React.memo(function BNBTelecomScreen({
                             setAddBalancePin('');
                             setAddBalanceMsg(null);
                           }, 1200);
-                        } catch {
-                          setAddBalanceMsg({ text: 'ট্রানজেকশন ব্যর্থ হয়েছে।', type: 'error' });
+                        } catch (err: any) {
+                          setAddBalanceMsg({ text: err?.message || 'ট্রানজেকশন ব্যর্থ হয়েছে।', type: 'error' });
                         } finally {
                           setIsProcessing(false);
                         }

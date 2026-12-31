@@ -46,9 +46,10 @@ import {
   updateDoc, 
   query, 
   where, 
-  onSnapshot 
+  onSnapshot,
+  runTransaction
 } from 'firebase/firestore';
-import { User as UserType, Transaction } from '../types';
+import { User as UserType, Transaction, getEffectiveBalance } from '../types';
 import { computeSafeDealsFee } from '../lib/config';
 import { useBackHandler } from '../lib/navigationManager';
 import { BiometricStatusNotice } from './BiometricAutoTrigger';
@@ -740,46 +741,66 @@ export const SafeDealsEscrowView = React.memo(function SafeDealsEscrowView({
         { status: 'Payment Released', timestamp, note: 'ক্রেতা সন্তুষ্ট হয়ে সফলভাবে পণ্য বুঝে পেয়ে পেমেন্ট রিলিজ নিশ্চিত করেছেন।' }
       ];
 
-      await updateDoc(orderRef, {
-        status: 'Payment Released',
-        approvedAt: timestamp,
-        statusHistory: updatedHistory
-      });
-
-      // 2. Transfer funds to target seller/recipient's balance if they are registered users
       const sellerCreditAmount = order.feeBearer === 'seller' && Number(order.escrowFee) > 0
         ? Math.max(0, Math.round(((Number(order.totalAmount) || 0) - Number(order.escrowFee)) * 100) / 100)
         : (Number(order.totalAmount) || 0);
 
-      if (order.sellerUid) {
-        const sellerRef = doc(db, 'users', order.sellerUid);
-        const sellerSnap = await getDocs(query(collection(db, 'users'), where('uid', '==', order.sellerUid)));
-        if (!sellerSnap.empty) {
-          const sellerData = sellerSnap.docs[0].data();
-          await updateDoc(sellerRef, {
-            balance: (sellerData.balance || 0) + sellerCreditAmount,
-            mainBalance: (sellerData.balance || 0) + sellerCreditAmount
-          });
+      await runTransaction(db, async (t) => {
+        const orderSnap = await t.get(orderRef);
+        if (!orderSnap.exists()) throw new Error('অর্ডারটি খুঁজে পাওয়া যায়নি।');
+        const liveOrder = orderSnap.data() as any;
+        if (liveOrder.status === 'Payment Released' || liveOrder.status === 'Refunded') {
+          throw new Error('ALREADY_PROCESSED');
         }
 
-        // Log transaction for recipient (deposit credit)
-        await addDoc(collection(db, 'transactions'), {
-          id: `tx-esc-rec-${Date.now()}`,
-          userId: order.sellerUid,
-          userName: order.sellerName,
-          memberId: order.sellerMemberId || 'SELLER',
-          type: 'deposit',
-          typeLabel: 'নিরাপদ লেনদেন প্রাপ্তি',
-          amount: sellerCreditAmount,
-          grossAmount: Number(order.totalAmount) || 0,
-          fee: order.feeBearer === 'seller' ? (Number(order.escrowFee) || 0) : 0,
-          status: 'success',
-          description: `নিরাপদ লেনদেন সম্পন্নঃ ক্রেতা পণ্য চেক করে টাকা রিলিজ করেছেন (মোবাইল: ${order.buyerPhone})।`,
-          createdAt: timestamp,
-          paymentMethod: 'Escrow Release',
-          ...getCachedTransactionSecurityMeta(liveUser)
+        let sellerSnap: any = null;
+        const sellerRef = order.sellerUid ? doc(db, 'users', order.sellerUid) : null;
+        if (sellerRef) {
+          sellerSnap = await t.get(sellerRef);
+        }
+
+        const liveHistory = Array.isArray(liveOrder.statusHistory) ? liveOrder.statusHistory : (order.statusHistory || []);
+        t.update(orderRef, {
+          status: 'Payment Released',
+          approvedAt: timestamp,
+          statusHistory: [
+            ...liveHistory,
+            { status: 'Payment Released', timestamp, note: 'ক্রেতা সন্তুষ্ট হয়ে সফলভাবে পণ্য বুঝে পেয়ে পেমেন্ট রিলিজ নিশ্চিত করেছেন।' }
+          ]
         });
-      }
+
+        if (sellerRef && sellerSnap && sellerSnap.exists()) {
+          const sellerData = sellerSnap.data();
+          const curSellerBal = getEffectiveBalance(sellerData);
+          const nextSellerBal = Math.round((curSellerBal + sellerCreditAmount) * 100) / 100;
+          t.update(sellerRef, {
+            balance: nextSellerBal,
+            mainBalance: nextSellerBal,
+            updatedAt: timestamp
+          });
+
+          const txRef = doc(collection(db, 'transactions'));
+          t.set(txRef, {
+            id: `tx-esc-rec-${Date.now()}`,
+            userId: order.sellerUid,
+            userName: order.sellerName,
+            memberId: order.sellerMemberId || 'SELLER',
+            type: 'deposit',
+            typeLabel: 'নিরাপদ লেনদেন প্রাপ্তি',
+            amount: sellerCreditAmount,
+            grossAmount: Number(order.totalAmount) || 0,
+            fee: order.feeBearer === 'seller' ? (Number(order.escrowFee) || 0) : 0,
+            balanceBefore: curSellerBal,
+            balanceAfter: nextSellerBal,
+            postBalance: nextSellerBal,
+            status: 'success',
+            description: `নিরাপদ লেনদেন সম্পন্নঃ ক্রেতা পণ্য চেক করে টাকা রিলিজ করেছেন (মোবাইল: ${order.buyerPhone})।`,
+            createdAt: timestamp,
+            paymentMethod: 'Escrow Release',
+            ...getCachedTransactionSecurityMeta(liveUser)
+          });
+        }
+      });
 
       setVoucherData({
         title: "নিরাপদ লেনদেন নিষ্পত্তি ভাউচার (Released)",
@@ -825,46 +846,59 @@ export const SafeDealsEscrowView = React.memo(function SafeDealsEscrowView({
       const timestamp = new Date().toISOString();
       const orderRef = doc(db, 'safe_deal_orders', order.id);
 
-      // 1. Update order status
-      const updatedHistory = [
-        ...(order.statusHistory || []),
-        { status: 'Refunded', timestamp, note: 'লেনদেন বাতিল করা হয়েছে এবং টাকা সম্পূর্ণ ফেরত পাঠানো হয়েছে।' }
-      ];
-
-      await updateDoc(orderRef, {
-        status: 'Refunded',
-        statusHistory: updatedHistory
-      });
-
-      // 2. Credit back the buyer's balance
       const buyerRefundAmount = order.feeBearer === 'buyer' && Number(order.totalBuyerPaid) > Number(order.totalAmount)
         ? Number(order.totalBuyerPaid)
         : (Number(order.totalAmount) || 0);
 
-      const buyerRef = doc(db, 'users', order.buyerUid);
-      const buyerSnap = await getDocs(query(collection(db, 'users'), where('uid', '==', order.buyerUid)));
-      if (!buyerSnap.empty) {
-        const buyerData = buyerSnap.docs[0].data();
-        await updateDoc(buyerRef, {
-          balance: (buyerData.balance || 0) + buyerRefundAmount,
-          mainBalance: (buyerData.balance || 0) + buyerRefundAmount
-        });
-      }
+      await runTransaction(db, async (t) => {
+        const orderSnap = await t.get(orderRef);
+        if (!orderSnap.exists()) throw new Error('অর্ডারটি খুঁজে পাওয়া যায়নি।');
+        const liveOrder = orderSnap.data() as any;
+        if (liveOrder.status === 'Refunded' || liveOrder.status === 'Payment Released') {
+          throw new Error('ALREADY_PROCESSED');
+        }
 
-      // Log transaction for buyer credit
-      await addDoc(collection(db, 'transactions'), {
-        id: `tx-esc-refund-${Date.now()}`,
-        userId: order.buyerUid,
-        userName: order.buyerName,
-        memberId: order.buyerMemberId,
-        type: 'deposit',
-        typeLabel: 'নিরাপদ লেনদেন রিফান্ড',
-        amount: buyerRefundAmount,
-        status: 'success',
-        description: `নিরাপদ লেনদেন বুকিং রিফান্ডঃ ডিল বাতিল হওয়ার কারণে পেমেন্ট মেইন ব্যালেন্সে ক্রেডিট করা হয়েছে।`,
-        createdAt: timestamp,
-        paymentMethod: 'Escrow Refund',
-        ...getCachedTransactionSecurityMeta(liveUser)
+        const buyerRef = doc(db, 'users', order.buyerUid);
+        const buyerSnap = await t.get(buyerRef);
+
+        const liveHistory = Array.isArray(liveOrder.statusHistory) ? liveOrder.statusHistory : (order.statusHistory || []);
+        t.update(orderRef, {
+          status: 'Refunded',
+          statusHistory: [
+            ...liveHistory,
+            { status: 'Refunded', timestamp, note: 'লেনদেন বাতিল করা হয়েছে এবং টাকা সম্পূর্ণ ফেরত পাঠানো হয়েছে।' }
+          ]
+        });
+
+        if (buyerSnap.exists()) {
+          const buyerData = buyerSnap.data();
+          const curBuyerBal = getEffectiveBalance(buyerData);
+          const nextBuyerBal = Math.round((curBuyerBal + buyerRefundAmount) * 100) / 100;
+          t.update(buyerRef, {
+            balance: nextBuyerBal,
+            mainBalance: nextBuyerBal,
+            updatedAt: timestamp
+          });
+
+          const txRef = doc(collection(db, 'transactions'));
+          t.set(txRef, {
+            id: `tx-esc-refund-${Date.now()}`,
+            userId: order.buyerUid,
+            userName: order.buyerName,
+            memberId: order.buyerMemberId,
+            type: 'deposit',
+            typeLabel: 'নিরাপদ লেনদেন রিফান্ড',
+            amount: buyerRefundAmount,
+            balanceBefore: curBuyerBal,
+            balanceAfter: nextBuyerBal,
+            postBalance: nextBuyerBal,
+            status: 'success',
+            description: `নিরাপদ লেনদেন বুকিং রিফান্ডঃ ডিল বাতিল হওয়ার কারণে পেমেন্ট মেইন ব্যালেন্সে ক্রেডিট করা হয়েছে।`,
+            createdAt: timestamp,
+            paymentMethod: 'Escrow Refund',
+            ...getCachedTransactionSecurityMeta(liveUser)
+          });
+        }
       });
 
       setVoucherData({

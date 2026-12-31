@@ -1012,66 +1012,77 @@ return (
                   return;
                 }
 
-                const currentBal = Number(targetUser.balance !== undefined ? targetUser.balance : (targetUser as any).mainBalance) || Number((targetUser as any).mainBalance) || 0;
-                let finalBal = currentBal;
-                let txType = 'deposit';
-                let txLabel = 'ক্যাশ ভাউচার যোগ';
-                let paymentMethod = 'Software Banker Voucher';
-                let description = '';
-                let notifTitle = '';
-                let notifBody = '';
+                const voucherTxResult = await runTransaction(db, async (tx) => {
+                  const uRef = doc(db, 'users', targetUser.uid);
+                  const uSnap = await tx.get(uRef);
+                  if (!uSnap.exists()) {
+                    throw new Error('সদস্যের অ্যাকাউন্ট ডাটাবেজে পাওয়া যায়নি!');
+                  }
+                  const freshData = uSnap.data() as any;
+                  const currentBal = Number(freshData.balance !== undefined ? freshData.balance : (freshData.mainBalance ?? 0)) || 0;
 
-                if (flowDirection === 'debit') {
-                  finalBal = Math.max(0, currentBal - amount);
-                  txType = 'withdraw';
-                  txLabel = 'ক্যাশ ভাউচার কর্তন';
-                  paymentMethod = 'Software Banker Debit Voucher';
-                  description = `এডমিন প্যানেল কর্তৃক ম্যানুয়াল ডেবিট ভাউচার চার্জ কর্তন। সমন্বয় নোট: ${note}। পূর্বের ব্যালেন্সঃ ৳${currentBal} | নতুন ব্যালেন্সঃ ৳${finalBal}।`;
-                  notifTitle = '⚠️ ভাউচার অনুযায়ী ব্যালেন্স বিয়োগ করা হয়েছে';
-                  notifBody = `আপনার ওয়ালেট থেকে ৳${amount.toLocaleString('bn-BD')} টাকা সমন্বয়/কর্তন করা হয়েছে। বর্তমান নতুন ব্যালেন্স ৳${finalBal.toLocaleString('bn-BD')} টাকা।${note ? `\n\nসমন্বয় নোট: ${note}` : ''}`;
-                } else {
-                  finalBal = currentBal + amount;
-                  txType = 'deposit';
-                  txLabel = 'ক্যাশ ভাউচার যোগ';
-                  paymentMethod = 'Software Banker Credit Voucher';
-                  description = `এডমিন প্যানেল কর্তৃক ম্যানুয়াল ক্রেডিট ভাউচার ক্যাশ যোগ। সমন্বয় নোট: ${note}। পূর্বের ব্যালেন্সঃ ৳${currentBal} | নতুন ব্যালেন্সঃ ৳${finalBal}।`;
-                  notifTitle = '🟢 ওয়ালেটে ভাউচার ক্যাশ ব্যালেন্স যোগ হয়েছে!';
-                  notifBody = `আপনার ওয়ালেটে ৳${amount.toLocaleString('bn-BD')} টাকা ক্যাশ জমা ভাউচার যুক্ত করা হয়েছে। বর্তমান নতুন ব্যালেন্স ৳${finalBal.toLocaleString('bn-BD')} টাকা।${note ? `\n\nসমন্বয় নোট: ${note}` : ''}`;
-                }
+                  if (flowDirection === 'debit' && currentBal < amount) {
+                    throw new Error(`সদস্যের বর্তমান ব্যালেন্স ৳${currentBal.toLocaleString('bn-BD')} টাকা — ৳${amount.toLocaleString('bn-BD')} টাকা কর্তন করা যাবে না!`);
+                  }
 
-                await updateDoc(doc(db, 'users', targetUser.uid), { balance: finalBal, mainBalance: finalBal });
+                  const finalBal = flowDirection === 'debit'
+                    ? Number((currentBal - amount).toFixed(2))
+                    : Number((currentBal + amount).toFixed(2));
+                  const txType = flowDirection === 'debit' ? 'withdraw' : 'deposit';
+                  const txLabel = flowDirection === 'debit' ? 'ক্যাশ ভাউচার কর্তন' : 'ক্যাশ ভাউচার যোগ';
+                  const paymentMethod = flowDirection === 'debit' ? 'Software Banker Debit Voucher' : 'Software Banker Credit Voucher';
+                  const description = flowDirection === 'debit'
+                    ? `এডমিন প্যানেল কর্তৃক ম্যানুয়াল ডেবিট ভাউচার চার্জ কর্তন। সমন্বয় নোট: ${note}। পূর্বের ব্যালেন্সঃ ৳${currentBal} | নতুন ব্যালেন্সঃ ৳${finalBal}।`
+                    : `এডমিন প্যানেল কর্তৃক ম্যানুয়াল ক্রেডিট ভাউচার ক্যাশ যোগ। সমন্বয় নোট: ${note}। পূর্বের ব্যালেন্সঃ ৳${currentBal} | নতুন ব্যালেন্সঃ ৳${finalBal}।`;
+                  const notifTitle = flowDirection === 'debit'
+                    ? '⚠️ ভাউচার অনুযায়ী ব্যালেন্স বিয়োগ করা হয়েছে'
+                    : '🟢 ওয়ালেটে ভাউচার ক্যাশ ব্যালেন্স যোগ হয়েছে!';
+                  const notifBody = flowDirection === 'debit'
+                    ? `আপনার ওয়ালেট থেকে ৳${amount.toLocaleString('bn-BD')} টাকা সমন্বয়/কর্তন করা হয়েছে। বর্তমান নতুন ব্যালেন্স ৳${finalBal.toLocaleString('bn-BD')} টাকা।${note ? `\n\nসমন্বয় নোট: ${note}` : ''}`
+                    : `আপনার ওয়ালেটে ৳${amount.toLocaleString('bn-BD')} টাকা ক্যাশ জমা ভাউচার যুক্ত করা হয়েছে। বর্তমান নতুন ব্যালেন্স ৳${finalBal.toLocaleString('bn-BD')} টাকা।${note ? `\n\nসমন্বয় নোট: ${note}` : ''}`;
 
-                const txId = `tx-voucher-${targetUser.uid}-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
-                await setDoc(doc(db, 'transactions', txId), {
-                  id: txId,
-                  userId: targetUser.uid,
-                  userName: targetUser.name,
-                  memberId: targetUser.memberId,
-                  type: txType,
-                  typeLabel: txLabel,
-                  amount: amount,
-                  status: 'success',
-                  createdAt: new Date().toISOString(),
-                  paymentMethod: paymentMethod,
-                  description: description
+                  const nowIso = new Date().toISOString();
+                  tx.update(uRef, { balance: finalBal, mainBalance: finalBal, updatedAt: nowIso });
+
+                  const txId = `tx-voucher-${targetUser.uid}-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+                  tx.set(doc(db, 'transactions', txId), {
+                    id: txId,
+                    userId: targetUser.uid,
+                    userName: freshData.name || targetUser.name,
+                    memberId: freshData.memberId || targetUser.memberId,
+                    type: txType,
+                    typeLabel: txLabel,
+                    amount: amount,
+                    balanceBefore: currentBal,
+                    balanceAfter: finalBal,
+                    postBalance: finalBal,
+                    status: 'success',
+                    isApproved: true,
+                    createdAt: nowIso,
+                    paymentMethod: paymentMethod,
+                    description: description
+                  });
+
+                  const notifId = `notif-voucher-${targetUser.uid}-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+                  tx.set(doc(db, 'user_notifications', notifId), {
+                    id: notifId,
+                    userId: targetUser.uid,
+                    memberId: freshData.memberId || targetUser.memberId,
+                    title: notifTitle,
+                    body: notifBody,
+                    message: notifBody,
+                    category: flowDirection === 'credit' ? 'deposit' : 'withdraw',
+                    type: flowDirection === 'credit' ? 'deposit' : 'withdraw',
+                    amount: amount,
+                    isPersonal: true,
+                    read: false,
+                    createdAt: nowIso
+                  });
+
+                  return { finalBal };
                 });
 
-                const notifId = `notif-voucher-${targetUser.uid}-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
-                await setDoc(doc(db, 'user_notifications', notifId), {
-                  id: notifId,
-                  userId: targetUser.uid,
-                  memberId: targetUser.memberId,
-                  title: notifTitle,
-                  body: notifBody,
-                  category: flowDirection === 'credit' ? 'deposit' : 'withdraw',
-                  type: flowDirection === 'credit' ? 'deposit' : 'withdraw',
-                  amount: amount,
-                  isPersonal: true,
-                  read: false,
-                  createdAt: new Date().toISOString()
-                });
-
-                alert(`সফলভাবে সদস্য ${targetUser.name}-এর ব্যালেন্স সমন্বয় সম্পন্ন হয়েছে।`);
+                alert(`সফলভাবে সদস্য ${targetUser.name}-এর ব্যালেন্স সমন্বয় সম্পন্ন হয়েছে (নতুন ব্যালেন্স: ৳${voucherTxResult.finalBal.toLocaleString('bn-BD')})।`);
                 e.currentTarget.reset();
               } catch (err) {
                 console.error("Error processing banker voucher:", err);
@@ -1267,63 +1278,72 @@ return (
                   return;
                 }
 
-                const currentBal = targetUser.balance || 0;
-                let finalBal = currentBal;
-                let txType = 'deposit';
-                let txLabel = 'অ্যাডমিন বোনাস';
-                let paymentMethod = 'Software Admin Bonus';
-                let description = '';
-                let notifTitle = '';
-                let notifBody = '';
+                await runTransaction(db, async (tx) => {
+                  const uRef = doc(db, 'users', targetUser.uid);
+                  const uSnap = await tx.get(uRef);
+                  if (!uSnap.exists()) {
+                    throw new Error('সদস্যের অ্যাকাউন্ট ডাটাবেজে পাওয়া যায়নি!');
+                  }
+                  const freshData = uSnap.data() as any;
+                  const currentBal = Number(freshData.balance !== undefined ? freshData.balance : (freshData.mainBalance ?? 0)) || 0;
 
-                if (actionType === 'deduct') {
-                  finalBal = Math.max(0, currentBal - amount);
-                  txType = 'withdraw';
-                  txLabel = 'অ্যাডমিন চার্জ কর্তন';
-                  paymentMethod = 'Software Admin Debit';
-                  description = `এডমিন প্যানেল কর্তৃক বিশেষ চার্জ কর্তন। কর্তন নোট: ${reason}। পূর্বের ব্যালেন্সঃ ৳${currentBal} | নতুন ব্যালেন্সঃ ৳${finalBal}।`;
-                  notifTitle = '⚠️ অ্যাকাউন্ট থেকে টাকা কেটে নেওয়া হয়েছে';
-                  notifBody = `আপনার পূর্বে ওয়ালেট ব্যালেন্স ছিল ৳${currentBal.toLocaleString('bn-BD')} টাকা। বর্তমান -৳${amount.toLocaleString('bn-BD')} টাকা কর্তন করায় আপনার সর্বমোট নতুন ব্যালেন্স ৳${finalBal.toLocaleString('bn-BD')} টাকা।${reason ? `\n\nকারণ/নোট: ${reason}` : ''}`;
-                } else {
-                  finalBal = currentBal + amount;
-                  txType = 'deposit';
-                  txLabel = 'অ্যাডমিন বোনাস';
-                  paymentMethod = 'Software Admin Bonus';
-                  description = `এডমিন প্যানেল কর্তৃক বিশেষ বোনাস প্রদান। বোনাস নোট: ${reason}। পূর্বের ব্যালেন্সঃ ৳${currentBal} | নতুন ব্যালেন্সঃ ৳${finalBal}।`;
-                  notifTitle = '🎉 বিশেষ বোনাস ব্যালেন্স যুক্ত হয়েছে!';
-                  notifBody = `আপনার পূর্বে ওয়ালেট ব্যালেন্স ছিল ৳${currentBal.toLocaleString('bn-BD')} টাকা। বর্তমান +৳${amount.toLocaleString('bn-BD')} টাকা বোনাস প্রদান করায় আপনার সর্বমোট নতুন ব্যালেন্স ৳${finalBal.toLocaleString('bn-BD')} টাকা।${reason ? `\n\nবোনাস নোট: ${reason}` : ''}`;
-                }
+                  if (actionType === 'deduct' && currentBal < amount) {
+                    throw new Error(`সদস্যের বর্তমান ব্যালেন্স ৳${currentBal.toLocaleString('bn-BD')} টাকা — ৳${amount.toLocaleString('bn-BD')} টাকা কর্তন করা যাবে না!`);
+                  }
 
-                // Update Firestore balance
-                await updateDoc(doc(db, 'users', targetUser.uid), { balance: finalBal, mainBalance: finalBal });
+                  const finalBal = actionType === 'deduct'
+                    ? Number((currentBal - amount).toFixed(2))
+                    : Number((currentBal + amount).toFixed(2));
+                  const txType = actionType === 'deduct' ? 'withdraw' : 'deposit';
+                  const txLabel = actionType === 'deduct' ? 'অ্যাডমিন চার্জ কর্তন' : 'অ্যাডমিন বোনাস';
+                  const paymentMethod = actionType === 'deduct' ? 'Software Admin Debit' : 'Software Admin Bonus';
+                  const description = actionType === 'deduct'
+                    ? `এডমিন প্যানেল কর্তৃক বিশেষ চার্জ কর্তন। কর্তন নোট: ${reason}। পূর্বের ব্যালেন্সঃ ৳${currentBal} | নতুন ব্যালেন্সঃ ৳${finalBal}।`
+                    : `এডমিন প্যানেল কর্তৃক বিশেষ বোনাস প্রদান। বোনাস নোট: ${reason}। পূর্বের ব্যালেন্সঃ ৳${currentBal} | নতুন ব্যালেন্সঃ ৳${finalBal}।`;
+                  const notifTitle = actionType === 'deduct'
+                    ? '⚠️ অ্যাকাউন্ট থেকে টাকা কেটে নেওয়া হয়েছে'
+                    : '🎉 বিশেষ বোনাস ব্যালেন্স যুক্ত হয়েছে!';
+                  const notifBody = actionType === 'deduct'
+                    ? `আপনার পূর্বে ওয়ালেট ব্যালেন্স ছিল ৳${currentBal.toLocaleString('bn-BD')} টাকা। বর্তমান -৳${amount.toLocaleString('bn-BD')} টাকা কর্তন করায় আপনার সর্বমোট নতুন ব্যালেন্স ৳${finalBal.toLocaleString('bn-BD')} টাকা।${reason ? `\n\nকারণ/নোট: ${reason}` : ''}`
+                    : `আপনার পূর্বে ওয়ালেট ব্যালেন্স ছিল ৳${currentBal.toLocaleString('bn-BD')} টাকা। বর্তমান +৳${amount.toLocaleString('bn-BD')} টাকা বোনাস প্রদান করায় আপনার সর্বমোট নতুন ব্যালেন্স ৳${finalBal.toLocaleString('bn-BD')} টাকা।${reason ? `\n\nবোনাস নোট: ${reason}` : ''}`;
 
-                // Create Transaction Log
-                await addDoc(collection(db, 'transactions'), {
-                  id: `tx-${actionType}-${Date.now()}`,
-                  userId: targetUser.uid,
-                  userName: targetUser.name,
-                  memberId: targetUser.memberId,
-                  type: txType,
-                  typeLabel: txLabel,
-                  amount: amount,
-                  status: 'success',
-                  createdAt: new Date().toISOString(),
-                  paymentMethod: paymentMethod,
-                  description: description
-                });
+                  const nowIso = new Date().toISOString();
+                  tx.update(uRef, { balance: finalBal, mainBalance: finalBal, updatedAt: nowIso });
 
-                // Send Real-time Push Notification
-                await addDoc(collection(db, 'user_notifications'), {
-                  userId: targetUser.uid,
-                  memberId: targetUser.memberId,
-                  title: notifTitle,
-                  body: notifBody,
-                  category: actionType === 'add' ? 'bonus' : 'fine',
-                  type: actionType === 'add' ? 'bonus' : 'fine',
-                  amount: amount,
-                  isPersonal: true,
-                  read: false,
-                  createdAt: new Date().toISOString()
+                  const txRef = doc(db, 'transactions', `tx-${actionType}-${targetUser.uid}-${Date.now()}-${Math.floor(Math.random() * 1000)}`);
+                  tx.set(txRef, {
+                    id: txRef.id,
+                    userId: targetUser.uid,
+                    userName: freshData.name || targetUser.name,
+                    memberId: freshData.memberId || targetUser.memberId,
+                    type: txType,
+                    typeLabel: txLabel,
+                    amount: amount,
+                    balanceBefore: currentBal,
+                    balanceAfter: finalBal,
+                    postBalance: finalBal,
+                    status: 'success',
+                    isApproved: true,
+                    createdAt: nowIso,
+                    paymentMethod: paymentMethod,
+                    description: description
+                  });
+
+                  const notifRef = doc(collection(db, 'user_notifications'));
+                  tx.set(notifRef, {
+                    id: notifRef.id,
+                    userId: targetUser.uid,
+                    memberId: freshData.memberId || targetUser.memberId,
+                    title: notifTitle,
+                    body: notifBody,
+                    message: notifBody,
+                    category: actionType === 'deduct' ? 'fine' : 'bonus',
+                    type: actionType === 'deduct' ? 'fine' : 'bonus',
+                    amount: amount,
+                    isPersonal: true,
+                    read: false,
+                    createdAt: nowIso
+                  });
                 });
 
                 if (actionType === 'deduct') {

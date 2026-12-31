@@ -121,13 +121,17 @@ export async function sendEmailOtpDirect(options: SendOtpOptions): Promise<SendO
     ])
   );
 
+  let lastServerError = '';
+
   for (const url of candidateUrls) {
     try {
       if (typeof (window as any)?.Capacitor !== 'undefined' && CapacitorHttp?.post) {
         const res = await CapacitorHttp.post({
           url,
           headers: { 'Content-Type': 'application/json' },
-          data: payload
+          data: payload,
+          connectTimeout: 10000,
+          readTimeout: 12000
         });
         if (res.status === 429) {
           return {
@@ -152,6 +156,9 @@ export async function sendEmailOtpDirect(options: SendOtpOptions): Promise<SendO
             nextAllowedAt: Number(res.data?.nextAllowedAt) || 0
           };
         }
+        if (res.data?.error && typeof res.data.error === 'string') {
+          lastServerError = res.data.error;
+        }
       }
     } catch (capErr) {
       if (import.meta.env.DEV) {
@@ -159,11 +166,14 @@ export async function sendEmailOtpDirect(options: SendOtpOptions): Promise<SendO
       }
     }
 
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 12000);
     try {
       const res = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
+        body: JSON.stringify(payload),
+        signal: controller.signal
       });
       const data = await res.json().catch(() => null);
       if (res.status === 429) {
@@ -189,14 +199,24 @@ export async function sendEmailOtpDirect(options: SendOtpOptions): Promise<SendO
           nextAllowedAt: Number(data?.nextAllowedAt) || 0
         };
       }
-    } catch (fetchErr) {
+      if (data?.error && typeof data.error === 'string') {
+        lastServerError = data.error;
+      } else if (res.status >= 500 && !lastServerError) {
+        lastServerError = `সার্ভারে সাময়িক ত্রুটি হয়েছে (HTTP ${res.status})।`;
+      }
+    } catch (fetchErr: any) {
+      if (fetchErr?.name === 'AbortError' && !lastServerError) {
+        lastServerError = 'সার্ভার থেকে উত্তর আসতে দেরি হচ্ছে (টাইমআউট)। অনুগ্রহ করে আবার চেষ্টা করুন।';
+      }
       if (import.meta.env.DEV) {
         console.warn('[Fetch Backend OTP Warning]:', fetchErr);
       }
+    } finally {
+      clearTimeout(timeoutId);
     }
   }
 
-  return { success: false, deliveredTo: '', error: 'ওটিপি পাঠাতে সমস্যা হয়েছে।' };
+  return { success: false, deliveredTo: '', error: lastServerError || 'ওটিপি পাঠাতে সমস্যা হয়েছে।' };
 }
 
 /**
@@ -256,7 +276,9 @@ export async function verifyEmailOtpUniversal(
         const capRes = await CapacitorHttp.post({
           url,
           headers: { 'Content-Type': 'application/json' },
-          data: verifyPayload
+          data: verifyPayload,
+          connectTimeout: 10000,
+          readTimeout: 12000
         });
         status = Number(capRes.status) || 0;
         verifyData = capRes.data;
@@ -266,16 +288,21 @@ export async function verifyEmailOtpUniversal(
     }
 
     if (!verifyData) {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 12000);
       try {
         const verifyRes = await fetch(url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(verifyPayload)
+          body: JSON.stringify(verifyPayload),
+          signal: controller.signal
         });
         status = verifyRes.status;
         verifyData = await verifyRes.json().catch(() => null);
       } catch {
         // Try next candidate URL or fall through to Firestore email_otps
+      } finally {
+        clearTimeout(timeoutId);
       }
     }
 

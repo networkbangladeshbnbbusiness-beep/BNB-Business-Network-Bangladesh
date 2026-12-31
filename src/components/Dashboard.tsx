@@ -3574,60 +3574,74 @@ export const Dashboard = React.memo(function Dashboard({
   const executeJoinSafeDeal = async (dealId: string, dealTitle: string, dealPrice: number, qty: number) => {
     setLoading(true);
     try {
-      const totalAmount = dealPrice * qty;
-      const currentBalance = liveUser.balance || 0;
-
-      if (currentBalance < totalAmount) {
-        alert(`আপনার পর্যাপ্ত ব্যালেন্স নেই! মোট প্রয়োজন ৳${totalAmount.toLocaleString("bn-BD")} BDT, কিন্তু আপনার মেইন ব্যালেন্স ৳${currentBalance.toLocaleString("bn-BD")} BDT।`);
-        setLoading(false);
-        return;
-      }
-
+      const totalAmount = Math.round(dealPrice * qty * 100) / 100;
+      const nowIso = new Date().toISOString();
       const userRef = doc(db, "users", liveUser.uid);
-      await updateDoc(userRef, {
-        balance: currentBalance - totalAmount
-      });
+      const orderRef = doc(collection(db, "safe_deal_orders"));
+      const txRef = doc(collection(db, "transactions"));
 
-      const orderRef = await addDoc(collection(db, "safe_deal_orders"), {
-        buyerUid: liveUser.uid,
-        buyerName: liveUser.name,
-        buyerMemberId: liveUser.memberId,
-        buyerPhone: liveUser.phone,
-        dealId: dealId,
-        dealTitle: dealTitle,
-        pricePerItem: dealPrice,
-        quantity: qty,
-        totalAmount: totalAmount,
-        status: "Payment Held",
-        createdAt: new Date().toISOString(),
-        courierName: "",
-        trackingNumber: "",
-        shipmentDate: "",
-        statusHistory: [{
+      await runTransaction(db, async (t) => {
+        const uSnap = await t.get(userRef);
+        if (!uSnap.exists()) throw new Error("ব্যবহারকারীর তথ্য পাওয়া যায়নি।");
+        const uData = uSnap.data();
+        const liveBal = getEffectiveBalance(uData);
+        if (liveBal < totalAmount) {
+          throw new Error(`INSUFFICIENT_BALANCE:${liveBal}`);
+        }
+        const nextBal = Math.round((liveBal - totalAmount) * 100) / 100;
+        t.update(userRef, {
+          balance: nextBal,
+          mainBalance: nextBal,
+          updatedAt: nowIso
+        });
+        t.set(orderRef, {
+          buyerUid: liveUser.uid,
+          buyerName: liveUser.name,
+          buyerMemberId: liveUser.memberId,
+          buyerPhone: liveUser.phone,
+          dealId: dealId,
+          dealTitle: dealTitle,
+          pricePerItem: dealPrice,
+          quantity: qty,
+          totalAmount: totalAmount,
           status: "Payment Held",
-          timestamp: new Date().toISOString(),
-          note: "ক্রেতা মেইন ব্যালেন্স দিয়ে নিরাপদ লেনদেন শুরু করেছেন। টাকা সাময়িকভাবে এসক্রো সুরক্ষিত ওয়ালেটে হোল্ড করা হয়েছে।"
-        }]
-      });
-
-      await addDoc(collection(db, "transactions"), {
-        id: `tx-esc-held-${Date.now()}`,
-        userId: liveUser.uid,
-        userName: liveUser.name,
-        memberId: liveUser.memberId,
-        type: "fee_payment",
-        typeLabel: "নিরাপদ লেনদেন হোল্ড",
-        amount: totalAmount,
-        status: "success",
-        description: `নিরাপদ ডিল ফান্ড বুকিং: ${dealTitle} (আইডি: ${orderRef.id.substring(0, 8)})`,
-        createdAt: new Date().toISOString()
+          createdAt: nowIso,
+          courierName: "",
+          trackingNumber: "",
+          shipmentDate: "",
+          statusHistory: [{
+            status: "Payment Held",
+            timestamp: nowIso,
+            note: "ক্রেতা মেইন ব্যালেন্স দিয়ে নিরাপদ লেনদেন শুরু করেছেন। টাকা সাময়িকভাবে এসক্রো সুরক্ষিত ওয়ালেটে হোল্ড করা হয়েছে।"
+          }]
+        });
+        t.set(txRef, {
+          id: `tx-esc-held-${Date.now()}`,
+          userId: liveUser.uid,
+          userName: liveUser.name,
+          memberId: liveUser.memberId,
+          type: "fee_payment",
+          typeLabel: "নিরাপদ লেনদেন হোল্ড",
+          amount: totalAmount,
+          balanceBefore: liveBal,
+          balanceAfter: nextBal,
+          postBalance: nextBal,
+          status: "success",
+          description: `নিরাপদ ডিল ফান্ড বুকিং: ${dealTitle} (আইডি: ${orderRef.id.substring(0, 8)})`,
+          createdAt: nowIso
+        });
       });
 
       alert("আপনার অর্ডারটি সফলভাবে জমা হয়েছে এবং পেমেন্ট হোল্ড করা হয়েছে।");
       syncLiveProfile();
     } catch (e: any) {
       console.error(e);
-      alert("অর্ডার সম্পন্ন করতে সমস্যা হয়েছে। দয়া করে আবার চেষ্টা করুন।");
+      if (String(e?.message || '').startsWith('INSUFFICIENT_BALANCE:')) {
+        const liveBal = Number(String(e.message).split(':')[1] || 0);
+        alert(`আপনার পর্যাপ্ত ব্যালেন্স নেই! মোট প্রয়োজন ৳${(dealPrice * qty).toLocaleString("bn-BD")} BDT, কিন্তু আপনার মেইন ব্যালেন্স ৳${liveBal.toLocaleString("bn-BD")} BDT।`);
+      } else {
+        alert("অর্ডার সম্পন্ন করতে সমস্যা হয়েছে। দয়া করে আবার চেষ্টা করুন।");
+      }
     } finally {
       setLoading(false);
     }
@@ -3700,32 +3714,49 @@ export const Dashboard = React.memo(function Dashboard({
     try {
       setShopTransferLoading(true);
       const userRef = doc(db, "users", liveUser.uid);
-      await updateDoc(userRef, {
-        balance: (liveUser.balance || 0) - amountNum,
-        mainBalance: (liveUser.balance || 0) - amountNum,
-        superShopBalance: (liveUser.superShopBalance || 0) + amountNum
+      const txRef = doc(collection(db, "transactions"));
+      const nowIso = new Date().toISOString();
+
+      await runTransaction(db, async (t) => {
+        const uSnap = await t.get(userRef);
+        if (!uSnap.exists()) throw new Error('ব্যবহারকারী খুঁজে পাওয়া যায়নি।');
+        const uData = uSnap.data();
+        const liveBal = getEffectiveBalance(uData);
+        if (liveBal < amountNum) {
+          throw new Error('আপনার মেইন ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই।');
+        }
+        const nextBal = Math.round((liveBal - amountNum) * 100) / 100;
+        const nextShopBal = Math.round(((Number(uData.superShopBalance) || 0) + amountNum) * 100) / 100;
+        t.update(userRef, {
+          balance: nextBal,
+          mainBalance: nextBal,
+          superShopBalance: nextShopBal,
+          updatedAt: nowIso
+        });
+        t.set(txRef, {
+          id: `tx-shop-trans-${Date.now()}`,
+          userId: liveUser.uid,
+          userName: liveUser.name,
+          memberId: liveUser.memberId,
+          type: "shop_transfer",
+          typeLabel: "সুপার শপ ফান্ড ট্রান্সফার",
+          amount: amountNum,
+          balanceBefore: liveBal,
+          balanceAfter: nextBal,
+          postBalance: nextBal,
+          status: "success",
+          description: `মেইন ব্যালেন্স থেকে সুপার শপ ব্যালেন্সে ৳ ${amountNum.toLocaleString('en-US')} ফান্ড স্থানান্তরিত করা হয়েছে।`,
+          createdAt: nowIso
+        });
       });
-      
-      await addDoc(collection(db, "transactions"), {
-        id: `tx-shop-trans-${Date.now()}`,
-        userId: liveUser.uid,
-        userName: liveUser.name,
-        memberId: liveUser.memberId,
-        type: "shop_transfer",
-        typeLabel: "সুপার শপ ফান্ড ট্রান্সফার",
-        amount: amountNum,
-        status: "success",
-        description: `মেইন ব্যালেন্স থেকে সুপার শপ ব্যালেন্সে ৳ ${amountNum.toLocaleString('en-US')} ফান্ড স্থানান্তরিত করা হয়েছে।`,
-        createdAt: new Date().toISOString()
-      });
-      
+
       setShopTransferSucc('ফান্ড সফলভাবে স্থানান্তরিত হয়েছে!');
       setShopTransferAmount('');
       setShopTransferPin('');
       syncLiveProfile();
     } catch (err: any) {
       console.error(err);
-      setShopTransferErr('স্থানান্তর প্রক্রিয়াটি সম্পন্ন করা যায়নি।');
+      setShopTransferErr(err?.message || 'স্থানান্তর প্রক্রিয়াটি সম্পন্ন করা যায়নি।');
     } finally {
       setShopTransferLoading(false);
     }
@@ -3733,36 +3764,56 @@ export const Dashboard = React.memo(function Dashboard({
 
   const executeBuyPremiumSafi = async (itemName: string, itemPrice: number) => {
     if (!liveUser) return;
-    if (itemPrice > (liveUser.balance || 0)) {
+    if (itemPrice > getEffectiveBalance(liveUser)) {
       alert("আপনার মেইন ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই।");
       return;
     }
     try {
       setLoading(true);
       const userRef = doc(db, "users", liveUser.uid);
-      await updateDoc(userRef, {
-        balance: (liveUser.balance || 0) - itemPrice,
-        mainBalance: (liveUser.balance || 0) - itemPrice
+      const txRef = doc(collection(db, "transactions"));
+      const nowIso = new Date().toISOString();
+
+      await runTransaction(db, async (t) => {
+        const uSnap = await t.get(userRef);
+        if (!uSnap.exists()) throw new Error("ব্যবহারকারীর তথ্য পাওয়া যায়নি।");
+        const uData = uSnap.data();
+        const liveBal = getEffectiveBalance(uData);
+        if (liveBal < itemPrice) {
+          throw new Error("INSUFFICIENT_BALANCE");
+        }
+        const nextBal = Math.round((liveBal - itemPrice) * 100) / 100;
+        t.update(userRef, {
+          balance: nextBal,
+          mainBalance: nextBal,
+          updatedAt: nowIso
+        });
+        t.set(txRef, {
+          id: `tx-safi-${Date.now()}`,
+          userId: liveUser.uid,
+          userName: liveUser.name,
+          memberId: liveUser.memberId,
+          type: "safi_purchase",
+          typeLabel: "সাফি খাঁটি পণ্য ক্রয়",
+          amount: itemPrice,
+          balanceBefore: liveBal,
+          balanceAfter: nextBal,
+          postBalance: nextBal,
+          status: "success",
+          description: `সাফি প্রিমিয়াম শপ অর্ডারঃ ${itemName} (পেমেন্ট সম্পন্ন)`,
+          createdAt: nowIso
+        });
       });
-      
-      await addDoc(collection(db, "transactions"), {
-        id: `tx-safi-${Date.now()}`,
-        userId: liveUser.uid,
-        userName: liveUser.name,
-        memberId: liveUser.memberId,
-        type: "safi_purchase",
-        typeLabel: "সাফি খাঁটি পণ্য ক্রয়",
-        amount: itemPrice,
-        status: "success",
-        description: `সাফি প্রিমিয়াম শপ অর্ডারঃ ${itemName} (পেমেন্ট সম্পন্ন)`,
-        createdAt: new Date().toISOString()
-      });
-      
+
       alert(`🎉 অভিনন্দন! "${itemName}" পণ্যটির ক্রয় অর্ডার সফল হয়েছে। আমাদের প্রতিনিধি শীঘ্রই আপনার ঠিকানায় ডেলিভারি করবে।`);
       syncLiveProfile();
     } catch (err: any) {
       console.error(err);
-      alert("অর্ডার প্রক্রিয়াটি সম্পন্ন করা সম্ভব হয়নি।");
+      if (err?.message === 'INSUFFICIENT_BALANCE') {
+        alert("আপনার মেইন ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই।");
+      } else {
+        alert("অর্ডার প্রক্রিয়াটি সম্পন্ন করা সম্ভব হয়নি।");
+      }
     } finally {
       setLoading(false);
     }
@@ -3885,30 +3936,62 @@ export const Dashboard = React.memo(function Dashboard({
     
     try {
       setLoading(true);
-      
+      const nowIso = new Date().toISOString();
+
       if (qardDonationPayMethod === 'balance') {
         const userRef = doc(db, "users", liveUser.uid);
-        await updateDoc(userRef, {
-          balance: (liveUser.balance || 0) - amountNum
+        const txRef = doc(collection(db, "transactions"));
+        await runTransaction(db, async (t) => {
+          const uSnap = await t.get(userRef);
+          if (!uSnap.exists()) throw new Error("ব্যবহারকারীর তথ্য পাওয়া যায়নি।");
+          const uData = uSnap.data();
+          const liveBal = getEffectiveBalance(uData);
+          if (liveBal < amountNum) {
+            throw new Error("INSUFFICIENT_BALANCE");
+          }
+          const nextBal = Math.round((liveBal - amountNum) * 100) / 100;
+          t.update(userRef, {
+            balance: nextBal,
+            mainBalance: nextBal,
+            updatedAt: nowIso
+          });
+          t.set(txRef, {
+            id: `tx-qard-don-${Date.now()}`,
+            userId: liveUser.uid,
+            userName: liveUser.name,
+            memberId: liveUser.memberId,
+            type: "qard_donation",
+            typeLabel: "হাসানাত তহবিল অনুদান",
+            amount: amountNum,
+            balanceBefore: liveBal,
+            balanceAfter: nextBal,
+            postBalance: nextBal,
+            status: "success",
+            payMethod: qardDonationPayMethod,
+            txId: qardDonationTxId || "",
+            purpose: qardDonationPurpose,
+            createdAt: nowIso,
+            description: `হাসানাত তহবিলে ৳ ${amountNum.toLocaleString('en-US')} অনুদান প্রদান (মেইন ওয়ালেট)`
+          });
+        });
+      } else {
+        // Save donation as transaction
+        await addDoc(collection(db, "transactions"), {
+          id: `tx-qard-don-${Date.now()}`,
+          userId: liveUser.uid,
+          userName: liveUser.name,
+          memberId: liveUser.memberId,
+          type: "qard_donation",
+          typeLabel: "হাসানাত তহবিল অনুদান",
+          amount: amountNum,
+          status: "success",
+          payMethod: qardDonationPayMethod,
+          txId: qardDonationTxId || "",
+          purpose: qardDonationPurpose,
+          createdAt: nowIso,
+          description: `হাসানাত তহবিলে ৳ ${amountNum.toLocaleString('en-US')} অনুদান প্রদান (ম্যানুয়াল ডিপোজিট)`
         });
       }
-      
-      // Save donation as transaction
-      await addDoc(collection(db, "transactions"), {
-        id: `tx-qard-don-${Date.now()}`,
-        userId: liveUser.uid,
-        userName: liveUser.name,
-        memberId: liveUser.memberId,
-        type: "qard_donation",
-        typeLabel: "হাসানাত তহবিল অনুদান",
-        amount: amountNum,
-        status: "success",
-        payMethod: qardDonationPayMethod,
-        txId: qardDonationTxId || "",
-        purpose: qardDonationPurpose,
-        createdAt: new Date().toISOString(),
-        description: `হাসানাত তহবিলে ৳ ${amountNum.toLocaleString('en-US')} অনুদান প্রদান (${qardDonationPayMethod === 'balance' ? 'মেইন ওয়ালেট' : 'ম্যানুয়াল ডিপোজিট'})`
-      });
       
       alert("হাসানাত তহবিলে আপনার অনুদানটি সফলভাবে জমা হয়েছে। আল্লাহ আপনাকে উত্তম প্রতিদান দান করুন। আমীন।");
       

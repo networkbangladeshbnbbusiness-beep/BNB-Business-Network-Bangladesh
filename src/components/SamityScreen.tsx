@@ -654,6 +654,8 @@ export const SamityScreen = React.memo(function SamityScreen({
         phone: formattedPhone,
         normalizedPhone: normPhone,
         memberId: newMemberId,
+        ...(nextSerial ? { serialNumber: nextSerial } : {}),
+        memberIdLocked: true,
         pin: '', // Empty PIN - member sets PIN upon first login
         pinSet: false,
         isPendingPin: true,

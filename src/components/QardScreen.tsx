@@ -2732,35 +2732,39 @@ BNB Business Co-operative Welfare Fund
       const txRef = doc(db, 'transactions', tx?.docId || txId);
       
       if (action === 'approve') {
-        // Approve transaction status
-        await updateDoc(txRef, { status: 'success' });
-        
-        // If it was a loan request, trigger loan disbursement and insert the actual disbursement tx and credit user's main wallet balance!
         if (txType === 'qard_loan_request') {
-          // Double verify pool limits
           const availablePool = qardTotalFund - qardActiveLoansAmount;
           if (txAmount > availablePool) {
-            alert('ফান্ডে পর্যান্ত ব্যালেন্স নেই!');
+            alert('ফান্ডে পর্যাপ্ত ব্যালেন্স নেই!');
             setLoading(false);
             return;
           }
 
-          // Credit borrower's main wallet balance and update due loan status atomically
           const borrowerRef = doc(db, 'users', txUserId);
           let borrowerData: any = null;
+          let preBal = 0;
+          let postBal = 0;
           await runTransaction(db, async (t) => {
+            const txSnap = await t.get(txRef);
+            if (!txSnap.exists()) throw new Error('আবেদন পাওয়া যায়নি।');
+            const txData = txSnap.data();
+            if (txData.status === 'success' || txData.status === 'failed' || txData.status === 'rejected') {
+              throw new Error('এই আবেদনটি ইতিপূর্বে প্রসেস করা হয়েছে।');
+            }
             const bSnap = await t.get(borrowerRef);
-            if (!bSnap.exists()) return;
+            if (!bSnap.exists()) throw new Error('সদস্যের তথ্য পাওয়া যায়নি।');
             borrowerData = bSnap.data();
-            const currentBal = getEffectiveBalance(borrowerData);
+            preBal = getEffectiveBalance(borrowerData);
+            postBal = Math.round((preBal + txAmount) * 100) / 100;
+            t.update(txRef, { status: 'success', approvedAt: new Date().toISOString() });
             t.update(borrowerRef, {
-              balance: currentBal + txAmount,
-              mainBalance: currentBal + txAmount,
-              dueLoan: txAmount
+              balance: postBal,
+              mainBalance: postBal,
+              dueLoan: Math.round(((Number(borrowerData.dueLoan) || 0) + txAmount) * 100) / 100,
+              updatedAt: new Date().toISOString()
             });
           });
 
-          // Insert actual disbursement transaction
           await addDoc(collection(db, 'transactions'), {
             userId: txUserId,
             userName: borrowerData?.name || 'ঋণ গ্রহীতা',
@@ -2768,26 +2772,37 @@ BNB Business Co-operative Welfare Fund
             type: 'qard_loan_disbursment',
             typeLabel: 'ঋণ বিতরণ সম্পন্ন',
             amount: txAmount,
+            balanceBefore: preBal,
+            balanceAfter: postBal,
+            postBalance: postBal,
             status: 'success',
             description: `সুদমুক্ত ঋণ বিতরণ (অনুমোদিত আবেদন# ${txId.slice(-4)})`,
             createdAt: new Date().toISOString()
           });
-        }
-
-        if (txType === 'qard_withdrawal') {
-          // Credit user's main balance upon donation withdrawal approval atomically
+        } else if (txType === 'qard_withdrawal') {
           const requesterRef = doc(db, 'users', txUserId);
           await runTransaction(db, async (t) => {
+            const txSnap = await t.get(txRef);
+            if (!txSnap.exists()) throw new Error('আবেদন পাওয়া যায়নি।');
+            const txData = txSnap.data();
+            if (txData.status === 'success' || txData.status === 'failed' || txData.status === 'rejected') {
+              throw new Error('এই আবেদনটি ইতিপূর্বে প্রসেস করা হয়েছে।');
+            }
             const rSnap = await t.get(requesterRef);
-            if (!rSnap.exists()) return;
+            if (!rSnap.exists()) throw new Error('সদস্যের তথ্য পাওয়া যায়নি।');
             const currentBal = getEffectiveBalance(rSnap.data());
+            const nextBal = Math.round((currentBal + txAmount) * 100) / 100;
+            t.update(txRef, { status: 'success', approvedAt: new Date().toISOString() });
             t.update(requesterRef, {
-              balance: currentBal + txAmount,
-              mainBalance: currentBal + txAmount
+              balance: nextBal,
+              mainBalance: nextBal,
+              updatedAt: new Date().toISOString()
             });
           });
+        } else {
+          await updateDoc(txRef, { status: 'success' });
         }
-        
+
         alert('সফলভাবে অনুমোদন করা হয়েছে!');
       } else {
         await updateDoc(txRef, { status: 'failed' });

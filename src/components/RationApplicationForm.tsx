@@ -2,9 +2,10 @@ import React, { useState, useEffect } from 'react';
 import { X, Image as ImageIcon, ShieldAlert, Check, Sparkles, Award } from 'lucide-react';
 import { db } from '../lib/firebase';
 import UnifiedBackButton from './UnifiedBackButton';
-import { collection, addDoc, doc, updateDoc } from 'firebase/firestore';
+import { collection, addDoc, doc, runTransaction } from 'firebase/firestore';
 import { motion, AnimatePresence } from 'motion/react';
 import { getCachedTransactionSecurityMeta } from '../lib/deviceSecurity';
+import { getEffectiveBalance } from '../types';
 
 export default function RationApplicationForm({ liveUser, onClose, appConfig }: any) {
   const [name, setName] = useState(liveUser?.name || '');
@@ -80,52 +81,63 @@ export default function RationApplicationForm({ liveUser, onClose, appConfig }: 
     try {
       const timestamp = new Date().toISOString();
       const cardNo = liveUser?.memberId || liveUser?.phone || `BNB-${Date.now()}`;
-      
-      // 3. Deduct balance from user
-      const userRef = doc(db, 'users', liveUser.uid);
-      await updateDoc(userRef, {
-        balance: userBalance - totalFee,
-        mainBalance: userBalance - totalFee
-      });
-
-      // 4. Create Ration Card record
       const expiryDateObj = new Date(new Date().setFullYear(new Date().getFullYear() + parseInt(duration)));
-      await addDoc(collection(db, 'ration_cards'), {
-        userId: liveUser.uid,
-        userName: name,
-        name: name,
-        phone: phone,
-        address: address,
-        village: address.split(',')[0] || address,
-        upazila: address.split(',')[1] || 'যশোর সদর',
-        district: address.split(',')[2] || 'যশোর',
-        duration: duration,
-        cardType: cardType, 
-        cardNo: cardNo,
-        cardNumber: cardNo,
-        photoUrl: userPhoto,
-        status: 'pending',
-        createdAt: timestamp,
-        issueDate: new Date().toLocaleDateString('bn-BD'),
-        expiryDate: expiryDateObj.toLocaleDateString('bn-BD'),
-        expiryTimestamp: expiryDateObj.toISOString(),
-        signature: 'S.Hasan'
-      });
+      const userRef = doc(db, 'users', liveUser.uid);
+      const cardRef = doc(collection(db, 'ration_cards'));
+      const txRef = doc(collection(db, 'transactions'));
 
-      // 5. Add Transaction Log
-      await addDoc(collection(db, 'transactions'), {
-        id: `tx-rc-apply-${Date.now()}`,
-        userId: liveUser.uid,
-        userName: liveUser.name,
-        memberId: liveUser.memberId || '',
-        type: 'fee_payment',
-        typeLabel: 'রেশন কার্ড সক্রিয়করণ ফি',
-        amount: totalFee,
-        status: 'success',
-        description: `${selectedCategoryObj.name} সক্রিয়করণ ফি (মেয়াদঃ ${duration} বছর)। আবেদনটি পর্যালোচনার জন্য পাঠানো হয়েছে।`,
-        createdAt: timestamp,
-        paymentMethod: 'Main Balance',
-        ...getCachedTransactionSecurityMeta(liveUser)
+      await runTransaction(db, async (t) => {
+        const uSnap = await t.get(userRef);
+        if (!uSnap.exists()) throw new Error('ব্যবহারকারীর তথ্য পাওয়া যায়নি।');
+        const uData = uSnap.data();
+        const liveBal = getEffectiveBalance(uData);
+        if (liveBal < totalFee) {
+          throw new Error(`আপনার মেইন ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই! রেশন কার্ড ফি ৳${totalFee} BDT কিন্তু আপনার ব্যালেন্স ৳${liveBal} BDT।`);
+        }
+        const nextBal = Math.round((liveBal - totalFee) * 100) / 100;
+        t.update(userRef, {
+          balance: nextBal,
+          mainBalance: nextBal,
+          updatedAt: timestamp
+        });
+        t.set(cardRef, {
+          userId: liveUser.uid,
+          userName: name,
+          name: name,
+          phone: phone,
+          address: address,
+          village: address.split(',')[0] || address,
+          upazila: address.split(',')[1] || 'যশোর সদর',
+          district: address.split(',')[2] || 'যশোর',
+          duration: duration,
+          cardType: cardType,
+          cardNo: cardNo,
+          cardNumber: cardNo,
+          photoUrl: userPhoto,
+          status: 'pending',
+          createdAt: timestamp,
+          issueDate: new Date().toLocaleDateString('bn-BD'),
+          expiryDate: expiryDateObj.toLocaleDateString('bn-BD'),
+          expiryTimestamp: expiryDateObj.toISOString(),
+          signature: 'S.Hasan'
+        });
+        t.set(txRef, {
+          id: `tx-rc-apply-${Date.now()}`,
+          userId: liveUser.uid,
+          userName: liveUser.name,
+          memberId: liveUser.memberId || '',
+          type: 'fee_payment',
+          typeLabel: 'রেশন কার্ড সক্রিয়করণ ফি',
+          amount: totalFee,
+          balanceBefore: liveBal,
+          balanceAfter: nextBal,
+          postBalance: nextBal,
+          status: 'success',
+          description: `${selectedCategoryObj.name} সক্রিয়করণ ফি (মেয়াদঃ ${duration} বছর)। আবেদনটি পর্যালোচনার জন্য পাঠানো হয়েছে।`,
+          createdAt: timestamp,
+          paymentMethod: 'Main Balance',
+          ...getCachedTransactionSecurityMeta(liveUser)
+        });
       });
 
       // 6. Save Personal Notification

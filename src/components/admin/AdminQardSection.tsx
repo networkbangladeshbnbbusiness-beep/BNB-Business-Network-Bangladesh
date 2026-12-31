@@ -1039,26 +1039,46 @@ export function AdminQardSection(props: any) {
                       updatedAt: nowIso
                     };
 
+                    let newBal = 0;
+                    let newDue = 0;
+                    const uDocId = targetUser.id || targetUser.uid;
                     if (db) {
-                      await addDoc(collection(db, 'transactions'), newTx);
-                    }
-
-                    const currentBal = getUserMainWalletBalance(targetUser);
-                    const newBal = currentBal + loanAmount;
-                    const newDue = currentDue + loanAmount;
-
-                    if (db) {
-                      await updateDoc(doc(db, 'users', targetUser.id || targetUser.uid), {
-                        balance: newBal,
-                        mainBalance: newBal,
-                        dueLoan: newDue,
-                        instantLoanDurationMonths: durationMonths,
-                        loanDuration: durationMonths,
-                        loanRepaymentDay: repaymentDay,
-                        instantLoanTakenAt: nowIso,
-                        loanTakenAt: nowIso,
-                        lastLoanDate: nowIso
+                      const txRes = await runTransaction(db, async (tx) => {
+                        const uRef = doc(db, 'users', uDocId);
+                        const uSnap = await tx.get(uRef);
+                        if (!uSnap.exists()) throw new Error('সদস্যের অ্যাকাউন্ট খুঁজে পাওয়া যায়নি!');
+                        const fresh = uSnap.data() as any;
+                        const liveBal = getUserMainWalletBalance(fresh);
+                        const liveDue = Number(fresh.dueLoan) || 0;
+                        const nextBal = Number((liveBal + loanAmount).toFixed(2));
+                        const nextDue = Number((liveDue + loanAmount).toFixed(2));
+                        tx.update(uRef, {
+                          balance: nextBal,
+                          mainBalance: nextBal,
+                          dueLoan: nextDue,
+                          instantLoanDurationMonths: durationMonths,
+                          loanDuration: durationMonths,
+                          loanRepaymentDay: repaymentDay,
+                          instantLoanTakenAt: nowIso,
+                          loanTakenAt: nowIso,
+                          lastLoanDate: nowIso
+                        });
+                        const txRef = doc(collection(db, 'transactions'));
+                        tx.set(txRef, {
+                          ...newTx,
+                          id: txRef.id,
+                          balanceBefore: liveBal,
+                          balanceAfter: nextBal,
+                          postBalance: nextBal
+                        });
+                        return { nextBal, nextDue, txId: txRef.id };
                       });
+                      newBal = txRes.nextBal;
+                      newDue = txRes.nextDue;
+                      newTx.id = txRes.txId;
+                    } else {
+                      newBal = getUserMainWalletBalance(targetUser) + loanAmount;
+                      newDue = currentDue + loanAmount;
                     }
 
                     setTransactions(prev => [newTx, ...prev]);
@@ -1091,35 +1111,51 @@ export function AdminQardSection(props: any) {
                     let successCount = 0;
                     for (const item of items) {
                       const u = item.user;
+                      const uDocId = u.id || u.uid;
                       const penalty = item.calculatedPenalty;
-                      if (penalty <= 0) continue;
-                      const curBal = getUserMainWalletBalance(u);
-                      if (curBal >= penalty) {
-                        const newBal = curBal - penalty;
-                        const fineTx: any = {
-                          id: `qard_fine_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`,
-                          trxId: `FINE-${Date.now().toString().slice(-8)}`,
-                          type: 'qard_penalty_fine',
-                          category: 'fine',
-                          userId: u.id || u.uid,
-                          userName: u.name,
-                          userPhone: u.phone,
-                          amount: penalty,
-                          status: 'success',
-                          description: `করজে হাসানা ঋণ ওভারডিউ জরিমানা (${item.overdueDays} দিন বিলম্ব - বকেয়া: ৳${item.dueAmt})`,
-                          createdAt: new Date().toISOString()
-                        };
-                        if (db) {
-                          await addDoc(collection(db, 'transactions'), fineTx);
-                          await updateDoc(doc(db, 'users', u.id || u.uid), {
-                            balance: newBal,
-                            mainBalance: newBal
-                          });
-                        }
-                        setTransactions(prev => [fineTx, ...prev]);
-                        setUsers(prev => prev.map(usr => (usr.id === u.id || usr.uid === u.uid) ? { ...usr, balance: newBal, mainBalance: newBal } : usr));
-                        successCount++;
+                      if (penalty <= 0 || !uDocId) continue;
+
+                      let newBal = 0;
+                      let fineTx: any = {
+                        id: `qard_fine_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`,
+                        trxId: `FINE-${Date.now().toString().slice(-8)}`,
+                        type: 'qard_penalty_fine',
+                        category: 'fine',
+                        userId: uDocId,
+                        userName: u.name,
+                        userPhone: u.phone,
+                        amount: penalty,
+                        status: 'success',
+                        description: `করজে হাসানা ঋণ ওভারডিউ জরিমানা (${item.overdueDays} দিন বিলম্ব - বকেয়া: ৳${item.dueAmt})`,
+                        createdAt: new Date().toISOString()
+                      };
+
+                      if (db) {
+                        const deducted = await runTransaction(db, async (tx) => {
+                          const uRef = doc(db, 'users', uDocId);
+                          const uSnap = await tx.get(uRef);
+                          if (!uSnap.exists()) return null;
+                          const fresh = uSnap.data() as any;
+                          const liveBal = getUserMainWalletBalance(fresh);
+                          if (liveBal < penalty) return null;
+                          const nextBal = Number((liveBal - penalty).toFixed(2));
+                          tx.update(uRef, { balance: nextBal, mainBalance: nextBal });
+                          const txRef = doc(collection(db, 'transactions'));
+                          tx.set(txRef, { ...fineTx, id: txRef.id, balanceBefore: liveBal, balanceAfter: nextBal, postBalance: nextBal });
+                          return { nextBal, txId: txRef.id };
+                        });
+                        if (!deducted) continue;
+                        newBal = deducted.nextBal;
+                        fineTx = { ...fineTx, id: deducted.txId };
+                      } else {
+                        const curBal = getUserMainWalletBalance(u);
+                        if (curBal < penalty) continue;
+                        newBal = curBal - penalty;
                       }
+
+                      setTransactions(prev => [fineTx, ...prev]);
+                      setUsers(prev => prev.map(usr => (usr.id === u.id || usr.uid === u.uid) ? { ...usr, balance: newBal, mainBalance: newBal } : usr));
+                      successCount++;
                     }
                     requestAlert('জরিমানা অটো-কর্তন সম্পন্ন', `${successCount} জন সদস্যের ওয়ালেট থেকে সফলভাবে ওভারডিউ জরিমানা কর্তন করা হয়েছে।`);
                   } catch (err: any) {
@@ -1133,20 +1169,16 @@ export function AdminQardSection(props: any) {
                 // Single auto penalty deduct handler
                 const handleSingleAutoPenaltyDeduct = async (targetUser: User, penaltyAmt: number, lateDays: number) => {
                   if (penaltyAmt <= 0) return;
-                  setIsDeductingSinglePenalty(targetUser.id || targetUser.uid);
+                  const uDocId = targetUser.id || targetUser.uid;
+                  setIsDeductingSinglePenalty(uDocId);
                   try {
-                    const curBal = getUserMainWalletBalance(targetUser);
-                    if (curBal < penaltyAmt) {
-                      requestAlert('অপর্যাপ্ত ব্যালেন্স', `${targetUser.name} এর মেইন ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই (ব্যালেন্স: ৳${curBal}, জরিমানা: ৳${penaltyAmt})`);
-                      return;
-                    }
-                    const newBal = curBal - penaltyAmt;
-                    const fineTx: any = {
+                    let newBal = 0;
+                    let fineTx: any = {
                       id: `qard_fine_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`,
                       trxId: `FINE-${Date.now().toString().slice(-8)}`,
                       type: 'qard_penalty_fine',
                       category: 'fine',
-                      userId: targetUser.id || targetUser.uid,
+                      userId: uDocId,
                       userName: targetUser.name,
                       userPhone: targetUser.phone,
                       amount: penaltyAmt,
@@ -1155,16 +1187,40 @@ export function AdminQardSection(props: any) {
                       createdAt: new Date().toISOString()
                     };
                     if (db) {
-                      await addDoc(collection(db, 'transactions'), fineTx);
-                      await updateDoc(doc(db, 'users', targetUser.id || targetUser.uid), {
-                        balance: newBal,
-                        mainBalance: newBal
+                      const txRes = await runTransaction(db, async (tx) => {
+                        const uRef = doc(db, 'users', uDocId);
+                        const uSnap = await tx.get(uRef);
+                        if (!uSnap.exists()) throw new Error('সদস্য পাওয়া যায়নি!');
+                        const fresh = uSnap.data() as any;
+                        const liveBal = getUserMainWalletBalance(fresh);
+                        if (liveBal < penaltyAmt) {
+                          throw new Error(`INSUFFICIENT:${liveBal}`);
+                        }
+                        const nextBal = Number((liveBal - penaltyAmt).toFixed(2));
+                        tx.update(uRef, { balance: nextBal, mainBalance: nextBal });
+                        const txRef = doc(collection(db, 'transactions'));
+                        tx.set(txRef, { ...fineTx, id: txRef.id, balanceBefore: liveBal, balanceAfter: nextBal, postBalance: nextBal });
+                        return { nextBal, txId: txRef.id };
                       });
+                      newBal = txRes.nextBal;
+                      fineTx = { ...fineTx, id: txRes.txId };
+                    } else {
+                      const curBal = getUserMainWalletBalance(targetUser);
+                      if (curBal < penaltyAmt) {
+                        requestAlert('অপর্যাপ্ত ব্যালেন্স', `${targetUser.name} এর মেইন ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই (ব্যালেন্স: ৳${curBal}, জরিমানা: ৳${penaltyAmt})`);
+                        return;
+                      }
+                      newBal = curBal - penaltyAmt;
                     }
                     setTransactions(prev => [fineTx, ...prev]);
                     setUsers(prev => prev.map(u => (u.id === targetUser.id || u.uid === targetUser.uid) ? { ...u, balance: newBal, mainBalance: newBal } : u));
                     requestAlert('জরিমানা কর্তন সম্পন্ন', `${targetUser.name} এর ওয়ালেট থেকে ৳${penaltyAmt} জরিমানা কর্তন করা হয়েছে।`);
                   } catch (err: any) {
+                    if (String(err?.message || '').startsWith('INSUFFICIENT:')) {
+                      const liveB = Number(String(err.message).split(':')[1] || 0);
+                      requestAlert('অপর্যাপ্ত ব্যালেন্স', `${targetUser.name} এর মেইন ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই (ব্যালেন্স: ৳${liveB}, জরিমানা: ৳${penaltyAmt})`);
+                      return;
+                    }
                     console.error('Single penalty error:', err);
                     requestAlert('ত্রুটি', 'জরিমানা কর্তনে সমস্যা: ' + (err?.message || err));
                   } finally {
@@ -1183,44 +1239,62 @@ export function AdminQardSection(props: any) {
                     let deductedCount = 0;
                     for (const item of targetItems) {
                       const u = item.user;
-                      const curDue = item.dueAmt;
-                      const curBal = getUserMainWalletBalance(u);
-                      if (curDue <= 0 || curBal <= 0) continue;
-                      const deductAmount = Math.min(curDue, curBal);
-                      const newBal = curBal - deductAmount;
-                      const newDue = curDue - deductAmount;
-
-                      const repayTx: any = {
-                        id: `qard_repay_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`,
-                        trxId: `REPAY-${Date.now().toString().slice(-8)}`,
-                        type: 'qard_loan_repayment',
-                        userId: u.id || u.uid,
-                        userName: u.name,
-                        userPhone: u.phone,
-                        amount: deductAmount,
-                        status: 'success',
-                        description: `করজে হাসানা ঋণ অটো কর্তন (${deductAmount === curDue ? 'সম্পূর্ণ পরিশোধ' : 'আংশিক পরিশোধ'})`,
-                        createdAt: new Date().toISOString()
-                      };
+                      const uDocId = u.id || u.uid;
+                      if (!uDocId) continue;
 
                       if (db) {
-                        await addDoc(collection(db, 'transactions'), repayTx);
-                        await updateDoc(doc(db, 'users', u.id || u.uid), {
-                          balance: newBal,
-                          mainBalance: newBal,
-                          dueLoan: newDue,
-                          paidLoan: (Number(u.paidLoan) || 0) + deductAmount
-                        });
-                      }
+                        const resTx = await runTransaction(db, async (tx) => {
+                          const uRef = doc(db, 'users', uDocId);
+                          const uSnap = await tx.get(uRef);
+                          if (!uSnap.exists()) return null;
+                          const fresh = uSnap.data() as any;
+                          const liveDue = Number(fresh.dueLoan) || 0;
+                          const liveBal = getUserMainWalletBalance(fresh);
+                          if (liveDue <= 0 || liveBal <= 0) return null;
 
-                      setTransactions(prev => [repayTx, ...prev]);
-                      setUsers(prev => prev.map(usr => (usr.id === u.id || usr.uid === u.uid) ? {
-                        ...usr,
-                        balance: newBal,
-                        mainBalance: newBal,
-                        dueLoan: newDue,
-                        paidLoan: (Number(usr.paidLoan) || 0) + deductAmount
-                      } : usr));
+                          const deductAmount = Number(Math.min(liveDue, liveBal).toFixed(2));
+                          const nextBal = Number((liveBal - deductAmount).toFixed(2));
+                          const nextDue = Number(Math.max(0, liveDue - deductAmount).toFixed(2));
+                          const nextPaid = Number(((Number(fresh.paidLoan) || 0) + deductAmount).toFixed(2));
+
+                          tx.update(uRef, {
+                            balance: nextBal,
+                            mainBalance: nextBal,
+                            dueLoan: nextDue,
+                            paidLoan: nextPaid
+                          });
+
+                          const txRef = doc(collection(db, 'transactions'));
+                          const repayTxData: any = {
+                            id: txRef.id,
+                            trxId: `REPAY-${Date.now().toString().slice(-8)}`,
+                            type: 'qard_loan_repayment',
+                            userId: uDocId,
+                            userName: fresh.name || u.name,
+                            userPhone: fresh.phone || u.phone,
+                            amount: deductAmount,
+                            balanceBefore: liveBal,
+                            balanceAfter: nextBal,
+                            postBalance: nextBal,
+                            status: 'success',
+                            isApproved: true,
+                            description: `করজে হাসানা ঋণ অটো কর্তন (${deductAmount === liveDue ? 'সম্পূর্ণ পরিশোধ' : 'আংশিক পরিশোধ'})`,
+                            createdAt: new Date().toISOString()
+                          };
+                          tx.set(txRef, repayTxData);
+                          return { repayTxData, nextBal, nextDue, nextPaid };
+                        });
+
+                        if (!resTx) continue;
+                        setTransactions(prev => [resTx.repayTxData, ...prev]);
+                        setUsers(prev => prev.map(usr => (usr.id === u.id || usr.uid === u.uid) ? {
+                          ...usr,
+                          balance: resTx.nextBal,
+                          mainBalance: resTx.nextBal,
+                          dueLoan: resTx.nextDue,
+                          paidLoan: resTx.nextPaid
+                        } : usr));
+                      }
 
                       deductedCount++;
                     }

@@ -47,9 +47,10 @@ import {
   updateDoc, 
   query, 
   where, 
-  onSnapshot 
+  onSnapshot,
+  runTransaction
 } from 'firebase/firestore';
-import { User as UserType, Transaction } from '../types';
+import { User as UserType, Transaction, getEffectiveBalance } from '../types';
 import { useBackHandler } from '../lib/navigationManager';
 import { BiometricStatusNotice, useBiometricAutoPrompt } from './BiometricAutoTrigger';
 import { consumeServerActionToken } from '../lib/biometricAuth';
@@ -593,7 +594,7 @@ export const RationCardView = React.memo(function RationCardView({ liveUser, syn
   // Handle high speed 1-click automatic auto-generation utilizing standard live user profiles data
   const handleAutoGenerateCard = async () => {
     const activationFee = 150;
-    if ((liveUser.balance || 0) < activationFee) {
+    if (getEffectiveBalance(liveUser) < activationFee) {
       alert(`রেশন কার্ডের ওয়ান-টাইম সক্রিয়করণ ফি ৳${activationFee} BDT। আপনার ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই!`);
       return;
     }
@@ -602,45 +603,59 @@ export const RationCardView = React.memo(function RationCardView({ liveUser, syn
     try {
       const timestamp = new Date().toISOString();
       const cardNo = liveUser.memberId || `BNB${String(Math.floor(10000000 + Math.random() * 90000000))}`;
-      
-      await addDoc(collection(db, 'ration_cards'), {
-        userId: liveUser.uid,
-        userName: liveUser.name,
-        phone: liveUser.phone || '01812115535',
-        address: (liveUser as any).address || 'Village: Jashore, Upazila: Jashore Sadar, District: Jashore',
-        village: 'Jashore',
-        upazila: 'Jashore Sadar',
-        district: 'Jashore',
-        nominee: 'প্রযোজ্য নয়',
-        cardType: 'Silver Regular',
-        cardNo: cardNo,
-        issueDate: '07/06/2026',
-        expiryDate: '06/06/2027',
-        signature: 'S.Hasan',
-        securityCode: liveUser.pin || '1234',
-        createdAt: timestamp,
-        status: 'active'
-      });
-
       const userRef = doc(db, 'users', liveUser.uid);
-      await updateDoc(userRef, {
-        balance: liveUser.balance - activationFee,
-        mainBalance: liveUser.balance - activationFee
-      });
+      const cardRef = doc(collection(db, 'ration_cards'));
+      const txRef = doc(collection(db, 'transactions'));
 
-      await addDoc(collection(db, 'transactions'), {
-        id: `tx-rc-activation-${Date.now()}`,
-        userId: liveUser.uid,
-        userName: liveUser.name,
-        memberId: liveUser.memberId,
-        type: 'fee_payment',
-        typeLabel: 'রেশন কার্ড ফি',
-        amount: activationFee,
-        status: 'success',
-        description: `ডিজিটাল রেশন কার্ড (${cardNo}) স্বয়ংক্রিয় সক্রিয়করণ ফি চার্জ করা হয়েছে।`,
-        createdAt: timestamp,
-        paymentMethod: 'Main Balance',
-        ...getCachedTransactionSecurityMeta(liveUser)
+      await runTransaction(db, async (t) => {
+        const uSnap = await t.get(userRef);
+        if (!uSnap.exists()) throw new Error('ব্যবহারকারীর তথ্য পাওয়া যায়নি।');
+        const uData = uSnap.data();
+        const liveBal = getEffectiveBalance(uData);
+        if (liveBal < activationFee) {
+          throw new Error(`রেশন কার্ডের ওয়ান-টাইম সক্রিয়করণ ফি ৳${activationFee} BDT। আপনার ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই!`);
+        }
+        const nextBal = Math.round((liveBal - activationFee) * 100) / 100;
+        t.update(userRef, {
+          balance: nextBal,
+          mainBalance: nextBal,
+          updatedAt: timestamp
+        });
+        t.set(cardRef, {
+          userId: liveUser.uid,
+          userName: liveUser.name,
+          phone: liveUser.phone || '01812115535',
+          address: (liveUser as any).address || 'Village: Jashore, Upazila: Jashore Sadar, District: Jashore',
+          village: 'Jashore',
+          upazila: 'Jashore Sadar',
+          district: 'Jashore',
+          nominee: 'প্রযোজ্য নয়',
+          cardType: 'Silver Regular',
+          cardNo: cardNo,
+          issueDate: '07/06/2026',
+          expiryDate: '06/06/2027',
+          signature: 'S.Hasan',
+          securityCode: liveUser.pin || '1234',
+          createdAt: timestamp,
+          status: 'active'
+        });
+        t.set(txRef, {
+          id: `tx-rc-activation-${Date.now()}`,
+          userId: liveUser.uid,
+          userName: liveUser.name,
+          memberId: liveUser.memberId,
+          type: 'fee_payment',
+          typeLabel: 'রেশন কার্ড ফি',
+          amount: activationFee,
+          balanceBefore: liveBal,
+          balanceAfter: nextBal,
+          postBalance: nextBal,
+          status: 'success',
+          description: `ডিজিটাল রেশন কার্ড (${cardNo}) স্বয়ংক্রিয় সক্রিয়করণ ফি চার্জ করা হয়েছে।`,
+          createdAt: timestamp,
+          paymentMethod: 'Main Balance',
+          ...getCachedTransactionSecurityMeta(liveUser)
+        });
       });
       addDoc(collection(db, 'admin_notifications'), {
         title: '🌾 নতুন ভর্তুকি রেশন কার্ড আবেদন ও সক্রিয়করণ',
@@ -880,7 +895,7 @@ export const RationCardView = React.memo(function RationCardView({ liveUser, syn
     }
 
     const activationFee = 150;
-    if ((liveUser.balance || 0) < activationFee) {
+    if (getEffectiveBalance(liveUser) < activationFee) {
       alert(`রেশন কার্ডের ওয়ান-টাইম সক্রিয়করণ ফি ৳${activationFee} BDT। আপনার ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই!`);
       return;
     }
@@ -889,48 +904,59 @@ export const RationCardView = React.memo(function RationCardView({ liveUser, syn
     try {
       const timestamp = new Date().toISOString();
       const cardNo = `BNB-RC-${Math.floor(1000 + Math.random() * 9000)}-${Math.floor(100000 + Math.random() * 900000)}`;
-      
-      // 1. Save to Firebase
-      await addDoc(collection(db, 'ration_cards'), {
-        userId: liveUser.uid,
-        userName: regName,
-        phone: liveUser.phone || '01812115535',
-        address: regAddress,
-        village: 'Jashore',
-        upazila: 'Jashore Sadar',
-        district: 'Jashore',
-        nominee: regNominee || 'প্রযোজ্য নয়',
-        cardType: regType,
-        cardNo: cardNo,
-        issueDate: '07/06/2026',
-        expiryDate: '06/06/2027',
-        signature: 'S.Hasan',
-        securityCode: liveUser.pin || '1234',
-        createdAt: timestamp,
-        status: 'active'
-      });
-
-      // 2. Deduct penalty from user
       const userRef = doc(db, 'users', liveUser.uid);
-      await updateDoc(userRef, {
-        balance: liveUser.balance - activationFee,
-        mainBalance: liveUser.balance - activationFee
-      });
+      const cardRef = doc(collection(db, 'ration_cards'));
+      const txRef = doc(collection(db, 'transactions'));
 
-      // 3. Record log
-      await addDoc(collection(db, 'transactions'), {
-        id: `tx-rc-activation-${Date.now()}`,
-        userId: liveUser.uid,
-        userName: liveUser.name,
-        memberId: liveUser.memberId,
-        type: 'fee_payment',
-        typeLabel: 'রেশন কার্ড ফি',
-        amount: activationFee,
-        status: 'success',
-        description: `ডিজিটাল রেশন কার্ড (${cardNo}) সচলরণ ফি চার্জ করা হয়েছে।`,
-        createdAt: timestamp,
-        paymentMethod: 'Main Balance',
-        ...getCachedTransactionSecurityMeta(liveUser)
+      await runTransaction(db, async (t) => {
+        const uSnap = await t.get(userRef);
+        if (!uSnap.exists()) throw new Error('ব্যবহারকারীর তথ্য পাওয়া যায়নি।');
+        const uData = uSnap.data();
+        const liveBal = getEffectiveBalance(uData);
+        if (liveBal < activationFee) {
+          throw new Error(`রেশন কার্ডের ওয়ান-টাইম সক্রিয়করণ ফি ৳${activationFee} BDT। আপনার ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই!`);
+        }
+        const nextBal = Math.round((liveBal - activationFee) * 100) / 100;
+        t.update(userRef, {
+          balance: nextBal,
+          mainBalance: nextBal,
+          updatedAt: timestamp
+        });
+        t.set(cardRef, {
+          userId: liveUser.uid,
+          userName: regName,
+          phone: liveUser.phone || '01812115535',
+          address: regAddress,
+          village: 'Jashore',
+          upazila: 'Jashore Sadar',
+          district: 'Jashore',
+          nominee: regNominee || 'প্রযোজ্য নয়',
+          cardType: regType,
+          cardNo: cardNo,
+          issueDate: '07/06/2026',
+          expiryDate: '06/06/2027',
+          signature: 'S.Hasan',
+          securityCode: liveUser.pin || '1234',
+          createdAt: timestamp,
+          status: 'active'
+        });
+        t.set(txRef, {
+          id: `tx-rc-activation-${Date.now()}`,
+          userId: liveUser.uid,
+          userName: liveUser.name,
+          memberId: liveUser.memberId,
+          type: 'fee_payment',
+          typeLabel: 'রেশন কার্ড ফি',
+          amount: activationFee,
+          balanceBefore: liveBal,
+          balanceAfter: nextBal,
+          postBalance: nextBal,
+          status: 'success',
+          description: `ডিজিটাল রেশন কার্ড (${cardNo}) সচলরণ ফি চার্জ করা হয়েছে।`,
+          createdAt: timestamp,
+          paymentMethod: 'Main Balance',
+          ...getCachedTransactionSecurityMeta(liveUser)
+        });
       });
 
       alert("অভিনন্দন! আপনার ডিজিটাল রেশন কার্ডটি সফলভাবে সক্রিয় করা হয়েছে।");
@@ -1052,46 +1078,58 @@ export const RationCardView = React.memo(function RationCardView({ liveUser, syn
       const timestamp = new Date().toISOString();
       const orderNo = `RATION-ORD-${Math.floor(100000 + Math.random() * 900000)}`;
 
-      // 1. Create order inside Firestore
-      await addDoc(collection(db, 'ration_orders'), {
-        userId: liveUser.uid,
-        userName: rationCard?.userName || liveUser.name,
-        userPhone: liveUser.phone,
-        cardNo: rationCard?.cardNo || 'N/A',
-        orderNo: orderNo,
-        items: selectedItems.map((p, idx) => ({
-          id: p.id,
-          name: p.name,
-          qty: p.qty,
-          price: p.price
-        })),
-        totalPrice: totalPrice,
-        status: 'Pending', // Pending Center collection
-        createdAt: timestamp,
-        issueCenter: 'হেমায়েতপুর মেইন কো-অপারেটিভ বিতরণ কেন্দ্র'
-      });
-
-      // 2. Deduct user balance
       const userRef = doc(db, 'users', liveUser.uid);
-      await updateDoc(userRef, {
-        balance: liveUser.balance - totalPrice,
-        mainBalance: liveUser.balance - totalPrice
-      });
+      const orderRef = doc(collection(db, 'ration_orders'));
+      const txRef = doc(collection(db, 'transactions'));
 
-      // 3. Log main transaction
-      await addDoc(collection(db, 'transactions'), {
-        id: `tx-ration-buy-${Date.now()}`,
-        userId: liveUser.uid,
-        userName: liveUser.name,
-        memberId: liveUser.memberId,
-        type: 'fee_payment',
-        typeLabel: 'রেশন পণ্য সাবসিডি ক্রয়',
-        amount: totalPrice,
-        status: 'success',
-        description: `রেশন কার্ড মেম্বার রিফিল সুবিধাঃ অর্ডার নং ${orderNo}। সাবসিডি মূল্যে পণ্য সরবরাহ নিশ্চিত করা হয়েছে।`,
-        createdAt: timestamp,
-        paymentMethod: 'Main Balance',
-        ...getCachedTransactionSecurityMeta(liveUser)
+      await runTransaction(db, async (t) => {
+        const uSnap = await t.get(userRef);
+        if (!uSnap.exists()) throw new Error('ব্যবহারকারীর তথ্য পাওয়া যায়নি।');
+        const uData = uSnap.data();
+        const liveBal = getEffectiveBalance(uData);
+        if (liveBal < totalPrice) {
+          throw new Error('আপনার ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই!');
+        }
+        const nextBal = Math.round((liveBal - totalPrice) * 100) / 100;
+        t.update(userRef, {
+          balance: nextBal,
+          mainBalance: nextBal,
+          updatedAt: timestamp
+        });
+        t.set(orderRef, {
+          userId: liveUser.uid,
+          userName: rationCard?.userName || liveUser.name,
+          userPhone: liveUser.phone,
+          cardNo: rationCard?.cardNo || 'N/A',
+          orderNo: orderNo,
+          items: selectedItems.map((p) => ({
+            id: p.id,
+            name: p.name,
+            qty: p.qty,
+            price: p.price
+          })),
+          totalPrice: totalPrice,
+          status: 'Pending',
+          createdAt: timestamp,
+          issueCenter: 'হেমায়েতপুর মেইন কো-অপারেটিভ বিতরণ কেন্দ্র'
+        });
+        t.set(txRef, {
+          id: `tx-ration-buy-${Date.now()}`,
+          userId: liveUser.uid,
+          userName: liveUser.name,
+          memberId: liveUser.memberId,
+          type: 'fee_payment',
+          typeLabel: 'রেশন পণ্য সাবসিডি ক্রয়',
+          amount: totalPrice,
+          balanceBefore: liveBal,
+          balanceAfter: nextBal,
+          postBalance: nextBal,
+          status: 'success',
+          description: `রেশন কার্ড মেম্বার রিফিল সুবিধাঃ অর্ডার নং ${orderNo}। সাবসিডি মূল্যে পণ্য সরবরাহ নিশ্চিত করা হয়েছে।`,
+          createdAt: timestamp,
+          paymentMethod: 'Main Balance',
+          ...getCachedTransactionSecurityMeta(liveUser)
+        });
       });
       addDoc(collection(db, 'admin_notifications'), {
         title: '🛒 নতুন রেশন পণ্য ভর্তুকি অর্ডার',

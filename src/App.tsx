@@ -1367,38 +1367,8 @@ export default function App() {
     return () => window.removeEventListener(SESSION_INVALIDATED_EVENT, onSessionInvalidated);
   }, [forceInvalidateAndLogout]);
 
-  // Automated Configurable History Retention Cleanup (Official Admin session only)
-  useEffect(() => {
-    if (!adminOpen || !isAuthorizedAdminUser(currentUser)) return;
-    const retentionDays = appConfig?.historyRetentionDays ?? 365;
-    const lastRunRaw = localStorage.getItem('amb_last_retention_cleanup');
-    let shouldRun = true;
-
-    if (lastRunRaw) {
-      try {
-        const lastRun = JSON.parse(lastRunRaw);
-        const hoursSinceLastRun = (Date.now() - new Date(lastRun.executedAt).getTime()) / (1000 * 60 * 60);
-        if (hoursSinceLastRun < 12 && lastRun.days === retentionDays) {
-          shouldRun = false;
-        }
-      } catch (e) {
-        shouldRun = true;
-      }
-    }
-
-    if (shouldRun) {
-      import('./lib/retentionCleanup')
-        .then((m) => m.executeHistoryRetentionCleanup(retentionDays))
-        .then(res => {
-          if (res.totalDeleted > 0) {
-            console.log(`[RetentionSystem] Successfully auto-purged ${res.totalDeleted} expired records older than ${retentionDays} days.`);
-          }
-        })
-        .catch(err => {
-          console.warn("[RetentionSystem] Background retention cleanup error:", err);
-        });
-    }
-  }, [appConfig?.historyRetentionDays, adminOpen, currentUser?.email]);
+  // Automatic background deletion disabled for Play Store lifetime data preservation:
+  // Retention cleanup only runs when explicitly triggered by Admin from HistoryRetentionSettings.
 
   // Pre-warm Admin Panel caches ONLY when the verified Official Admin session is active
   useEffect(() => {
@@ -1777,6 +1747,12 @@ export default function App() {
     } else if (hasExistingValidMemberId) {
       // Strictly immutable: never alter or re-assign a valid sequential member ID automatically
       updatedUser.memberId = existingRawId;
+      const parsedSerial = parseInt(existingRawId.replace(/\D/g, ''), 10);
+      if (Number.isFinite(parsedSerial) && parsedSerial > 0 && (!(updatedUser as any).serialNumber || !(updatedUser as any).memberIdLocked)) {
+        (updatedUser as any).serialNumber = parsedSerial;
+        (updatedUser as any).memberIdLocked = true;
+        changed = true;
+      }
     } else if (
       !existingRawId ||
       existingRawId === 'MAIN_ADMIN' ||
@@ -1786,6 +1762,11 @@ export default function App() {
       try {
         const nextId = await getNextSequentialMemberId(updatedUser.uid);
         updatedUser.memberId = nextId;
+        const parsedSerial = parseInt(nextId.replace(/\D/g, ''), 10);
+        if (Number.isFinite(parsedSerial) && parsedSerial > 0) {
+          (updatedUser as any).serialNumber = parsedSerial;
+        }
+        (updatedUser as any).memberIdLocked = true;
         changed = true;
       } catch (e) {}
     }
@@ -1829,11 +1810,18 @@ export default function App() {
 
     if (changed) {
       try {
-        await updateDoc(doc(db, 'users', user.uid), {
-          memberId: updatedUser.memberId,
+        const metaUpdate: Record<string, any> = {
           isDemo: updatedUser.isDemo ?? false,
           samityStatus: updatedUser.samityStatus || 'none'
-        });
+        };
+        if (isOfficialAdminUser(updatedUser)) {
+          metaUpdate.memberId = 'MAIN_ADMIN';
+        } else if (updatedUser.memberId) {
+          metaUpdate.memberId = updatedUser.memberId;
+          if ((updatedUser as any).serialNumber) metaUpdate.serialNumber = (updatedUser as any).serialNumber;
+          metaUpdate.memberIdLocked = true;
+        }
+        await updateDoc(doc(db, 'users', user.uid), metaUpdate);
       } catch (e: any) {
         // Ignore non-critical metadata sync errors
       }

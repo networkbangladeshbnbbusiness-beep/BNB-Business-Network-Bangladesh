@@ -613,6 +613,72 @@ async function startServer() {
   };
 
   let adminDealStoreCache: LocalAdminDealStore | null = null;
+  let adminDealFirestoreHydrated = false;
+
+  const syncAdminDealStoreToFirestore = async (store: LocalAdminDealStore) => {
+    if (!db) return;
+    try {
+      await ensureServerFirestoreAuth().catch(() => {});
+      await withTimeout(
+        setDoc(doc(db, 'app_state', 'admin_deal_store'), {
+          posts: Array.isArray(store.posts) ? store.posts : [],
+          requests: Array.isArray(store.requests) ? store.requests : [],
+          updatedAt: new Date().toISOString()
+        }, { merge: true }),
+        4000,
+        undefined as any
+      );
+    } catch (e) {
+      console.warn('[AdminDealStore] Background Firestore sync skipped/timed out:', (e as any)?.message || e);
+    }
+  };
+
+  const ensureAdminDealStoreHydrated = async (): Promise<LocalAdminDealStore> => {
+    const localStore = readAdminDealStore();
+    if (adminDealFirestoreHydrated || !db) return localStore;
+    try {
+      await ensureServerFirestoreAuth().catch(() => {});
+      const snap = await withTimeout(getDoc(doc(db, 'app_state', 'admin_deal_store')), 3000, null as any);
+      if (snap && snap.exists()) {
+        const remote = snap.data() as any;
+        const postMap = new Map<string, any>();
+        for (const p of (Array.isArray(remote?.posts) ? remote.posts : [])) {
+          if (p?.id) postMap.set(String(p.id), p);
+        }
+        for (const p of localStore.posts) {
+          if (p?.id) {
+            const existing = postMap.get(String(p.id));
+            if (!existing || new Date(p.updatedAt || p.createdAt || 0).getTime() >= new Date(existing.updatedAt || existing.createdAt || 0).getTime()) {
+              postMap.set(String(p.id), p);
+            }
+          }
+        }
+        const reqMap = new Map<string, any>();
+        for (const r of (Array.isArray(remote?.requests) ? remote.requests : [])) {
+          if (r?.id) reqMap.set(String(r.id), r);
+        }
+        for (const r of localStore.requests) {
+          if (r?.id && !reqMap.has(String(r.id))) {
+            reqMap.set(String(r.id), r);
+          }
+        }
+        const merged: LocalAdminDealStore = {
+          posts: Array.from(postMap.values()),
+          requests: Array.from(reqMap.values())
+        };
+        adminDealStoreCache = merged;
+        try {
+          if (!fs.existsSync(ADMIN_DEAL_DATA_DIR)) fs.mkdirSync(ADMIN_DEAL_DATA_DIR, { recursive: true });
+          fs.writeFileSync(`${ADMIN_DEAL_STORE_PATH}.tmp`, JSON.stringify(merged, null, 2), 'utf8');
+          fs.renameSync(`${ADMIN_DEAL_STORE_PATH}.tmp`, ADMIN_DEAL_STORE_PATH);
+        } catch {}
+      } else if (localStore.posts.length > 0 || localStore.requests.length > 0) {
+        void syncAdminDealStoreToFirestore(localStore);
+      }
+      adminDealFirestoreHydrated = true;
+    } catch {}
+    return readAdminDealStore();
+  };
 
   const readAdminDealStore = (): LocalAdminDealStore => {
     if (adminDealStoreCache) return adminDealStoreCache;
@@ -651,11 +717,12 @@ async function startServer() {
     } catch (e) {
       console.error('[AdminDealStore] Failed to persist store:', e);
     }
+    void syncAdminDealStoreToFirestore(store);
   };
 
-  app.get('/api/admin-deal-posts', (req, res) => {
+  app.get('/api/admin-deal-posts', async (req, res) => {
     const uid = String(req.query.uid || '').trim();
-    const store = readAdminDealStore();
+    const store = await ensureAdminDealStoreHydrated();
     const posts = [...store.posts].sort((a: any, b: any) => {
       const bMs = new Date(b.updatedAt || b.createdAt || 0).getTime();
       const aMs = new Date(a.updatedAt || a.createdAt || 0).getTime();
@@ -687,7 +754,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/admin-deal-posts/save', (req, res) => {
+  app.post('/api/admin-deal-posts/save', async (req, res) => {
     try {
       const {
         postId,
@@ -725,7 +792,7 @@ async function startServer() {
         return res.status(400).json({ ok: false, error: 'সঠিক হোয়াটসঅ্যাপ কন্টাক্ট নাম্বার দেওয়া বাধ্যতামূলক! (কমপক্ষে ১০ সংখ্যার নাম্বার দিন)' });
       }
 
-      const store = readAdminDealStore();
+      const store = await ensureAdminDealStoreHydrated();
       const nowIso = new Date().toISOString();
 
       if (postId) {
@@ -807,7 +874,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/admin-deal-posts/request', (req, res) => {
+  app.post('/api/admin-deal-posts/request', async (req, res) => {
     try {
       const { postId, uid, name, phone, memberId } = req.body || {};
       const cleanPostId = String(postId || '').trim();
@@ -815,7 +882,7 @@ async function startServer() {
       if (!cleanPostId || !cleanUid) {
         return res.status(400).json({ ok: false, error: 'প্রয়োজনীয় তথ্য পাওয়া যায়নি।' });
       }
-      const store = readAdminDealStore();
+      const store = await ensureAdminDealStoreHydrated();
       const post = store.posts.find((p: any) => p.id === cleanPostId);
       if (!post) {
         return res.status(404).json({ ok: false, error: 'পোস্টটি খুঁজে পাওয়া যায়নি!' });
@@ -865,7 +932,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/admin-deal-posts/respond', (req, res) => {
+  app.post('/api/admin-deal-posts/respond', async (req, res) => {
     try {
       const { requestId, uid, decision } = req.body || {};
       const cleanReqId = String(requestId || '').trim();
@@ -875,7 +942,7 @@ async function startServer() {
       if (!cleanReqId || !cleanUid || !['confirm', 'reject', 'cancel'].includes(cleanDecision)) {
         return res.status(400).json({ ok: false, error: 'অবৈধ অনুরোধ।' });
       }
-      const store = readAdminDealStore();
+      const store = await ensureAdminDealStoreHydrated();
       const rIdx = store.requests.findIndex((r: any) => r.id === cleanReqId);
       if (rIdx === -1) {
         return res.status(404).json({ ok: false, error: 'অনুরোধটি খুঁজে পাওয়া যায়নি।' });
@@ -994,7 +1061,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/admin-deal-posts/attach-escrow', (req, res) => {
+  app.post('/api/admin-deal-posts/attach-escrow', async (req, res) => {
     try {
       const { postId, requestId, dealId } = req.body || {};
       const cleanPostId = String(postId || '').trim();
@@ -1002,7 +1069,7 @@ async function startServer() {
       if (!cleanPostId || !cleanDealId) {
         return res.status(400).json({ ok: false, error: 'postId এবং dealId প্রয়োজন।' });
       }
-      const store = readAdminDealStore();
+      const store = await ensureAdminDealStoreHydrated();
       const pIdx = store.posts.findIndex((p: any) => p.id === cleanPostId);
       if (pIdx !== -1) {
         store.posts[pIdx] = {
@@ -1031,7 +1098,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/admin-deal-posts/complete', (req, res) => {
+  app.post('/api/admin-deal-posts/complete', async (req, res) => {
     try {
       const { postId, dealId } = req.body || {};
       const cleanPostId = String(postId || '').trim();
@@ -1039,7 +1106,7 @@ async function startServer() {
       if (!cleanPostId && !cleanDealId) {
         return res.status(400).json({ ok: false, error: 'postId বা dealId প্রয়োজন।' });
       }
-      const store = readAdminDealStore();
+      const store = await ensureAdminDealStoreHydrated();
       const nowIso = new Date().toISOString();
       const pIdx = store.posts.findIndex(
         (p: any) => (cleanPostId && p.id === cleanPostId) || (cleanDealId && p.activeDealId === cleanDealId)
@@ -1083,15 +1150,46 @@ async function startServer() {
   db = null;
   adminDb = null;
 
+  const withTimeout = <T,>(promise: Promise<T>, ms: number, fallback: T): Promise<T> =>
+    new Promise<T>((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          resolve(fallback);
+        }
+      }, ms);
+      promise.then(
+        (val) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve(val);
+          }
+        },
+        () => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve(fallback);
+          }
+        }
+      );
+    });
+
   let serverAuth: any = null;
   let serverAuthReadyPromise: Promise<void> = Promise.resolve();
   const ensureServerFirestoreAuth = async () => {
     try {
-      await serverAuthReadyPromise;
+      await withTimeout(serverAuthReadyPromise, 2500, undefined);
     } catch {}
     if (serverAuth && !serverAuth.currentUser) {
       try {
-        await signInWithEmailAndPassword(serverAuth, 'server-probe@bnb-internal.com', 'ProbePass123!');
+        await withTimeout(
+          signInWithEmailAndPassword(serverAuth, 'server-probe@bnb-internal.com', 'ProbePass123!'),
+          2500,
+          null as any
+        );
       } catch {}
     }
   };
@@ -1224,18 +1322,27 @@ async function startServer() {
         `
       };
 
-      let sendRes = await resend.emails.send(primaryPayload);
+      const sendWithTimeout = async () => {
+        const res = await withTimeout<any>(
+          resend.emails.send(primaryPayload),
+          10000,
+          { error: { message: 'Email gateway timeout (10s)' } }
+        );
+        return res;
+      };
+      let sendRes = await sendWithTimeout();
       if (sendRes?.error) {
         console.warn('[Resend API Warning] First attempt error, retrying in 600ms:', sendRes.error?.message || sendRes.error);
         await new Promise(r => setTimeout(r, 600));
-        sendRes = await resend.emails.send(primaryPayload);
+        sendRes = await sendWithTimeout();
       }
       if (sendRes?.error) {
-        console.warn('[Resend API Error]:', sendRes.error?.message || sendRes.error);
+        const errMsg = String(sendRes.error?.message || sendRes.error || 'Email delivery failed');
+        console.warn('[Resend API Error]:', errMsg);
         return {
           success: false,
           deliveredTo: targetEmail,
-          error: sendRes.error?.message || 'Email delivery failed',
+          error: errMsg,
           isOwnerFallback: false
         };
       }
@@ -2169,14 +2276,14 @@ async function startServer() {
   async function ensureOfficialAdminDoc(): Promise<any | null> {
     if (!db) return null;
     await ensureServerFirestoreAuth();
-    let existing = await resolveExistingUserByEmailStrict(OFFICIAL_ADMIN_EMAIL);
+    let existing = await withTimeout(resolveExistingUserByEmailStrict(OFFICIAL_ADMIN_EMAIL), 2500, null);
     if (existing && existing.uid) {
       return existing;
     }
     try {
       const canonicalUid = 'official_gmail_admin';
       const canonicalRef = doc(db, 'users', canonicalUid);
-      const canonicalSnap = await getDoc(canonicalRef).catch(() => null);
+      const canonicalSnap = await withTimeout(getDoc(canonicalRef).catch(() => null), 2500, null);
       if (canonicalSnap && canonicalSnap.exists()) {
         return { uid: canonicalSnap.id, ...canonicalSnap.data() };
       }
@@ -2204,12 +2311,16 @@ async function startServer() {
         createdAt: nowIso,
         updatedAt: nowIso
       };
-      await setDoc(canonicalRef, bootstrapDoc, { merge: true });
-      await setDoc(doc(db, 'unique_emails', OFFICIAL_ADMIN_EMAIL), {
-        uid: canonicalUid,
-        email: OFFICIAL_ADMIN_EMAIL,
-        updatedAt: nowIso
-      }, { merge: true }).catch(() => {});
+      await withTimeout(setDoc(canonicalRef, bootstrapDoc, { merge: true }).catch(() => null), 2000, null);
+      withTimeout(
+        setDoc(doc(db, 'unique_emails', OFFICIAL_ADMIN_EMAIL), {
+          uid: canonicalUid,
+          email: OFFICIAL_ADMIN_EMAIL,
+          updatedAt: nowIso
+        }, { merge: true }).catch(() => {}),
+        2000,
+        null
+      );
       return bootstrapDoc;
     } catch {
       return null;
@@ -2482,6 +2593,35 @@ async function startServer() {
     }
   };
 
+  const persistDeviceApprovalRecordToFirestore = async (rec: DeviceLoginRequestRecord) => {
+    if (!db || !rec?.requestId) return;
+    try {
+      await ensureServerFirestoreAuth().catch(() => {});
+      await withTimeout(
+        setDoc(doc(db, 'device_login_requests', rec.requestId), rec, { merge: true }),
+        3000,
+        undefined as any
+      );
+    } catch {}
+  };
+
+  const getDeviceApprovalRecord = async (requestId: string): Promise<DeviceLoginRequestRecord | null> => {
+    const store = loadDeviceApprovals();
+    if (store[requestId]) return store[requestId];
+    if (!db) return null;
+    try {
+      await ensureServerFirestoreAuth().catch(() => {});
+      const snap = await withTimeout(getDoc(doc(db, 'device_login_requests', requestId)), 3000, null as any);
+      if (snap && snap.exists()) {
+        const rec = snap.data() as DeviceLoginRequestRecord;
+        store[requestId] = rec;
+        saveDeviceApprovals(store);
+        return rec;
+      }
+    } catch {}
+    return null;
+  };
+
   async function maybeRequirePrimaryDeviceApproval(
     targetUid: string,
     userData: any,
@@ -2589,6 +2729,7 @@ async function startServer() {
       expiresAt
     };
     saveDeviceApprovals(store);
+    void persistDeviceApprovalRecordToFirestore(store[requestId]);
 
     const deviceSummary = phoneModel && phoneModel !== 'Unknown Model' && phoneModel !== deviceName
       ? `${deviceName} (${phoneModel})`
@@ -2622,20 +2763,22 @@ async function startServer() {
   }
 
   // Poll status of pending login approval request (single-use session token delivery upon approval)
-  app.get('/api/auth/device-approval-status', (req, res) => {
+  app.get('/api/auth/device-approval-status', async (req, res) => {
     const requestId = String(req.query?.requestId || '').trim();
     if (!requestId) {
       return res.status(400).json({ success: false, error: 'requestId required' });
     }
     const store = loadDeviceApprovals();
-    const record = store[requestId];
+    const record = await getDeviceApprovalRecord(requestId);
     if (!record) {
       return res.status(404).json({ success: false, status: 'expired', error: 'অনুরোধটি পাওয়া যায়নি বা মেয়াদ শেষ হয়েছে।' });
     }
     const now = Date.now();
     if (record.status === 'pending' && now > record.expiresAtMs) {
       record.status = 'expired';
+      store[requestId] = record;
       saveDeviceApprovals(store);
+      void persistDeviceApprovalRecordToFirestore(record);
     }
     if (record.status === 'approved' && record.issuedSessionToken && !record.tokenDelivered) {
       const tok = record.issuedSessionToken;
@@ -2643,7 +2786,9 @@ async function startServer() {
       record.tokenDelivered = true;
       delete record.issuedSessionToken;
       delete record.issuedUser;
+      store[requestId] = record;
       saveDeviceApprovals(store);
+      void persistDeviceApprovalRecordToFirestore(record);
       return res.json({
         success: true,
         status: 'approved',
@@ -2659,13 +2804,16 @@ async function startServer() {
   });
 
   // Cancel a pending login approval request from requester screen
-  app.post('/api/auth/cancel-device-approval', (req, res) => {
+  app.post('/api/auth/cancel-device-approval', async (req, res) => {
     const requestId = String(req.body?.requestId || '').trim();
     if (!requestId) return res.json({ success: true });
     const store = loadDeviceApprovals();
-    if (store[requestId] && store[requestId].status === 'pending') {
-      store[requestId].status = 'cancelled';
+    const record = await getDeviceApprovalRecord(requestId);
+    if (record && record.status === 'pending') {
+      record.status = 'cancelled';
+      store[requestId] = record;
       saveDeviceApprovals(store);
+      void persistDeviceApprovalRecordToFirestore(record);
     }
     return res.json({ success: true });
   });
@@ -2685,6 +2833,24 @@ async function startServer() {
       }
       const now = Date.now();
       const store = loadDeviceApprovals();
+      // Hydrate pending device approvals for this user from Firestore in case request arrived on another instance
+      if (db) {
+        try {
+          const fsSnap = await withTimeout(
+            getDocs(query(collection(db, 'device_login_requests'), where('uid', '==', targetUid), where('status', '==', 'pending'))),
+            2500,
+            null as any
+          );
+          if (fsSnap) {
+            fsSnap.forEach((d) => {
+              const remoteRec = d.data() as DeviceLoginRequestRecord;
+              if (remoteRec?.requestId && !store[remoteRec.requestId]) {
+                store[remoteRec.requestId] = remoteRec;
+              }
+            });
+          }
+        } catch {}
+      }
       let changed = false;
       const pending: any[] = [];
       for (const key of Object.keys(store)) {
@@ -2742,19 +2908,23 @@ async function startServer() {
       }
 
       const store = loadDeviceApprovals();
-      const record = store[requestId];
+      const record = await getDeviceApprovalRecord(requestId);
       if (!record || record.uid !== targetUid) {
         return res.status(404).json({ success: false, error: 'অনুরোধটি পাওয়া যায়নি।' });
       }
       if (record.status !== 'pending' || Date.now() > record.expiresAtMs) {
         record.status = 'expired';
+        store[requestId] = record;
         saveDeviceApprovals(store);
+        void persistDeviceApprovalRecordToFirestore(record);
         return res.status(410).json({ success: false, error: 'অনুরোধটির মেয়াদ শেষ হয়ে গেছে।' });
       }
 
       if (decision === 'reject') {
         record.status = 'rejected';
+        store[requestId] = record;
         saveDeviceApprovals(store);
+        void persistDeviceApprovalRecordToFirestore(record);
         return res.json({ success: true, status: 'rejected' });
       }
 
@@ -2774,7 +2944,9 @@ async function startServer() {
 
       if ((sessionResult as any).limitReached) {
         record.status = 'rejected';
+        store[requestId] = record;
         saveDeviceApprovals(store);
+        void persistDeviceApprovalRecordToFirestore(record);
         return res.status(403).json({
           success: false,
           error: `সর্বোচ্চ ${MAX_ALLOWED_ACTIVE_DEVICES}টি ডিভাইস একসাথে সক্রিয় রাখা যায়। নতুন ডিভাইস যুক্ত করতে আগে একটি পুরোনো ডিভাইস সরিয়ে দিন।`
@@ -2798,7 +2970,9 @@ async function startServer() {
         primaryDeviceId: sessionResult.primaryDeviceId,
         isPrimaryDevice: false
       };
+      store[requestId] = record;
       saveDeviceApprovals(store);
+      void persistDeviceApprovalRecordToFirestore(record);
 
       return res.json({
         success: true,
@@ -2975,9 +3149,14 @@ async function startServer() {
       inMemoryOtpStore.set(`email_${cleanEmail}`, otpRecord);
 
       if (db) {
-        await setDoc(doc(db, 'otp_verifications', `email_${cleanEmail}`), otpRecord).catch((dbErr) => {
-          console.warn('[OTP Firestore Save Warning]:', dbErr?.message || dbErr);
-        });
+        // Bound Firestore persistence so an offline/billing-locked DB never hangs OTP email dispatch.
+        await withTimeout(
+          setDoc(doc(db, 'otp_verifications', `email_${cleanEmail}`), otpRecord).catch((dbErr) => {
+            console.warn('[OTP Firestore Save Warning]:', dbErr?.message || dbErr);
+          }),
+          2000,
+          null
+        );
         deleteDoc(doc(db, 'otp_codes', cleanEmail)).catch(() => {});
       }
 
@@ -2985,9 +3164,12 @@ async function startServer() {
       if (!req.body.skipEmail) {
         result = await sendEmailOtpUniversal(cleanEmail, generatedOtp);
         if (!result.success) {
+          const reason = String(result.error || '').trim();
           return res.status(502).json({
             success: false,
-            error: 'ইমেইলে ওটিপি পাঠাতে সমস্যা হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।'
+            error: reason
+              ? `ইমেইলে ওটিপি পাঠাতে সমস্যা হয়েছে (${reason.slice(0, 120)})। অনুগ্রহ করে আবার চেষ্টা করুন।`
+              : 'ইমেইলে ওটিপি পাঠাতে সমস্যা হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।'
           });
         }
       }
@@ -3052,8 +3234,8 @@ async function startServer() {
 
       if (db) {
         const [verSnap, fallbackSnap] = await Promise.all([
-          getDoc(doc(db, 'otp_verifications', memKey)).catch(() => null),
-          getDoc(doc(db, 'email_otps', cleanEmail)).catch(() => null)
+          withTimeout(getDoc(doc(db, 'otp_verifications', memKey)).catch(() => null), 2000, null),
+          withTimeout(getDoc(doc(db, 'email_otps', cleanEmail)).catch(() => null), 2000, null)
         ]);
 
         if (verSnap && verSnap.exists()) {
@@ -3115,11 +3297,15 @@ async function startServer() {
           inMemoryOtpStore.set(memKey, otpData);
         }
         if (otpRef) {
-          await updateDoc(otpRef, {
-            attempts: nextAttempts,
-            used: nextAttempts >= 5,
-            lastFailedAt: new Date(now).toISOString()
-          }).catch(() => {});
+          await withTimeout(
+            updateDoc(otpRef, {
+              attempts: nextAttempts,
+              used: nextAttempts >= 5,
+              lastFailedAt: new Date(now).toISOString()
+            }).catch(() => {}),
+            1500,
+            null
+          );
         }
         const remainingAttempts = Math.max(0, 5 - nextAttempts);
         return res.status(401).json({
@@ -3144,23 +3330,31 @@ async function startServer() {
       if (db) {
         const usedAtIso = new Date(now).toISOString();
         await Promise.all([
-          updateDoc(doc(db, 'otp_verifications', memKey), {
-            used: true,
-            usedAt: usedAtIso,
-            verifiedAtMs: now
-          }).catch(() => {}),
-          updateDoc(doc(db, 'email_otps', cleanEmail), {
-            used: true,
-            usedAt: usedAtIso,
-            verifiedAtMs: now
-          }).catch(() => {})
+          withTimeout(
+            updateDoc(doc(db, 'otp_verifications', memKey), {
+              used: true,
+              usedAt: usedAtIso,
+              verifiedAtMs: now
+            }).catch(() => {}),
+            1500,
+            null
+          ),
+          withTimeout(
+            updateDoc(doc(db, 'email_otps', cleanEmail), {
+              used: true,
+              usedAt: usedAtIso,
+              verifiedAtMs: now
+            }).catch(() => {}),
+            1500,
+            null
+          )
         ]);
       }
 
       const purpose = String(req.body.purpose || otpData.purpose || 'login_or_signup');
       const existingUserDoc = isOfficialAdminEmail(cleanEmail)
-        ? await ensureOfficialAdminDoc()
-        : await resolveExistingUserByEmailStrict(String(rawEmail).trim());
+        ? await withTimeout(ensureOfficialAdminDoc(), 2500, null)
+        : await withTimeout(resolveExistingUserByEmailStrict(String(rawEmail).trim()), 2500, null);
       const safeUser = existingUserDoc ? buildSafeUserPayload(existingUserDoc) : null;
 
       if (purpose === 'login' && !safeUser && !isOfficialAdminEmail(cleanEmail)) {
@@ -4318,16 +4512,23 @@ async function startServer() {
       };
 
       inMemoryOtpStore.set(`email_${cleanEmail}`, otpRecord);
-      await setDoc(doc(db, 'otp_verifications', `email_${cleanEmail}`), otpRecord).catch((dbErr) => {
-        console.warn('[OTP Firestore Save Warning]:', dbErr?.message || dbErr);
-      });
+      await withTimeout(
+        setDoc(doc(db, 'otp_verifications', `email_${cleanEmail}`), otpRecord).catch((dbErr) => {
+          console.warn('[OTP Firestore Save Warning]:', dbErr?.message || dbErr);
+        }),
+        2000,
+        null
+      );
       deleteDoc(doc(db, 'otp_codes', cleanEmail)).catch(() => {});
 
       const sendResult = await sendEmailOtpUniversal(cleanEmail, generatedOtp);
       if (!sendResult.success) {
+        const reason = String(sendResult.error || '').trim();
         return res.status(502).json({
           success: false,
-          error: 'ইমেইলে ওটিপি পাঠাতে সমস্যা হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।'
+          error: reason
+            ? `ইমেইলে ওটিপি পাঠাতে সমস্যা হয়েছে (${reason.slice(0, 120)})। অনুগ্রহ করে আবার চেষ্টা করুন।`
+            : 'ইমেইলে ওটিপি পাঠাতে সমস্যা হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।'
         });
       }
 
@@ -5197,12 +5398,16 @@ async function startServer() {
     const safeRole = isOfficialAdminEmail(resolvedEmail) && foundUser.isAdminBanned !== true
       ? 'admin'
       : (rawRole === 'agent' ? 'agent' : 'user');
+    const parsedSerial = Number(foundUser.serialNumber) || parseInt(String(foundUser.memberId || '').replace(/\D/g, ''), 10) || undefined;
     return {
       uid: foundUser.uid,
       name: foundUser.name || 'সদস্য',
       email: resolvedEmail,
       phone: foundUser.phone || '',
+      normalizedPhone: foundUser.normalizedPhone || '',
       memberId: foundUser.memberId || '',
+      ...(parsedSerial && parsedSerial > 0 && parsedSerial < 10000000 ? { serialNumber: parsedSerial } : {}),
+      memberIdLocked: Boolean(foundUser.memberIdLocked || (foundUser.memberId && /^BNB\d{8}$/.test(String(foundUser.memberId).toUpperCase()))),
       role: safeRole,
       pinSet: Boolean(foundUser.pinHash || foundUser.pin || foundUser.appLockCode || foundUser.pinSet),
       forcePinResetOnNextLogin: Boolean(foundUser.forcePinResetOnNextLogin),
@@ -5212,10 +5417,59 @@ async function startServer() {
       dpsBalance: Number(foundUser.dpsBalance ?? foundUser.savings ?? 0),
       telecomBalance: Number(foundUser.telecomBalance ?? 0),
       superShopBalance: Number(foundUser.superShopBalance ?? 0),
+      profitsBalance: Number(foundUser.profitsBalance ?? 0),
+      lockedBalance: Number(foundUser.lockedBalance ?? 0),
+      pendingBalance: Number(foundUser.pendingBalance ?? 0),
       dueLoan: Number(foundUser.dueLoan ?? 0),
+      paidLoan: Number(foundUser.paidLoan ?? 0),
+      adEarnBalance: Number(foundUser.adEarnBalance ?? 0),
+      adEarnWithdrawnTotal: Number(foundUser.adEarnWithdrawnTotal ?? 0),
+      loanDuration: foundUser.loanDuration,
+      instantLoanDurationMonths: foundUser.instantLoanDurationMonths,
+      loanTakenAt: foundUser.loanTakenAt || '',
+      instantLoanTakenAt: foundUser.instantLoanTakenAt || '',
       status: foundUser.status || 'active',
+      approved: foundUser.approved !== undefined ? Boolean(foundUser.approved) : true,
       samityStatus: foundUser.samityStatus || 'none',
-      avatarUrl: foundUser.avatarUrl || foundUser.photoUrl || '',
+      samityApproved: Boolean(foundUser.samityApproved),
+      isSamityMember: Boolean(foundUser.isSamityMember),
+      samityRole: foundUser.samityRole || '',
+      memberCategory: foundUser.memberCategory || '',
+      monthlySavingsTarget: Number(foundUser.monthlySavingsTarget ?? 0),
+      samityPaidMonths: Array.isArray(foundUser.samityPaidMonths) ? foundUser.samityPaidMonths : [],
+      samityPaidMonthAmounts: foundUser.samityPaidMonthAmounts || {},
+      yearlySavingsTargets: foundUser.yearlySavingsTargets || {},
+      samityJoinedAt: foundUser.samityJoinedAt || '',
+      samitySchemeActive: foundUser.samitySchemeActive !== undefined ? Boolean(foundUser.samitySchemeActive) : true,
+      samityAutoSavingsActive: Boolean(foundUser.samityAutoSavingsActive),
+      samitySwitchStatus: foundUser.samitySwitchStatus || 'OFF',
+      kycStatus: foundUser.kycStatus || 'none',
+      hasSetProfile: Boolean(foundUser.hasSetProfile),
+      fatherName: foundUser.fatherName || '',
+      motherName: foundUser.motherName || '',
+      nid: foundUser.nid || '',
+      dob: foundUser.dob || '',
+      birthReg: foundUser.birthReg || '',
+      gender: foundUser.gender || '',
+      occupation: foundUser.occupation || '',
+      country: foundUser.country || 'Bangladesh',
+      division: foundUser.division || '',
+      district: foundUser.district || '',
+      thana: foundUser.thana || '',
+      postOffice: foundUser.postOffice || '',
+      village: foundUser.village || '',
+      fullAddress: foundUser.fullAddress || '',
+      nomineeName: foundUser.nomineeName || '',
+      nomineeRelation: foundUser.nomineeRelation || '',
+      nomineePhone: foundUser.nomineePhone || '',
+      nominees: Array.isArray(foundUser.nominees) ? foundUser.nominees : [],
+      hasRationCard: Boolean(foundUser.hasRationCard),
+      rationCardNo: foundUser.rationCardNo || '',
+      ambCardNumber: foundUser.ambCardNumber || '',
+      ambCardExpiry: foundUser.ambCardExpiry || '',
+      ambCardStatus: foundUser.ambCardStatus || '',
+      avatarUrl: foundUser.avatarUrl || foundUser.photoUrl || foundUser.profilePic || '',
+      profilePic: foundUser.profilePic || foundUser.avatarUrl || foundUser.photoUrl || '',
       twoStepEnabled: Boolean(foundUser.twoStepEnabled),
       biometricsEnabled: Boolean(foundUser.biometricsEnabled),
       biometricCredentialId: foundUser.biometricCredentialId || '',
@@ -5224,7 +5478,9 @@ async function startServer() {
       notificationsMuted: Boolean(foundUser.notificationsMuted),
       preferredLanguage: foundUser.preferredLanguage === 'en' ? 'en' : 'bn',
       preferredTheme: foundUser.preferredTheme === 'dark' ? 'dark' : 'light',
-      accountDeleted: Boolean(foundUser.accountDeleted)
+      accountDeleted: Boolean(foundUser.accountDeleted),
+      createdAt: foundUser.createdAt || '',
+      updatedAt: foundUser.updatedAt || ''
     };
   }
 
@@ -5980,12 +6236,22 @@ async function startServer() {
       };
 
       inMemoryOtpStore.set(`pinreset_${targetEmail}`, pinResetRecord);
-      await setDoc(doc(db, 'otp_verifications', `pinreset_${targetEmail}`), pinResetRecord).catch(() => {});
+      await withTimeout(
+        setDoc(doc(db, 'otp_verifications', `pinreset_${targetEmail}`), pinResetRecord).catch(() => {}),
+        2000,
+        null
+      );
 
       if (!req.body?.skipEmail) {
         const sendResult = await sendEmailOtpUniversal(targetEmail, generatedOtp);
         if (!sendResult.success) {
-          return res.status(502).json({ success: false, error: 'ইমেইলে ওটিপি পাঠাতে সমস্যা হয়েছে। পুনরায় চেষ্টা করুন।' });
+          const reason = String(sendResult.error || '').trim();
+          return res.status(502).json({
+            success: false,
+            error: reason
+              ? `ইমেইলে ওটিপি পাঠাতে সমস্যা হয়েছে (${reason.slice(0, 120)})। পুনরায় চেষ্টা করুন।`
+              : 'ইমেইলে ওটিপি পাঠাতে সমস্যা হয়েছে। পুনরায় চেষ্টা করুন।'
+          });
         }
       }
       const updatedRate = recordOtpSendSuccess(targetEmail, now);
@@ -13225,16 +13491,19 @@ async function startServer() {
           const autoResult = await runTransaction(db, async (t) => {
             const userDocRef = doc(db, 'users', matchedUserId!);
             const userSnap = await t.get(userDocRef);
-            const userData = userSnap.exists() ? userSnap.data() : { balance: 0, mainBalance: 0, name: 'সদস্য', memberId: 'BNB000001' };
+            if (!userSnap.exists()) {
+              throw new Error('member_not_found');
+            }
+            const userData = userSnap.data() as any;
 
             const currentBal = getEffectiveServerBalance(userData);
             const newBal = Number((currentBal + numAmount).toFixed(2));
 
             // Atomic balance credit (strictly unified)
-            t.set(userDocRef, {
+            t.update(userDocRef, {
               balance: newBal,
               mainBalance: newBal
-            }, { merge: true });
+            });
 
             // Update transaction to success
             const txDocRef = doc(db, 'transactions', matchedTxId!);
@@ -13469,7 +13738,10 @@ async function startServer() {
 
         const userDocRef = doc(db, 'users', finalUserId);
         const userSnap = await t.get(userDocRef);
-        const userData = userSnap.exists() ? userSnap.data() : { balance: 0, mainBalance: 0, name: 'সদস্য', memberId: 'BNB000001' };
+        if (!userSnap.exists()) {
+          throw new Error('member_not_identified');
+        }
+        const userData = userSnap.data() as any;
 
         const paymentAmount = Number(payData.amount) || 0;
         if (paymentAmount <= 0) {
@@ -13480,10 +13752,10 @@ async function startServer() {
         const newBal = Number((currentBal + paymentAmount).toFixed(2));
 
         // 3. Atomic Balance Credit (Exact once, strictly unified)
-        t.set(userDocRef, {
+        t.update(userDocRef, {
           balance: newBal,
           mainBalance: newBal
-        }, { merge: true });
+        });
 
         const nowIso = new Date().toISOString();
 
@@ -13784,7 +14056,10 @@ async function startServer() {
       const matchResult = await runTransaction(db, async (t) => {
         const userDocRef = doc(db, 'users', userId);
         const userSnap = await t.get(userDocRef);
-        const userData = userSnap.exists() ? userSnap.data() : { balance: 0, mainBalance: 0, name: 'সদস্য', memberId: 'BNB000001' };
+        if (!userSnap.exists()) {
+          throw new Error('member_not_found');
+        }
+        const userData = userSnap.data() as any;
 
         const freshPaySnap = await t.get(payDocRef);
         if (freshPaySnap.exists()) {
@@ -13798,10 +14073,10 @@ async function startServer() {
         const newBal = Number((currentBal + reqAmount).toFixed(2));
 
         // Credit user balance atomically (strictly unified)
-        t.set(userDocRef, {
+        t.update(userDocRef, {
           balance: newBal,
           mainBalance: newBal
-        }, { merge: true });
+        });
 
         // Set or update transaction in transactions collection
         const txDocRef = doc(db, 'transactions', `SMS_${cleanTrx}`);
@@ -15067,17 +15342,28 @@ async function startServer() {
 
       // D. Update member counters (preserve high-water mark so future signups strictly increase)
       const totalCount = proposedAssignments.length;
-      const lastAssigned = totalCount > 0 ? proposedAssignments[totalCount - 1].newMemberId : 'BNB00000000';
+      const [cSnapPrev, sSnapPrev] = await Promise.all([
+        getDoc(doc(db, 'app_config', 'member_counter')).catch(() => null),
+        getDoc(doc(db, 'system_settings', 'member_counter')).catch(() => null)
+      ]);
+      const prevSerialA = cSnapPrev && cSnapPrev.exists() ? (Number(cSnapPrev.data()?.lastSerial) || 0) : 0;
+      const prevSerialB = sSnapPrev && sSnapPrev.exists() ? (Number(sSnapPrev.data()?.lastSerial) || 0) : 0;
+      const safePrevA = prevSerialA > 0 && prevSerialA < 10000000 ? prevSerialA : 0;
+      const safePrevB = prevSerialB > 0 && prevSerialB < 10000000 ? prevSerialB : 0;
+      const highWaterSerial = Math.max(totalCount, safePrevA, safePrevB);
+      const lastAssigned = highWaterSerial > 0
+        ? `BNB${String(highWaterSerial).padStart(8, '0')}`
+        : 'BNB00000000';
       batchPromises.push(
         setDoc(doc(db, 'app_config', 'member_counter'), {
-          lastSerial: totalCount,
+          lastSerial: highWaterSerial,
           lastAssignedId: lastAssigned,
           updatedAt: fixNowIso
         }, { merge: true })
       );
       batchPromises.push(
         setDoc(doc(db, 'system_settings', 'member_counter'), {
-          lastSerial: totalCount,
+          lastSerial: highWaterSerial,
           lastAssignedId: lastAssigned,
           updatedAt: fixNowIso
         }, { merge: true })
